@@ -17,7 +17,7 @@ type Digest = {
   feedback_list: { id: string; kind: string; message: string; contact: string | null; created_at: string }[];
   signups_list: { email: string | null; created_at: string; provider: string | null }[];
   admin_actions: number; recipients: string[];
-  recipient_list: { email: string; pii: boolean }[] | null;
+  recipient_list: { user_id: string; email: string; pii: boolean }[] | null;
 };
 
 const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
@@ -91,18 +91,18 @@ Deno.serve(async (req) => {
   if (!recipients.length) return json(200, { sent: 0, skipped: "no recipients", orphans });
 
   // Viewers get the digest as a viewer would see it in Tower.
-  let masked: Digest | null = null;
-  if (recipients.some((r) => !r.pii)) {
-    const m = await admin.rpc("admin_digest", { masked: true });
-    if (m.error) return json(500, { error: m.error.message, orphans });
-    masked = m.data as Digest;
-  }
-  const full = render(d), lite = masked ? render(masked) : null;
+  const m = await admin.rpc("admin_digest", { masked: true });
+  if (m.error) return json(500, { error: m.error.message, orphans });
+  const full = render(d), lite = render(m.data as Digest);
   const from = Deno.env.get("DIGEST_FROM") ?? "Kova Tower <onboarding@resend.dev>";
   let sent = 0;
   const failures: string[] = [];
   for (const r of recipients) {
-    const { subject, html, text } = r.pii ? full : lite!;
+    // Role and opt-in are read again right before each message: someone removed or demoted during the run
+    // gets nothing, or the masked copy.
+    const { data: now } = await admin.from("admin_users").select("role,digest").eq("user_id", r.user_id).maybeSingle();
+    if (!now || !now.digest) continue;
+    const { subject, html, text } = r.pii && (now.role === "owner" || now.role === "editor") ? full : lite;
     const res = await fetch("https://api.resend.com/emails", {
       method: "POST",
       headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },

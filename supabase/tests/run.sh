@@ -58,4 +58,6 @@ if [ -f "$repo/supabase/rollback/0027_security_hardening_rollback.sql" ]; then
     run_quiet_notices "0027 (after rollback)" "$repo/supabase/migrations/0027_security_hardening.sql"
     run_quiet_notices "0027 tests (after rollback and re-apply)" "$here/0027_security_test.sql"
 fi
+echo "== owner race (two sessions)"
+bash "$here/0027_owner_race_test.sh"
 echo "All database tests passed."

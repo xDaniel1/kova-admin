@@ -64,7 +64,8 @@ async function renderSecurity(ctx) {
   body.innerHTML = html`<dl class="kv">
       <dt>Your two-factor</dt><dd>${enrolled ? html`${badge('On', 'ok')} <span class="muted small">${level === 'aal2' ? 'this session used a code' : 'this session has not used a code yet'}</span>` : badge('Off')}</dd>
       <dt>Required for every admin</dt><dd>${known ? (required ? badge('Yes', 'ok') : badge('No')) : html`<span class="muted small">Needs migration 0027</span>`}</dd>
-      ${ipSource ? html`<dt>Rate limits key signed-out apps on</dt><dd><span class="mono">${ipSource}</span>${ipSource === 'none' ? html` <span class="muted small">No client IP header reaches the database, so only the global daily limits apply. Report this.</span>` : ''}</dd>` : ''}
+      ${ipSource ? html`<dt>Rate limits key signed-out apps on</dt><dd><span class="mono small">${ipSource}</span>${/^using none/.test(ipSource) ? html`<br><span class="muted small">Per-address limits are off; only the global daily limits apply. Check a header as described in docs/security-migration.md (IP header), then choose it:</span>` : ''}
+        <form class="row" data-ip-form style="margin-top:6px"><select name="header">${['none', 'cf-connecting-ip', 'x-real-ip'].map(h => html`<option ${raw(ipSource.startsWith('using ' + h + ' ') ? 'selected' : '')}>${h}</option>`)}</select><button class="sm">Save</button></form></dd>` : ''}
     </dl>
     <div data-enrol hidden style="margin-top:12px"><p class="muted small" style="margin:0">Scan with an authenticator app (1Password, Google Authenticator, Authy…), then enter the 6-digit code it shows.</p>
       <img data-qr class="mfa-qr" alt="QR code that adds Kova Tower to an authenticator app"><p class="muted small">Or enter this key: <code data-secret></code></p>
@@ -75,6 +76,13 @@ async function renderSecurity(ctx) {
     </div>
     <p class="muted small owner-only" style="margin:10px 0 0">When required, every admin must enter a code (or set one up) before Tower opens. Turn it on from a session where you entered your own code.</p>`;
   const again = () => { if (ctx.alive()) renderSecurity(ctx); };
+  const ipForm = body.querySelector('[data-ip-form]');
+  if (ipForm) ipForm.onsubmit = async ev => {
+    ev.preventDefault(); const h = new FormData(ipForm).get('header'), b = ipForm.querySelector('button');
+    if (!confirm(h === 'none' ? 'Turn per-address limits off?' : `Key signed-out limits on ${h}? Only do this after checking that a forged ${h} does not change its fingerprint.`)) return;
+    b.disabled = true;
+    try { await api.setIpHeader(h); ctx.notice('Saved.'); again(); } catch (err) { ctx.fail(err); b.disabled = false; }
+  };
   const enrolBtn = body.querySelector('[data-mfa-enrol]');
   if (enrolBtn) enrolBtn.onclick = async () => {
     enrolBtn.disabled = true;

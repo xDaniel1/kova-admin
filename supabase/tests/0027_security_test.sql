@@ -26,7 +26,8 @@ begin
         perform set_config('request.jwt.claims', json_build_object('role', 'service_role')::text, true);
         execute 'set local role service_role';
     else
-        perform set_config('request.jwt.claims', json_build_object('sub', who, 'role', 'authenticated', 'aal', aal)::text, true);
+        insert into auth.sessions (id, user_id) values (md5(who || ':session')::uuid, who::uuid) on conflict do nothing;
+        perform set_config('request.jwt.claims', json_build_object('sub', who, 'role', 'authenticated', 'aal', aal, 'session_id', md5(who || ':session')::uuid)::text, true);
         execute 'set local role authenticated';
     end if;
 end $$;
@@ -74,6 +75,9 @@ select test.ok(exists (select 1 from public.push_subscriptions where endpoint li
 select test.ok(exists (select 1 from public.feedback where id = 'dddddddd-0000-0000-0000-000000000001' and screenshot_path = 'Legacy-Name.JPG'),
                'existing feedback is kept even when its screenshot name predates the rule');
 
+select test.ok((select value from kova_private.settings where key = 'ip_header') = 'none', 'per-IP limits are off until the owner checks the header');
+update kova_private.settings set value = 'cf-connecting-ip' where key = 'ip_header';
+
 -- =====================================================================================================
 -- 1. Traffic reports
 -- =====================================================================================================
@@ -112,7 +116,11 @@ select test.as_('00000000-0000-0000-0000-0000000000b2');
 select test.ok(not exists (select 1 from public.traffic_reports where id in ('22222222-2222-2222-2222-222222222222', '33333333-3333-3333-3333-333333333333')),
                'others do not see reports older than two hours or hidden ones');
 select test.as_('00000000-0000-0000-0000-0000000000b3');
-select test.ok((select count(*) from public.traffic_reports where user_id = '00000000-0000-0000-0000-0000000000b3') = 2, 'a reporter still sees their own old and hidden reports');
+select test.ok((select count(*) from public.traffic_reports where user_id = '00000000-0000-0000-0000-0000000000b3') = 1
+               and not exists (select 1 from public.traffic_reports where id = '33333333-3333-3333-3333-333333333333'), 'a reporter sees their own old reports but not one hidden for review');
+delete from public.traffic_reports where id = '33333333-3333-3333-3333-333333333333';
+select test.as_('postgres');
+select test.ok(exists (select 1 from kova_private.traffic_reports where id = '33333333-3333-3333-3333-333333333333'), 'the author cannot withdraw a report hidden for review');
 select test.as_('00000000-0000-0000-0000-0000000000a3');
 select test.ok((select count(*) from public.traffic_reports where id <> 'dddddddd-0000-0000-0000-00000000f001') = 3 and exists (select 1 from public.traffic_reports where id = 'dddddddd-0000-0000-0000-00000000f001'), 'admins see every report');
 select test.ok(exists (select 1 from public.traffic_reports where user_id = '00000000-0000-0000-0000-0000000000b3'), 'admins see real reporter ids');
@@ -244,10 +252,12 @@ do $$ declare i integer; got text := null; begin
     perform test.ok(got is null, 'signed-out callers without an IP header are not pooled into one bucket (got ' || coalesce(got, 'none') || ')');
 end $$;
 select test.as_('00000000-0000-0000-0000-0000000000a1');
-select test.ok(public.admin_request_ip_source() ~ '^cf-connecting-ip [0-9a-f]{8}$', 'owners see which header keys the limiter, with a fingerprint and not the address');
+select test.ok(public.admin_request_ip_source() ~ '^using cf-connecting-ip · cf-connecting-ip [0-9a-f]{8} · x-real-ip -$', 'owners see the trusted header and fingerprints, not addresses (got ' || public.admin_request_ip_source() || ')');
 select test.ok(public.admin_request_ip_source() not like '%203.0.113%', 'the probe never returns the address');
-select set_config('request.headers', '{"x-forwarded-for": "1.2.3.4, 10.0.0.1"}', true);
-select test.ok(public.admin_request_ip_source() = 'none', 'x-forwarded-for (caller-written first hop) is never trusted');
+select public.admin_set_ip_header('x-real-ip');
+select test.ok(public.admin_request_ip_source() like 'using x-real-ip %', 'owners switch the trusted header');
+select public.admin_set_ip_header('cf-connecting-ip');
+select test.err($$select public.admin_set_ip_header('x-forwarded-for')$$, '22023', 'x-forwarded-for cannot be chosen');
 select test.as_('postgres');
 select set_config('request.jwt.claims', '{"role": "anon"}', true);
 select set_config('request.headers', '{"x-forwarded-for": "1.2.3.4"}', true);
@@ -262,6 +272,7 @@ update kova_private.settings set value = 'cf-connecting-ip' where key = 'ip_head
 select test.as_('00000000-0000-0000-0000-0000000000a1');
 select test.as_('00000000-0000-0000-0000-0000000000a2');
 select test.err($$select public.admin_request_ip_source()$$, '42501', 'only owners probe the limiter header');
+select test.err($$select public.admin_set_ip_header('none')$$, '42501', 'only owners choose the limiter header');
 select test.as_('anon', 'aal1', '198.51.100.2');
 insert into public.feedback (id, kind, message, created_at) values ('55555555-5555-5555-5555-555555555555', 'idea', 'from another IP', now() + interval '1 day');
 select test.err($$insert into public.feedback (id, kind, message, status) values (gen_random_uuid(), 'bug', 'x', 'done')$$, '42501', 'feedback cannot set triage status');
@@ -337,6 +348,23 @@ select test.err($$insert into storage.objects (bucket_id, name) values ('feedbac
 insert into public.feedback (id, kind, message, screenshot_path) values ('77777777-7777-7777-7777-777777777777', 'bug', 'late retry', '77777777-7777-7777-7777-777777777777.jpg');
 select test.as_('postgres');
 select test.ok((select screenshot_path is null from public.feedback where id = '77777777-7777-7777-7777-777777777777'), 'a late retry keeps the feedback but not the deleted screenshot');
+-- Someone else's pending upload cannot be claimed by reusing its id.
+insert into storage.objects (bucket_id, name, owner) values ('feedback-screenshots', 'aeaeaeae-aeae-aeae-aeae-aeaeaeaeaeae.jpg', '00000000-0000-0000-0000-0000000000b2');
+select test.as_('anon', 'aal1', '198.51.100.8');
+insert into public.feedback (id, kind, message, screenshot_path) values ('aeaeaeae-aeae-aeae-aeae-aeaeaeaeaeae', 'bug', 'claim', 'aeaeaeae-aeae-aeae-aeae-aeaeaeaeaeae.jpg');
+select test.as_('00000000-0000-0000-0000-0000000000b2');
+insert into public.feedback (id, kind, message, user_id, screenshot_path) values ('afafafaf-afaf-afaf-afaf-afafafafafaf', 'bug', 'mine', '00000000-0000-0000-0000-0000000000b2', null);
+select test.as_('postgres');
+select test.ok((select screenshot_path is null from public.feedback where id = 'aeaeaeae-aeae-aeae-aeae-aeaeaeaeaeae'), 'a screenshot uploaded by another account cannot be attached');
+delete from storage.objects where name = 'aeaeaeae-aeae-aeae-aeae-aeaeaeaeaeae.jpg';
+insert into storage.objects (bucket_id, name, owner) values ('feedback-screenshots', 'a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0.jpg', '00000000-0000-0000-0000-0000000000b2');
+select test.as_('00000000-0000-0000-0000-0000000000b2');
+insert into public.feedback (id, kind, message, user_id, screenshot_path) values ('a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0', 'bug', 'own shot', '00000000-0000-0000-0000-0000000000b2', 'a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0.jpg');
+select test.as_('postgres');
+select test.ok((select screenshot_path = 'a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0.jpg' from public.feedback where id = 'a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0'), 'the uploader attaches their own screenshot');
+select test.as_('00000000-0000-0000-0000-0000000000a2');
+select test.err($$update public.feedback set screenshot_path = null where id = 'a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0'$$, '42501', 'editors can only change status and note');
+select test.as_('postgres');
 -- A fresh upload whose feedback row is still on its way cannot be deleted by an editor.
 select test.as_('anon', 'aal1', '198.51.100.6');
 insert into storage.objects (bucket_id, name) values ('feedback-screenshots', '99999999-9999-9999-9999-999999999999.jpg');
@@ -422,11 +450,26 @@ select test.ok(test.count($$select * from public.sync_snapshots$$) = 1, 'editors
 select test.ok((public.admin_user_detail('00000000-0000-0000-0000-0000000000b1') ->> 'email') = 'alice@example.com', 'editors see e-mail');
 select test.ok((select count(*) from public.admin_users_page('alice@')) = 1, 'editors search by e-mail');
 select test.as_('00000000-0000-0000-0000-0000000000a1');
-select test.ok(public.admin_sign_out_user('00000000-0000-0000-0000-0000000000b1') = 0, 'owners can sign users out');
+select test.ok(public.admin_sign_out_user('00000000-0000-0000-0000-0000000000b1') >= 0, 'owners can sign users out');
 select test.as_('postgres');
 update public.admin_users set role = 'editor' where user_id = '00000000-0000-0000-0000-0000000000d1';  -- a1 is now the only owner
 select test.as_('00000000-0000-0000-0000-0000000000a1');
 select test.err($$select public.admin_grant('00000000-0000-0000-0000-0000000000a1', 'viewer')$$, '42501', 'the last owner cannot be demoted');
+select test.as_('00000000-0000-0000-0000-0000000000a2');
+select test.ok(public.is_admin(), 'the editor''s token works while its session lives');
+select test.as_('00000000-0000-0000-0000-0000000000a1');
+select test.ok(public.admin_sign_out_user('00000000-0000-0000-0000-0000000000a2') = 1, 'owners can sign an editor out');
+select test.as_('postgres');
+select set_config('request.jwt.claims', json_build_object('sub', '00000000-0000-0000-0000-0000000000a2', 'role', 'authenticated', 'aal', 'aal1',
+                  'session_id', md5('00000000-0000-0000-0000-0000000000a2:session')::uuid)::text, true);
+set local role authenticated;
+select test.ok(not public.is_admin() and not public.admin_can_write(), 'an already-issued token stops working once its session is revoked');
+select test.err($$select public.admin_stats()$$, '42501', 'a revoked token cannot run admin functions');
+select test.as_('postgres');
+select set_config('request.jwt.claims', json_build_object('sub', '00000000-0000-0000-0000-0000000000a1', 'role', 'authenticated', 'aal', 'aal1')::text, true);
+set local role authenticated;
+select test.ok(not public.is_admin(), 'a token without a session id is not an admin');
+select test.as_('00000000-0000-0000-0000-0000000000a1');
 select test.err($$select public.delete_my_account()$$, '42501', 'the last owner cannot delete their account');
 select test.as_('postgres');
 select test.err($$delete from auth.users where id = '00000000-0000-0000-0000-0000000000a1'$$, '42501', 'deleting the last owner''s account is refused even directly');

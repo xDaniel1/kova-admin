@@ -23,6 +23,7 @@ export async function isAdmin() { return rpc('is_admin'); }
 export async function mfaStatus() { try { return await rpc('admin_mfa_status'); } catch (e) { if (e.needsUpgrade) return null; throw e; } }
 export const setRequireMfa = enabled => rpc('admin_set_require_mfa', { enabled });
 export const requestIpSource = () => rpc('admin_request_ip_source');
+export const setIpHeader = header => rpc('admin_set_ip_header', { header });
 
 // ---- Overview --------------------------------------------------------------------------------
 export async function stats() {
@@ -65,15 +66,19 @@ export const grantAdmin = (id, role) => rpc('admin_grant', role ? { target: id, 
 export const revokeAdmin = id => rpc('admin_revoke', { target: id });
 export const admins = () => rpc('admin_list');
 
-const labelCache = new Map();
+let labelCache = new Map();
+/** Forgets everything cached for the signed-in admin (labels carry e-mail addresses, masked or not by role).
+ *  Called on every sign-in, sign-out and account switch; lookups still in flight then write into the old cache. */
+export function clearCaches() { labelCache = new Map(); }
 /** Email/display name for a set of user ids, cached for the session. */
 export async function labels(ids) {
-  const want = [...new Set(ids.filter(Boolean))].filter(id => !labelCache.has(id));
+  const cache = labelCache;
+  const want = [...new Set(ids.filter(Boolean))].filter(id => !cache.has(id));
   if (want.length) {
-    try { (await rpc('admin_user_labels', { ids: want })).forEach(r => labelCache.set(r.user_id, r)); } catch (e) { if (!e.needsUpgrade) throw e; }
-    want.forEach(id => { if (!labelCache.has(id)) labelCache.set(id, null); });
+    try { (await rpc('admin_user_labels', { ids: want })).forEach(r => cache.set(r.user_id, r)); } catch (e) { if (!e.needsUpgrade) throw e; }
+    want.forEach(id => { if (!cache.has(id)) cache.set(id, null); });
   }
-  return id => labelCache.get(id) || null;
+  return id => cache.get(id) || null;
 }
 export const labelFor = id => labelCache.get(id) || null;
 

@@ -168,7 +168,7 @@ function showLogin(show) {
   if (show) { $('nav').innerHTML = ''; $('tabbar').innerHTML = ''; setTitle('Kova Tower'); }
 }
 function clearPrivate() {
-  state.authorized = false; state.user = null; state.stats = null; state.role = 'viewer'; state.epoch++; mfaPending = false;
+  state.authorized = false; state.user = null; state.stats = null; state.role = 'viewer'; state.epoch++; mfaPending = false; api.clearCaches();
   document.body.classList.remove('role-viewer', 'role-editor', 'role-owner'); $('role-note').hidden = true;
   $('outlet').replaceChildren(); showLogin(true);
 }

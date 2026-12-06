@@ -86,8 +86,9 @@ select id, user_id, split_part(endpoint, '/', 3) as host from public.push_subscr
   It has the same six columns as before, so `select=*` decoders keep working. What each caller sees:
   - Signed out: nothing.
   - Admins: everything, with real reporter ids.
-  - Everyone else: their own reports, plus other people's reports that are under two hours old and not
-    hidden. On other people's reports, `user_id` is the all-zero UUID.
+  - Everyone else: reports that are not hidden: their own, plus other people's under two hours old. On
+    other people's reports, `user_id` is the all-zero UUID. A report hidden by flags disappears for its
+    author too, and the author cannot delete it (and its flags) while it waits for an editor.
 - Inserts go through a `SECURITY DEFINER` `INSTEAD OF INSERT` trigger:
   - The caller must be signed in.
   - `user_id` must be the caller or null.
@@ -128,8 +129,9 @@ or `report_restored`. Restoring clears that report's flags.
 - Key:
   - Signed in: the account (`u:<uid>`).
   - Signed out: a salted SHA-256 of the client IP. The IP comes from exactly one header, named by
-    `kova_private.settings.ip_header`: `cf-connecting-ip` (default, set by Cloudflare in front of the API),
-    `x-real-ip`, or `none`. `x-forwarded-for` is never used: its first hop is written by the caller.
+    `kova_private.settings.ip_header`: `none` (the default until the owner has checked a header from
+    outside), `cf-connecting-ip` (set by Cloudflare in front of the API) or `x-real-ip`. Owners choose it
+    in Tower (System → Security, `admin_set_ip_header`). `x-forwarded-for` is never used: its first hop is written by the caller.
     The salt is `kova_private.settings.rate_salt`, generated on first apply.
   - Signed out with the header absent: only the global ceiling applies, so signed-out apps never share one bucket.
 - Screenshot quotas are not hits in `rate_hits`: Supabase Storage checks the upload policy in a
@@ -172,7 +174,10 @@ user_agent, user_id)`.
   - Limit: 10 an hour per account or IP.
 - `feedback.contact` cannot be selected directly. Tower reads it through `admin_feedback_contacts(ids)`:
   full for editors and owners, masked for viewers.
-- Trigger `feedback_screenshot_bind`: when a row is filed, or its `id` or `screenshot_path` changes,
+- Tower can update only `status` and `admin_note` on a feedback row (column grant).
+- Trigger `feedback_screenshot_bind`: only the account that uploaded a screenshot (`storage.objects.owner`),
+  or for a signed-out upload a signed-out sender, can attach it; anyone else's row keeps its text and gets
+  `screenshot_path = null`. When a row is filed, or its `id` or `screenshot_path` changes,
   `screenshot_path` must be null or `lower(id) || '.jpg'` (23514). Older rows with other names can still be
   triaged. (Round 1 used a `NOT VALID` check, which Postgres re-checks on every update; it is dropped.)
 - Tombstones (`kova_private.screenshot_tombstones`): `admin_delete_feedback` and the orphan listing record the
@@ -214,12 +219,17 @@ user_agent, user_id)`.
 
 - `admin_log` is internal: no client grant, and it refuses signed-in non-admins.
 - `admin_sign_out_user` is owner-only.
+- Admin checks (`is_admin`, `admin_role`, `admin_can_write`, `admin_is_owner`) also require the token's
+  `session_id` to be a live row in `auth.sessions`. Signing someone out ends their admin access at once,
+  not when the access token expires (up to an hour).
 - `admin_set_banned` and `admin_block_reporter` against another admin are owner-only.
 - `admin_users.role` defaults to `viewer`, and `admin_grant`'s default role is `viewer`.
 - Kova always keeps an owner: statement triggers on `admin_users` refuse any update or delete (including the
-  cascade when an `auth.users` row goes) that would leave no owner.
+  cascade when an `auth.users` row goes) that would leave no owner. They take one advisory lock, so two
+  owners leaving at the same moment cannot both succeed (`0027_owner_race_test.sh` runs that race).
 - `delete_my_account()` by a listed admin needs an `aal2` session when two-factor is required.
-- The digest e-mail goes to each recipient separately. Owners and editors get the full digest; viewers get
+- The digest e-mail goes to each recipient separately, and each recipient's role and opt-in are read again
+  just before their message is sent. Owners and editors get the full digest; viewers get
   `admin_digest(masked => true)`, with masked addresses and contacts. Only the service role gets
   `recipient_list`.
 - `admin_speed_limit_counties(true)` (forced recompute) needs editor; reading the cache stays open to all admins.
@@ -391,15 +401,17 @@ its own clock.
    - Run `select vault.create_secret('<TOWER_PUSH_SECRET>', 'tower_push_secret');`.
    - Then remove the old copy: `delete from kova_private.settings where key = 'push_secret';`.
    - Rotate it the same way if it may have leaked.
-3. **IP header.** In Tower, open System → Security; it shows `admin_request_ip_source()`: the trusted
-   header and an 8-character fingerprint of the address it gave (never the address).
-   - `none` means the header is absent: signed-out callers are only held by the global ceilings. Check which
-     header the API receives and set it: `update kova_private.settings set value = 'x-real-ip' where key = 'ip_header';`.
-   - Prove the header cannot be forged: call the RPC twice with your owner token, once plainly and once
-     with a made-up value for the same header, e.g.
+3. **IP header.** Per-address limits for signed-out apps start **off** (`ip_header = none`): until you turn
+   them on, signed-out feedback, error reports and check-ins are held only by the global daily ceilings.
+   In Tower, System → Security shows `admin_request_ip_source()`, e.g.
+   `using none · cf-connecting-ip 1a2b3c4d · x-real-ip -`: for each candidate header, an 8-character
+   fingerprint of the address it carried (never the address).
+   - Prove a header cannot be forged: call the RPC twice with your owner token, once plainly and once with
+     a made-up value for that header, e.g.
      `curl -s -X POST "$SUPABASE_URL/rest/v1/rpc/admin_request_ip_source" -H "apikey: $ANON" -H "Authorization: Bearer $OWNER_JWT" -H "cf-connecting-ip: 192.0.2.1"`.
-     The fingerprint must be the same both times. If it changes, the header is caller-controlled: set
-     `ip_header` to another header or to `none`.
+     Its fingerprint must be the same both times. Repeat from a second network.
+   - Only then choose it in System → Security (or `select admin_set_ip_header('cf-connecting-ip');`).
+     If both fingerprints change with a forged value, leave it at `none`.
 4. **MFA.**
    - Turn on TOTP in Supabase (Authentication → Multi-Factor). It is on by default on current projects.
    - Each admin enrols in Tower (System → Security).
@@ -427,8 +439,17 @@ its own clock.
   install's random UUID, and it cannot change the binding.
 - The remaining `NOT VALID` checks (report sanity, sync size caps) hold new and updated rows only; old rows
   are left as they are.
-- Signed-out screenshot uploads have only the global quotas (60 an hour, 300 a day), so a flood can block
-  screenshots for everyone for up to a day. Feedback itself still goes through.
+- Screenshot quotas are checked against objects already stored. Uploads running at the same moment can
+  each pass the same count, so a burst can overshoot a quota by the number of parallel uploads, and
+  signed-out uploads share the global quota (60 an hour, 300 a day). A flood can therefore block screenshots
+  for everyone for up to a day. The real fix is an Edge Function that reserves quota and hands out a signed
+  upload URL; that needs an app release on iOS, Android and web.
+- When a screenshot upload is refused (quota, a reused name), current iOS builds stop before inserting the
+  feedback and retry it; after eight failures the report is dropped. iOS should fall back to sending the
+  text without the screenshot on a 403 from Storage. That is an app change, outside this migration.
+- Push and digest re-check access just before each send. Access revoked in the milliseconds between that
+  check and the outbound request can still let one notification or e-mail through.
+- Tower's frame protection is a script (GitHub Pages cannot send `frame-ancestors`). See owner step 6.
 
 ## Tests
 

@@ -69,6 +69,19 @@ eq(target('javascript:alert(1)'), 'https://tower.kovamaps.com/', 'javascript: op
 eq(target(undefined), 'https://tower.kovamaps.com/', 'no URL opens Tower home');
 ok(/tower-shell-v3/.test(swSrc) && /vendor\/supabase-js-2\.49\.1\/supabase\.js/.test(swSrc), 'service worker cache bumped and caches the vendored client');
 
+// ---- Label cache is per session -------------------------------------------------------------------
+{
+  const api = await import('../js/api.js');
+  let n = 0;
+  api.init({ rpc: async (name, args) => ({ data: args.ids.map(id => ({ user_id: id, email: (n++ ? 'o•••@x.com' : 'owner@x.com') })), error: null }) });
+  const first = await api.labels(['u1']);
+  ok(first('u1').email === 'owner@x.com', 'labels are cached');
+  api.clearCaches();
+  ok(api.labelFor('u1') === null, 'clearCaches forgets labels from the previous admin');
+  const second = await api.labels(['u1']);
+  ok(second('u1').email === 'o•••@x.com', 'the next admin gets their own (masked) labels');
+}
+
 // ---- Framing --------------------------------------------------------------------------------------
 {
   const boot = readFileSync(new URL('../js/theme-boot.js', import.meta.url), 'utf8');

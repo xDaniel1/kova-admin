@@ -13,7 +13,8 @@ Deploy this Tower before applying database migration 0027 (see `docs/security-mi
   - Rate limits and size caps on feedback, screenshot uploads, error reports (which can only name the sender), check-ins and coverage. Speed-limit and camera boxes are capped at 0.6° a side.
   - New-feedback pushes are throttled to one a minute, with fixed text.
   - Admin functions are closed to signed-out callers. Viewers see masked e-mail addresses and no phone numbers or synced places.
-  - Signing users out and acting on another admin are owner-only, and there is always at least one owner.
+  - Signing users out and acting on another admin are owner-only, and there is always at least one owner. Signing an admin out ends their admin access at once, not when their token expires.
+  - Per-address limits for signed-out apps start off; the owner turns them on in System → Security after checking the header.
   - The audit log is written only by the database. Two-factor can be required behind an owner switch.
   - Every `SECURITY DEFINER` function pins its `search_path`.
 - Edge Functions:

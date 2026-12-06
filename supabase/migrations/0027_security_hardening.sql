@@ -65,18 +65,33 @@ returns boolean language sql stable security definer set search_path = ''
 as $$ select coalesce((select s.value from kova_private.settings s where s.key = 'require_admin_mfa'), 'false') <> 'true'
           or coalesce(kova_private.jwt_claim('aal'), 'aal1') = 'aal2' $$;
 
+-- The access token's session still exists. Signing someone out (admin_sign_out_user, or their own sign-out)
+-- deletes it, so an already-issued token stops working for admin actions at once, not when it expires.
+create or replace function kova_private.session_live()
+returns boolean language plpgsql stable security definer set search_path = ''
+as $$
+declare sid uuid;
+begin
+    begin sid := nullif(kova_private.jwt_claim('session_id'), '')::uuid; exception when others then return false; end;
+    if sid is null then return false; end if;
+    return exists (select 1 from auth.sessions s where s.id = sid and s.user_id = auth.uid());
+end $$;
+create or replace function kova_private.admin_ok()
+returns boolean language sql stable security definer set search_path = ''
+as $$ select kova_private.mfa_ok() and kova_private.session_live() $$;
+
 create or replace function public.is_admin()
 returns boolean language sql stable security definer set search_path = ''
-as $$ select exists (select 1 from public.admin_users where user_id = auth.uid()) and kova_private.mfa_ok(); $$;
+as $$ select exists (select 1 from public.admin_users where user_id = auth.uid()) and kova_private.admin_ok(); $$;
 create or replace function public.admin_role()
 returns text language sql stable security definer set search_path = ''
-as $$ select role from public.admin_users where user_id = auth.uid() and kova_private.mfa_ok(); $$;
+as $$ select role from public.admin_users where user_id = auth.uid() and kova_private.admin_ok(); $$;
 create or replace function public.admin_can_write()
 returns boolean language sql stable security definer set search_path = ''
-as $$ select exists (select 1 from public.admin_users where user_id = auth.uid() and role in ('owner', 'editor')) and kova_private.mfa_ok(); $$;
+as $$ select exists (select 1 from public.admin_users where user_id = auth.uid() and role in ('owner', 'editor')) and kova_private.admin_ok(); $$;
 create or replace function public.admin_is_owner()
 returns boolean language sql stable security definer set search_path = ''
-as $$ select exists (select 1 from public.admin_users where user_id = auth.uid() and role = 'owner') and kova_private.mfa_ok(); $$;
+as $$ select exists (select 1 from public.admin_users where user_id = auth.uid() and role = 'owner') and kova_private.admin_ok(); $$;
 
 -- What Tower needs to know before is_admin() can be true: is this account listed, is MFA required, and
 -- what assurance level the session has. Answers only about the caller.
@@ -142,13 +157,15 @@ as $$ select nullif(trim(nullif(current_setting('request.headers', true), '')::j
 -- Where the caller's IP comes from: exactly one header, set by the edge in front of the API, which a caller
 -- cannot supply. kova_private.settings 'ip_header' names it (default cf-connecting-ip; also allowed:
 -- x-real-ip, or 'none' for global ceilings only). No fallback to x-forwarded-for, whose first hop the caller
--- writes. Null when the configured header is absent.
-insert into kova_private.settings (key, value) values ('ip_header', 'cf-connecting-ip') on conflict (key) do nothing;
+-- writes. Null when the configured header is absent. Off ('none') until the owner has checked, from outside,
+-- that the edge overwrites the header (docs/security-migration.md, "IP header"): until then signed-out
+-- callers are held only by the global ceilings.
+insert into kova_private.settings (key, value) values ('ip_header', 'none') on conflict (key) do nothing;
 create or replace function kova_private.client_ip(out ip text, out source text)
 language plpgsql stable security definer set search_path = ''
 as $$ begin
     begin
-        source := coalesce((select s.value from kova_private.settings s where s.key = 'ip_header'), 'cf-connecting-ip');
+        source := coalesce((select s.value from kova_private.settings s where s.key = 'ip_header'), 'none');
         if source not in ('cf-connecting-ip', 'x-real-ip') then ip := null; source := null; return; end if;
         ip := left(kova_private.request_header(source), 64);
         if ip is null then source := null; end if;
@@ -170,15 +187,31 @@ begin
     return 'ip:' || encode(sha256(convert_to(left(ip, 64) || ':' || coalesce((select s.value from kova_private.settings s where s.key = 'rate_salt'), ''), 'UTF8')), 'hex');
 end $$;
 
--- For the owner after applying: which header the limiter keys signed-out callers on (never the IP itself).
+-- For the owner: which header the limiter keys signed-out callers on, and for each candidate header an
+-- 8-character salted fingerprint of the address it carries (never the address). Call it once normally and
+-- once with a forged copy of a header: if that header's fingerprint changes, the caller controls it.
+-- Example: 'using none · cf-connecting-ip 1a2b3c4d · x-real-ip -'
 create or replace function public.admin_request_ip_source()
 returns text language plpgsql stable security definer set search_path = ''
+as $$
+declare h text; out text; salt text := coalesce((select s.value from kova_private.settings s where s.key = 'rate_salt'), '');
+begin
+    if not public.admin_is_owner() then raise exception 'Owners only' using errcode = '42501'; end if;
+    out := 'using ' || coalesce((select s.value from kova_private.settings s where s.key = 'ip_header'), 'none');
+    foreach h in array array['cf-connecting-ip', 'x-real-ip'] loop
+        out := out || ' · ' || h || ' ' || coalesce(left(encode(sha256(convert_to(left(kova_private.request_header(h), 64) || ':' || salt, 'UTF8')), 'hex'), 8), '-');
+    end loop;
+    return out;
+end $$;
+
+-- Owners switch the trusted header once they have checked it (see admin_request_ip_source).
+create or replace function public.admin_set_ip_header(header text)
+returns void language plpgsql security definer set search_path = ''
 as $$ begin
     if not public.admin_is_owner() then raise exception 'Owners only' using errcode = '42501'; end if;
-    -- The header, plus 8 hex characters of a salted hash of the address it gave: call this once normally and once
-    -- with a forged copy of the header; if the fingerprint changes, the header is caller-controlled (see docs).
-    return coalesce((select c.source || ' ' || left(encode(sha256(convert_to(c.ip || ':' || coalesce((select s.value from kova_private.settings s where s.key = 'rate_salt'), ''), 'UTF8')), 'hex'), 8)
-                       from kova_private.client_ip() c where c.ip is not null), 'none');
+    if header not in ('none', 'cf-connecting-ip', 'x-real-ip') then raise exception 'Unknown header' using errcode = '22023'; end if;
+    update kova_private.settings set value = header where key = 'ip_header';
+    perform public.admin_log('ip_header_set', 'setting', 'ip_header', jsonb_build_object('header', header));
 end $$;
 
 -- Counts one hit for key in the current window. True while the count is within limit.
@@ -263,8 +296,9 @@ select r.id,
 from kova_private.traffic_reports r
 where (select auth.uid()) is not null
   and ((select public.is_admin())
-       or r.user_id = (select auth.uid())
-       or (r.hidden_at is null and r.created_at > now() - interval '2 hours' and r.created_at <= now() + interval '5 minutes'));
+       or (r.hidden_at is null
+           and (r.user_id = (select auth.uid())
+                or (r.created_at > now() - interval '2 hours' and r.created_at <= now() + interval '5 minutes'))));
 alter view public.traffic_reports set (security_invoker = false, security_barrier = true);
 alter view public.traffic_reports alter column id drop default;
 alter view public.traffic_reports alter column created_at drop default;
@@ -316,6 +350,10 @@ begin
     select r.user_id into reporter from kova_private.traffic_reports r where r.id = old.id;
     if not found then return null; end if;
     if reporter is distinct from uid and not public.admin_can_write() then return null; end if;
+    -- A report hidden by flags waits for an editor: its author cannot withdraw it (and its flags) meanwhile.
+    if not public.admin_can_write() and exists (select 1 from kova_private.traffic_reports r where r.id = old.id and r.hidden_at is not null) then
+        return null;
+    end if;
     delete from kova_private.traffic_reports r where r.id = old.id;
     return old;
 end $$;
@@ -531,7 +569,14 @@ as $$ begin
     end if;
     perform kova_private.lock_screenshot(new.screenshot_path);
     -- Deleted or cleaned up meanwhile: keep the feedback, drop the dangling screenshot reference.
-    if exists (select 1 from kova_private.screenshot_tombstones t where t.name = new.screenshot_path) then new.screenshot_path := null; end if;
+    if exists (select 1 from kova_private.screenshot_tombstones t where t.name = new.screenshot_path) then new.screenshot_path := null; return new; end if;
+    -- Only the account that uploaded the screenshot (or, for a signed-out upload, a signed-out sender) can
+    -- attach it, so nobody can claim someone else's pending upload by reusing its id.
+    if to_regclass('storage.objects') is not null and exists (
+           select 1 from storage.objects o where o.bucket_id = 'feedback-screenshots' and o.name = new.screenshot_path
+              and o.owner is distinct from new.user_id) then
+        new.screenshot_path := null;
+    end if;
     return new;
 end $$;
 drop trigger if exists feedback_screenshot_bind on public.feedback;
@@ -799,8 +844,11 @@ alter table public.admin_users alter column role set default 'viewer';
 create or replace function kova_private.keep_an_owner()
 returns trigger language plpgsql security definer set search_path = ''
 as $$ begin
-    if exists (select 1 from old_rows o where o.role = 'owner')
-       and not exists (select 1 from public.admin_users a where a.role = 'owner') then
+    if not exists (select 1 from old_rows o where o.role = 'owner') then return null; end if;
+    -- One owner change at a time. The check below runs after the lock with a fresh snapshot (read committed),
+    -- so two owners removing themselves at once cannot both see the other one still there.
+    perform pg_advisory_xact_lock(hashtextextended('kova-owners', 0));
+    if not exists (select 1 from public.admin_users a where a.role = 'owner') then
         raise exception 'Kova needs at least one owner: make someone else an owner first' using errcode = '42501';
     end if;
     return null;
@@ -1129,7 +1177,7 @@ as $$ declare pii boolean; svc boolean := auth.role() is not distinct from 'serv
                               from public.feedback where created_at >= since order by created_at desc limit 20) x),
         'admin_actions', (select count(*) from public.admin_audit_log where at >= since),
         'recipients', (select coalesce(json_agg(kova_private.email_for(u.email::text, pii)), '[]'::json) from public.admin_users a join auth.users u on u.id = a.user_id where a.digest and u.email is not null),
-        'recipient_list', case when svc and not masked then (select coalesce(json_agg(json_build_object('email', u.email, 'pii', a.role in ('owner', 'editor'))), '[]'::json)
+        'recipient_list', case when svc and not masked then (select coalesce(json_agg(json_build_object('user_id', a.user_id, 'email', u.email, 'pii', a.role in ('owner', 'editor'))), '[]'::json)
                                                from public.admin_users a join auth.users u on u.id = a.user_id where a.digest and u.email is not null) end);
 end $$;
 
@@ -1385,6 +1433,9 @@ do $$ declare t record; c text; r text; begin
         end loop;
     end loop;
 end $$;
+-- Tower triages feedback (status, note); nothing else on a row is editable through the API.
+revoke update on public.feedback from public, anon, authenticated;
+grant update (status, admin_note) on public.feedback to authenticated;
 -- Anonymous feedback stays insert-only, on the app's columns.
 revoke all on public.feedback from anon;
 grant insert (id, created_at, user_id, kind, message, contact, diagnostics, screenshot_path) on public.feedback to anon, authenticated;
