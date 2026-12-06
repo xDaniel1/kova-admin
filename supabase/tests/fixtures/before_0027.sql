@@ -14,3 +14,5 @@ insert into public.push_subscriptions (user_id, endpoint, p256dh, auth) values
 -- A feedback row whose screenshot does not follow the '<id>.jpg' rule (kept: the check is NOT VALID).
 insert into public.feedback (id, kind, message, screenshot_path)
 values ('dddddddd-0000-0000-0000-000000000001', 'bug', 'legacy', 'Legacy-Name.JPG');
+-- A SECURITY DEFINER function written without a search_path (0027 must pin one).
+create or replace function public.legacy_definer_probe() returns integer language sql security definer as $$ select 1 $$;

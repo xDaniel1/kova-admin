@@ -158,6 +158,8 @@ user_agent, user_id)`.
   - Columns: `(id, created_at, user_id, kind, message, contact, diagnostics, screenshot_path)`.
   - A guard sets `status = 'new'`, `admin_note = null` and `created_at <= now()`, and checks that `user_id`
     is the caller or null.
+  - The guard also refuses (22023) a message outside 1–4,000 characters, a contact over 254 characters,
+    diagnostics over 4 KB and a kind over 40 characters, in case a live table lacks those checks.
   - Limit: 10 an hour per account or IP.
 - `feedback.contact` cannot be selected directly. Tower reads it through `admin_feedback_contacts(ids)`:
   full for editors and owners, masked for viewers.
@@ -256,6 +258,14 @@ user_agent, user_id)`.
 `kova_private.run_digest()` reads `digest_secret` from Vault when it runs. The job is rescheduled as
 `select kova_private.run_digest()`, so the secret is no longer in `cron.job`. Old
 `cron.job_run_details` rows that contain it are deleted (or a notice tells you to delete them).
+
+### 12. search_path everywhere
+
+Every `SECURITY DEFINER` function in `public` and `kova_private` runs with a fixed `search_path`. The
+functions this migration writes use `''`. Any older or live-only definer function that set none gets
+`public, extensions, pg_temp`, the path API callers already had, with `pg_temp` last. A notice names each
+function pinned that way. Extension-owned functions are skipped. `CREATE` on schema `public` is revoked from
+`anon` and `authenticated`.
 
 ## RPC changes
 
@@ -389,7 +399,7 @@ its own clock.
 3. Applies 0003–0026: this checkout's migrations, plus 0021–0026 from `origin/feat/android-sync` and
    `origin/feat/ios-b81-sync` when fetched. `--main` skips those.
 4. Seeds pre-0027 data, then applies 0027 twice (rerunnable).
-5. Runs `0027_security_test.sql`, about 150 assertions made as anon, drivers, viewer, editor, owner and
+5. Runs `0027_security_test.sql`, about 160 assertions made as anon, drivers, viewer, editor, owner and
    the service role.
 6. Applies the rollback and runs `0027_rollback_test.sql`.
 7. Re-applies 0027 and runs the tests again.
@@ -419,7 +429,8 @@ It keeps everything no app depends on and that would re-open a finding:
 - the Vault-based digest job;
 - the new admin RPCs;
 - the `hidden_at` columns;
-- the revoked unused grants.
+- the revoked unused grants;
+- the pinned `search_path` on every definer function, and no `CREATE` on `public` for API roles.
 
 To return fully to the old digest job, re-run the pre-0027 `digest-cron.sql` from git history with a new
 secret. Re-apply 0027 afterwards with the migration file; it is rerunnable on top of the rollback, and

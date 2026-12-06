@@ -502,6 +502,13 @@ as $$ begin
     if new.user_id is not null and new.user_id is distinct from auth.uid() then
         raise exception 'Feedback is sent as yourself or anonymously' using errcode = '42501';
     end if;
+    -- Same bounds as the table's checks, enforced here too in case a live table lacks them.
+    if new.message is null or char_length(new.message) not between 1 and 4000 then
+        raise exception 'Feedback must be 1 to 4,000 characters' using errcode = '22023';
+    end if;
+    if new.contact is not null and char_length(new.contact) > 254 then raise exception 'Contact is too long' using errcode = '22023'; end if;
+    if new.diagnostics is not null and pg_column_size(new.diagnostics) > 4096 then raise exception 'Diagnostics are too large' using errcode = '22023'; end if;
+    if new.kind is null or char_length(new.kind) > 40 then raise exception 'Unknown feedback kind' using errcode = '22023'; end if;
     new.created_at := least(coalesce(new.created_at, now()), now());
     new.status := 'new';
     new.admin_note := null;
@@ -1320,6 +1327,25 @@ do $$ begin
         raise notice 'pg_cron is not installed; schedule kova_private.run_digest() once it is (see docs/security-migration.md).';
     end if;
 end $$;
+
+-- ===========================================================================================
+-- 11. Every SECURITY DEFINER function runs with a fixed search_path
+-- ===========================================================================================
+-- Functions written above use search_path = ''. Older ones (and ones only live) that set none ran with the
+-- caller's path; they get the path API callers already had, with pg_temp last so a temporary object can never
+-- shadow a table or function. Extension-owned functions are left to their extension.
+do $$ declare f record; path text; begin
+    path := case when exists (select 1 from pg_namespace where nspname = 'extensions') then 'public, extensions, pg_temp' else 'public, pg_temp' end;
+    for f in select p.oid::regprocedure as sig from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+              where n.nspname in ('public', 'kova_private') and p.prosecdef
+                and not exists (select 1 from unnest(coalesce(p.proconfig, '{}')) c where c like 'search_path=%')
+                and not exists (select 1 from pg_depend d where d.classid = 'pg_proc'::regclass and d.objid = p.oid and d.deptype = 'e') loop
+        execute format('alter function %s set search_path = %s', f.sig, path);
+        raise notice 'Pinned search_path on %', f.sig;
+    end loop;
+end $$;
+-- Nobody creates objects in public through the API roles (only migrations, as postgres, do).
+revoke create on schema public from public, anon, authenticated;
 
 notify pgrst, 'reload schema';
 commit;

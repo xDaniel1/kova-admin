@@ -246,6 +246,9 @@ insert into public.feedback (id, kind, message, created_at) values ('55555555-55
 select test.err($$insert into public.feedback (id, kind, message, status) values (gen_random_uuid(), 'bug', 'x', 'done')$$, '42501', 'feedback cannot set triage status');
 select test.err($$insert into public.feedback (id, kind, message, screenshot_path) values ('66666666-6666-6666-6666-666666666666', 'bug', 'x', 'other.jpg')$$, '23514', 'feedback screenshot must be <id>.jpg');
 select test.err($$insert into public.feedback (id, kind, message, user_id) values (gen_random_uuid(), 'bug', 'x', '00000000-0000-0000-0000-0000000000b1')$$, '42501', 'anonymous feedback cannot claim a user');
+select test.err($$insert into public.feedback (id, kind, message) values (gen_random_uuid(), 'bug', repeat('x', 4001))$$, '22023', 'feedback over 4,000 characters is refused');
+select test.err($$insert into public.feedback (id, kind, message, contact) values (gen_random_uuid(), 'bug', 'x', repeat('c', 255))$$, '22023', 'feedback contact over 254 characters is refused');
+select test.err($$insert into public.feedback (id, kind, message, diagnostics) values (gen_random_uuid(), 'bug', 'x', jsonb_build_object('blob', repeat(md5(random()::text), 300)))$$, '22023', 'feedback diagnostics over 4 KB are refused');
 select test.err($$select id from public.feedback$$, '42501', 'anon cannot read feedback');
 select test.as_('postgres');
 select test.ok((select created_at <= now() from public.feedback where id = '55555555-5555-5555-5555-555555555555'), 'future feedback time is clamped');
@@ -476,6 +479,14 @@ select test.err($$select public.report_coverage('bbbbbbbb-9999-9999-9999-9999999
 
 select test.ok((select proconfig = array['search_path=""'] from pg_proc where oid = 'public.delete_my_account()'::regprocedure), 'delete_my_account pins search_path');
 select test.ok((select proconfig = array['search_path=""'] from pg_proc where oid = 'public.speed_limits_in_box(double precision, double precision, double precision, double precision, integer)'::regprocedure), 'speed_limits_in_box pins search_path');
+select test.ok(not exists (select 1 from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+                            where n.nspname in ('public', 'kova_private') and p.prosecdef
+                              and not exists (select 1 from unnest(coalesce(p.proconfig, '{}')) c where c like 'search_path=%')),
+               'every SECURITY DEFINER function in public and kova_private pins search_path');
+select test.ok((select proconfig = array['search_path=public, extensions, pg_temp'] from pg_proc where oid = 'public.legacy_definer_probe()'::regprocedure),
+               'a pre-0027 definer function gets the API path with pg_temp last');
+select test.ok(not has_schema_privilege('anon', 'public', 'CREATE') and not has_schema_privilege('authenticated', 'public', 'CREATE'),
+               'API roles cannot create objects in public');
 select test.as_('00000000-0000-0000-0000-0000000000b5');
 select public.delete_my_account();
 select test.as_('postgres');
