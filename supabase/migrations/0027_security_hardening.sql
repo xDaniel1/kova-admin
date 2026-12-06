@@ -1,0 +1,1279 @@
+-- Migration 0027: security hardening (December 2026 review).
+--
+-- What changes, and the client contract that goes with it, is written up in docs/security-migration.md.
+-- In short:
+--   1. Traffic reports: public.traffic_reports becomes an owner-run, security-barrier view over
+--      kova_private.traffic_reports. Browser roles lose every privilege on the base table and on the
+--      kova_private schema. Inserts and deletes go through SECURITY DEFINER INSTEAD OF triggers that check
+--      auth.uid() themselves: id and created_at are server-made, blocked reporters and anyone over 10
+--      reports an hour are refused, and only the reporter or an editor may delete. Other people's reports
+--      are visible for two hours (what every app already asks for) and never once hidden by flags.
+--   2. Flags: one per hour cap (10), accounts at least a day old, never your own report, blocked accounts
+--      cannot flag. Three distinct flags HIDE a report (no automatic delete); an editor confirms or
+--      restores it in Tower (admin_resolve_flagged_report).
+--   3. A shared rate limiter (kova_private.rate_hits / kova_private.take) keyed by the signed-in user or a
+--      salted hash of the caller's IP, with global daily ceilings, on feedback, client_errors,
+--      report_client, report_coverage, reports, flags and screenshot uploads.
+--   4. client_errors inserts are bounded (lengths, app, user_id).
+--   5. feedback-screenshots: only '<feedback uuid>.jpg' names, 5 MB JPEG, bound to the feedback row,
+--      deletable only once no feedback row points at them, orphans listed for the daily cleanup.
+--   6. Push: one notification per event type per minute (the rest are counted into the next one), generic
+--      text, devices tied to admin_users (cascade) and to known push-service hosts.
+--   7. Roles: admin_log is internal, signing users out is owner-only, actions on another admin are
+--      owner-only, new admins default to viewer, refreshing the county cache needs write access, and
+--      viewers see neither synced places nor e-mail addresses or phone numbers (masked in every admin_*
+--      read; feedback.contact only through admin_feedback_contacts()).
+--   8. Optional MFA: with kova_private.settings require_admin_mfa = 'true' every role helper needs an aal2
+--      session. Off by default; owners turn it on from Tower (admin_set_require_mfa) after enrolling.
+--   9. Execute privileges: nothing in public or kova_private is executable by anon/authenticated unless
+--      listed in section 9; new functions no longer get PUBLIC/anon/authenticated execute by default.
+--      anon reads only app_config (key, value).
+--  10. speed_limits_in_box / cameras_in_box refuse boxes over 0.6° a side or non-finite corners,
+--      sync_snapshots are size-capped with a server-bounded updated_at, search_path is pinned, and
+--      report_client never rebinds an install that belongs to another account.
+--  11. The digest cron job reads its secret from Vault at run time instead of carrying it in cron.job.
+--
+-- Schema drift: traffic_report_flags, blocked_reporters and is_blocked_reporter come from the iOS repo's
+-- schema.sql, enforcement_cameras from its supabase/imports, client_errors from kova-web. Everything that
+-- touches them checks they exist (or creates them in their documented shape) first.
+--
+-- Apply after 0026, as the database owner, AFTER Tower is deployed from a build that includes this branch
+-- (older Tower builds read feedback with select=*, which the contact column grant refuses).
+-- Rerunnable. Functional rollback: supabase/rollback/0027_security_hardening_rollback.sql.
+begin;
+
+-- ===========================================================================================
+-- 0. Private settings, MFA gate and role helpers
+-- ===========================================================================================
+create schema if not exists kova_private;
+create table if not exists kova_private.settings (key text primary key, value text not null);
+revoke all on kova_private.settings from public, anon, authenticated;
+insert into kova_private.settings (key, value) values ('require_admin_mfa', 'false') on conflict (key) do nothing;
+-- Salt for hashed IP rate-limit keys (never leaves the database).
+insert into kova_private.settings (key, value)
+values ('rate_salt', md5(random()::text || clock_timestamp()::text) || md5(gen_random_uuid()::text))
+on conflict (key) do nothing;
+
+-- The caller's JWT claims (Supabase's auth.jwt() when present, else the raw GUC).
+create or replace function kova_private.jwt_claim(claim text)
+returns text language sql stable set search_path = ''
+as $$ select nullif(current_setting('request.jwt.claims', true), '')::jsonb ->> claim $$;
+
+-- True unless MFA is required and the session is not aal2.
+create or replace function kova_private.mfa_ok()
+returns boolean language sql stable security definer set search_path = ''
+as $$ select coalesce((select s.value from kova_private.settings s where s.key = 'require_admin_mfa'), 'false') <> 'true'
+          or coalesce(kova_private.jwt_claim('aal'), 'aal1') = 'aal2' $$;
+
+create or replace function public.is_admin()
+returns boolean language sql stable security definer set search_path = ''
+as $$ select exists (select 1 from public.admin_users where user_id = auth.uid()) and kova_private.mfa_ok(); $$;
+create or replace function public.admin_role()
+returns text language sql stable security definer set search_path = ''
+as $$ select role from public.admin_users where user_id = auth.uid() and kova_private.mfa_ok(); $$;
+create or replace function public.admin_can_write()
+returns boolean language sql stable security definer set search_path = ''
+as $$ select exists (select 1 from public.admin_users where user_id = auth.uid() and role in ('owner', 'editor')) and kova_private.mfa_ok(); $$;
+create or replace function public.admin_is_owner()
+returns boolean language sql stable security definer set search_path = ''
+as $$ select exists (select 1 from public.admin_users where user_id = auth.uid() and role = 'owner') and kova_private.mfa_ok(); $$;
+
+-- What Tower needs to know before is_admin() can be true: is this account listed, is MFA required, and
+-- what assurance level the session has. Answers only about the caller.
+create or replace function public.admin_mfa_status()
+returns json language sql stable security definer set search_path = ''
+as $$ select json_build_object(
+    'listed', exists (select 1 from public.admin_users where user_id = auth.uid()),
+    'role', (select role from public.admin_users where user_id = auth.uid()),
+    'required', coalesce((select s.value from kova_private.settings s where s.key = 'require_admin_mfa'), 'false') = 'true',
+    'aal', coalesce(kova_private.jwt_claim('aal'), 'aal1')) $$;
+
+-- Owners only. Turning it on needs an aal2 session, so the owner who flips it cannot lock themselves out.
+create or replace function public.admin_set_require_mfa(enabled boolean)
+returns void language plpgsql security definer set search_path = ''
+as $$ begin
+    if not public.admin_is_owner() then raise exception 'Owners only' using errcode = '42501'; end if;
+    if enabled and coalesce(kova_private.jwt_claim('aal'), 'aal1') <> 'aal2' then
+        raise exception 'Set up two-factor authentication and sign in with it before requiring it' using errcode = '42501';
+    end if;
+    insert into kova_private.settings (key, value) values ('require_admin_mfa', case when enabled then 'true' else 'false' end)
+    on conflict (key) do update set value = excluded.value;
+    insert into public.admin_audit_log (actor, action, target_type, target_id, details)
+    values (auth.uid(), 'admin_mfa_' || case when enabled then 'required' else 'optional' end, 'config', 'require_admin_mfa', null);
+end $$;
+
+create or replace function public.admin_whoami()
+returns json language plpgsql stable security definer set search_path = ''
+as $$ begin
+    if not public.is_admin() then raise exception 'Not an admin' using errcode = '42501'; end if;
+    return (select json_build_object('role', a.role, 'digest', a.digest,
+                'mfa_required', coalesce((select s.value from kova_private.settings s where s.key = 'require_admin_mfa'), 'false') = 'true',
+                'aal', coalesce(kova_private.jwt_claim('aal'), 'aal1'))
+              from public.admin_users a where a.user_id = auth.uid());
+end $$;
+
+-- E-mail addresses for viewers: first letter and domain only.
+create or replace function kova_private.mask_email(e text)
+returns text language sql immutable set search_path = ''
+as $$ select case when e is null then null
+                  when position('@' in e) > 1 then left(e, 1) || '•••@' || split_part(e, '@', 2)
+                  else '•••' end $$;
+create or replace function kova_private.email_for(e text, pii boolean)
+returns text language sql immutable set search_path = ''
+as $$ select case when pii then e else kova_private.mask_email(e) end $$;
+
+-- ===========================================================================================
+-- 1. Rate limiter
+-- ===========================================================================================
+create table if not exists kova_private.rate_hits (
+    key text not null,
+    window_start timestamptz not null,
+    hits integer not null default 0,
+    primary key (key, window_start)
+);
+create index if not exists rate_hits_window_idx on kova_private.rate_hits (window_start);
+revoke all on kova_private.rate_hits from public, anon, authenticated;
+
+-- One request header, from PostgREST's request.headers GUC.
+create or replace function kova_private.request_header(name text)
+returns text language sql stable set search_path = ''
+as $$ select nullif(trim(nullif(current_setting('request.headers', true), '')::json ->> name), '') $$;
+
+-- Who is asking: the account when signed in, else a salted hash of the client IP. cf-connecting-ip is set by
+-- the edge and cannot be supplied by the client; x-real-ip and the first x-forwarded-for hop are fallbacks.
+create or replace function kova_private.client_key()
+returns text language plpgsql stable security definer set search_path = ''
+as $$
+declare ip text;
+begin
+    if auth.uid() is not null then return 'u:' || auth.uid()::text; end if;
+    begin
+        ip := coalesce(kova_private.request_header('cf-connecting-ip'), kova_private.request_header('x-real-ip'),
+                       nullif(trim(split_part(kova_private.request_header('x-forwarded-for'), ',', 1)), ''), 'unknown');
+    exception when others then ip := 'unknown';
+    end;
+    return 'ip:' || encode(sha256(convert_to(left(ip, 64) || ':' || coalesce((select s.value from kova_private.settings s where s.key = 'rate_salt'), ''), 'UTF8')), 'hex');
+end $$;
+
+-- Counts one hit for key in the current window. True while the count is within limit.
+create or replace function kova_private.take(p_key text, p_limit integer, p_window interval)
+returns boolean language plpgsql volatile security definer set search_path = ''
+as $$
+declare w timestamptz := date_bin(p_window, now(), timestamptz '2000-01-01 00:00:00+00'); n integer;
+begin
+    insert into kova_private.rate_hits as r (key, window_start, hits) values (left(p_key, 200), w, 1)
+    on conflict (key, window_start) do update set hits = r.hits + 1
+    returning r.hits into n;
+    if random() < 0.005 then delete from kova_private.rate_hits where window_start < now() - interval '2 days'; end if;
+    return n <= p_limit;
+end $$;
+
+-- Per-caller limit, then a global daily ceiling for the scope. silent: return false instead of raising.
+-- Raises SQLSTATE PT429, which PostgREST turns into HTTP 429.
+create or replace function kova_private.enforce(p_scope text, p_limit integer, p_window interval, p_daily_global integer, p_silent boolean default false)
+returns boolean language plpgsql volatile security definer set search_path = ''
+as $$ begin
+    if not kova_private.take(p_scope || ':' || kova_private.client_key(), p_limit, p_window)
+       or not kova_private.take(p_scope || ':global', p_daily_global, interval '1 day') then
+        if p_silent then return false; end if;
+        raise exception 'Too many requests, try again later' using errcode = 'PT429';
+    end if;
+    return true;
+end $$;
+
+-- True for calls made through the API with the anon or authenticated key (not the SQL editor or service role).
+create or replace function kova_private.from_api()
+returns boolean language sql stable set search_path = ''
+as $$ select coalesce(kova_private.jwt_claim('role'), '') in ('anon', 'authenticated') $$;
+
+-- ===========================================================================================
+-- 2. Traffic reports
+-- ===========================================================================================
+do $$ begin
+    if to_regclass('kova_private.traffic_reports') is null and to_regclass('public.traffic_reports') is not null
+       and (select relkind from pg_class where oid = 'public.traffic_reports'::regclass) = 'r' then
+        alter table public.traffic_reports set schema kova_private;
+    end if;
+end $$;
+
+alter table kova_private.traffic_reports add column if not exists hidden_at timestamptz;
+alter table kova_private.traffic_reports add column if not exists hidden_reason text;
+do $$ begin
+    if not exists (select 1 from pg_constraint where conrelid = 'kova_private.traffic_reports'::regclass and conname = 'traffic_reports_not_future') then
+        alter table kova_private.traffic_reports add constraint traffic_reports_not_future check (created_at <= now() + interval '5 minutes') not valid;
+    end if;
+    if not exists (select 1 from pg_constraint where conrelid = 'kova_private.traffic_reports'::regclass and conname = 'traffic_reports_sane') then
+        alter table kova_private.traffic_reports add constraint traffic_reports_sane
+            check (latitude between -90 and 90 and longitude between -180 and 180 and char_length(kind) between 1 and 40) not valid;
+    end if;
+end $$;
+create index if not exists traffic_reports_hidden_idx on kova_private.traffic_reports (hidden_at) where hidden_at is not null;
+
+-- Browser roles never touch the base table or the private schema again.
+revoke all on kova_private.traffic_reports from public, anon, authenticated;
+grant all on kova_private.traffic_reports to service_role;
+revoke all on schema kova_private from public, anon, authenticated;
+grant usage on schema kova_private to service_role;
+
+-- Owner-run view: the rows a caller may see are decided here, not by the base table's policies.
+-- Signed out: nothing. Admins: everything with real reporter ids. Everyone else: their own reports, and
+-- other people's that are under two hours old and not hidden, with the reporter replaced by zeros.
+do $$ begin
+    if to_regclass('public.traffic_reports') is null then
+        execute 'create view public.traffic_reports as select r.id, r.user_id, r.kind, r.latitude, r.longitude, r.created_at from kova_private.traffic_reports r';
+    end if;
+end $$;
+create or replace view public.traffic_reports with (security_barrier = true) as
+select r.id,
+       case when r.user_id = (select auth.uid()) or (select public.is_admin()) then r.user_id
+            else '00000000-0000-0000-0000-000000000000'::uuid end as user_id,
+       r.kind, r.latitude, r.longitude, r.created_at
+from kova_private.traffic_reports r
+where (select auth.uid()) is not null
+  and ((select public.is_admin())
+       or r.user_id = (select auth.uid())
+       or (r.hidden_at is null and r.created_at > now() - interval '2 hours'));
+alter view public.traffic_reports set (security_invoker = false, security_barrier = true);
+alter view public.traffic_reports alter column id drop default;
+alter view public.traffic_reports alter column created_at drop default;
+comment on view public.traffic_reports is 'Traffic reports as each caller may see them (owner-run). Base table: kova_private.traffic_reports. Writes go through INSTEAD OF triggers.';
+
+-- Accounts that may not file or flag. Shape from the iOS schema.sql; created here if missing.
+create table if not exists public.blocked_reporters (
+    user_id uuid primary key references auth.users (id) on delete cascade,
+    reason text,
+    created_at timestamptz not null default now()
+);
+alter table public.blocked_reporters enable row level security;
+revoke all on public.blocked_reporters from public, anon, authenticated;
+
+create or replace function public.is_blocked_reporter()
+returns boolean language sql stable security definer set search_path = ''
+as $$ select exists (select 1 from public.blocked_reporters where user_id = auth.uid()); $$;
+
+-- Insert: the server decides id, reporter and time.
+create or replace function public.traffic_reports_insert()
+returns trigger language plpgsql security definer set search_path = ''
+as $$
+declare uid uuid := auth.uid();
+begin
+    if uid is null then raise exception 'Sign in to report' using errcode = '42501'; end if;
+    if new.user_id is not null and new.user_id <> uid then raise exception 'Reports are filed as yourself' using errcode = '42501'; end if;
+    if exists (select 1 from public.blocked_reporters b where b.user_id = uid) then
+        raise exception 'This account cannot file reports' using errcode = '42501';
+    end if;
+    if new.latitude is null or new.longitude is null or not (new.latitude between -90 and 90) or not (new.longitude between -180 and 180) then
+        raise exception 'Report location is out of range' using errcode = '22023';
+    end if;
+    if new.kind is null or char_length(new.kind) not between 1 and 40 then raise exception 'Unknown report kind' using errcode = '22023'; end if;
+    perform kova_private.enforce('report', 10, interval '1 hour', 5000);
+    insert into kova_private.traffic_reports (id, user_id, kind, latitude, longitude, created_at)
+    values (gen_random_uuid(), uid, new.kind, new.latitude, new.longitude, now())
+    returning id, user_id, kind, latitude, longitude, created_at
+         into new.id, new.user_id, new.kind, new.latitude, new.longitude, new.created_at;
+    return new;
+end $$;
+
+-- Delete: the reporter, or an editor/owner. Anything else is skipped, like a row RLS hides (0 rows).
+create or replace function public.traffic_reports_delete()
+returns trigger language plpgsql security definer set search_path = ''
+as $$
+declare uid uuid := auth.uid(); reporter uuid;
+begin
+    if uid is null then return null; end if;
+    select r.user_id into reporter from kova_private.traffic_reports r where r.id = old.id;
+    if not found then return null; end if;
+    if reporter is distinct from uid and not public.admin_can_write() then return null; end if;
+    delete from kova_private.traffic_reports r where r.id = old.id;
+    return old;
+end $$;
+
+drop trigger if exists traffic_reports_insert on public.traffic_reports;
+create trigger traffic_reports_insert instead of insert on public.traffic_reports for each row execute function public.traffic_reports_insert();
+drop trigger if exists traffic_reports_delete on public.traffic_reports;
+create trigger traffic_reports_delete instead of delete on public.traffic_reports for each row execute function public.traffic_reports_delete();
+
+revoke all on public.traffic_reports from public, anon, authenticated;
+grant select, insert, delete on public.traffic_reports to authenticated;
+grant select on public.traffic_reports to anon;  -- signed-out reads stay an empty list, as before
+grant all on public.traffic_reports to service_role;
+
+-- Tower's per-user report list, with explicit columns (no row type from the private schema).
+drop function if exists public.admin_user_reports(uuid, integer);
+create function public.admin_user_reports(target uuid, page_size integer default 100)
+returns table (id uuid, user_id uuid, kind text, latitude double precision, longitude double precision, created_at timestamptz, hidden_at timestamptz)
+language plpgsql stable security definer set search_path = ''
+as $$ begin
+    if not public.is_admin() then raise exception 'Not an admin' using errcode = '42501'; end if;
+    return query select r.id, r.user_id, r.kind::text, r.latitude::double precision, r.longitude::double precision, r.created_at, r.hidden_at
+        from kova_private.traffic_reports r where r.user_id = target
+        order by r.created_at desc limit least(greatest(page_size, 1), 500);
+end $$;
+
+create or replace function public.admin_purge_reports(older_than_days integer)
+returns integer language plpgsql security definer set search_path = ''
+as $$ declare n integer; begin
+    if not public.admin_can_write() then raise exception 'Editors and owners only' using errcode = '42501'; end if;
+    if older_than_days < 1 then raise exception 'Cutoff must be at least one day' using errcode = '22023'; end if;
+    delete from kova_private.traffic_reports where created_at < now() - make_interval(days => older_than_days);
+    get diagnostics n = row_count;
+    perform public.admin_log('reports_purged', 'report', 'bulk', jsonb_build_object('older_than_days', older_than_days, 'deleted', n));
+    return n;
+end $$;
+
+-- Nothing private is streamed over Realtime.
+do $$ declare r record; begin
+    if exists (select 1 from pg_publication where pubname = 'supabase_realtime') then
+        for r in select schemaname, tablename from pg_publication_tables
+                  where pubname = 'supabase_realtime'
+                    and (schemaname = 'kova_private'
+                         or (schemaname = 'public' and tablename in ('traffic_reports', 'traffic_report_flags', 'blocked_reporters', 'feedback',
+                             'client_errors', 'push_subscriptions', 'admin_users', 'admin_audit_log', 'admin_notes', 'admin_tags',
+                             'sync_snapshots', 'app_clients', 'app_client_days', 'coverage_cells'))) loop
+            execute format('alter publication supabase_realtime drop table %I.%I', r.schemaname, r.tablename);
+        end loop;
+    end if;
+end $$;
+
+-- ===========================================================================================
+-- 3. Flags: capped, aged accounts only, hide at three, editors decide
+-- ===========================================================================================
+create table if not exists public.traffic_report_flags (
+    report_id uuid not null references kova_private.traffic_reports (id) on delete cascade,
+    flagged_by uuid not null references auth.users (id) on delete cascade,
+    created_at timestamptz not null default now(),
+    primary key (report_id, flagged_by)
+);
+create index if not exists traffic_report_flags_flagged_by_idx on public.traffic_report_flags (flagged_by);
+alter table public.traffic_report_flags enable row level security;
+revoke all on public.traffic_report_flags from public, anon, authenticated;
+grant select, insert on public.traffic_report_flags to authenticated;  -- no select policy: rows stay unreadable
+grant all on public.traffic_report_flags to service_role;
+-- The old policy looked into the reports table as the caller; the checks now live in the trigger below.
+drop policy if exists "Users flag others' reports" on public.traffic_report_flags;
+drop policy if exists "Users flag as themselves" on public.traffic_report_flags;
+create policy "Users flag as themselves" on public.traffic_report_flags for insert to authenticated
+    with check (flagged_by = (select auth.uid()));
+
+create or replace function public.traffic_report_flags_guard()
+returns trigger language plpgsql security definer set search_path = ''
+as $$
+declare uid uuid := auth.uid(); joined timestamptz; reporter uuid; made timestamptz; hidden timestamptz;
+begin
+    if not kova_private.from_api() then new.created_at := coalesce(new.created_at, now()); return new; end if;
+    if uid is null or new.flagged_by is distinct from uid then raise exception 'Flags are made as yourself' using errcode = '42501'; end if;
+    new.created_at := now();
+    if exists (select 1 from public.blocked_reporters b where b.user_id = uid) then
+        raise exception 'This account cannot flag reports' using errcode = '42501';
+    end if;
+    select u.created_at into joined from auth.users u where u.id = uid;
+    if joined is null or joined > now() - interval '24 hours' then
+        raise exception 'New accounts can flag reports after their first day' using errcode = '42501';
+    end if;
+    select r.user_id, r.created_at, r.hidden_at into reporter, made, hidden from kova_private.traffic_reports r where r.id = new.report_id;
+    if not found then raise exception 'Report not found' using errcode = '23503'; end if;
+    if reporter = uid then raise exception 'You cannot flag your own report' using errcode = '42501'; end if;
+    -- Already hidden, expired, or already flagged by this account: nothing to add.
+    if hidden is not null or made < now() - interval '2 hours' then return null; end if;
+    if exists (select 1 from public.traffic_report_flags f where f.report_id = new.report_id and f.flagged_by = uid) then return null; end if;
+    perform kova_private.enforce('flag', 10, interval '1 hour', 2000);
+    return new;
+end $$;
+drop trigger if exists traffic_report_flags_guard on public.traffic_report_flags;
+create trigger traffic_report_flags_guard before insert on public.traffic_report_flags for each row execute function public.traffic_report_flags_guard();
+
+-- Three distinct flags hide the report from everyone but admins until an editor decides.
+create or replace function public.hide_heavily_flagged_report()
+returns trigger language plpgsql security definer set search_path = ''
+as $$ begin
+    if (select count(distinct f.flagged_by) from public.traffic_report_flags f where f.report_id = new.report_id) >= 3 then
+        update kova_private.traffic_reports set hidden_at = now(), hidden_reason = 'flags'
+         where id = new.report_id and hidden_at is null;
+    end if;
+    return new;
+end $$;
+drop trigger if exists remove_heavily_flagged_report on public.traffic_report_flags;
+drop function if exists public.remove_heavily_flagged_report();
+drop trigger if exists hide_heavily_flagged_report on public.traffic_report_flags;
+create trigger hide_heavily_flagged_report after insert on public.traffic_report_flags for each row execute function public.hide_heavily_flagged_report();
+
+-- Editors confirm (remove) or restore a hidden report.
+create or replace function public.admin_resolve_flagged_report(report uuid, decision text)
+returns void language plpgsql security definer set search_path = ''
+as $$
+declare r record; n integer;
+begin
+    if not public.admin_can_write() then raise exception 'Editors only' using errcode = '42501'; end if;
+    if decision not in ('remove', 'restore') then raise exception 'Decision is remove or restore' using errcode = '22023'; end if;
+    select * into r from kova_private.traffic_reports t where t.id = report;
+    if not found then raise exception 'Report not found' using errcode = 'P0002'; end if;
+    select count(*) into n from public.traffic_report_flags f where f.report_id = report;
+    if decision = 'remove' then
+        insert into public.admin_audit_log (actor, action, target_type, target_id, details)
+        values (auth.uid(), 'report_flags_confirmed', 'report', report::text, jsonb_build_object('kind', r.kind, 'flags', n, 'user_id', r.user_id));
+        delete from kova_private.traffic_reports t where t.id = report;
+    else
+        update kova_private.traffic_reports t set hidden_at = null, hidden_reason = null where t.id = report;
+        delete from public.traffic_report_flags f where f.report_id = report;
+        insert into public.admin_audit_log (actor, action, target_type, target_id, details)
+        values (auth.uid(), 'report_restored', 'report', report::text, jsonb_build_object('kind', r.kind, 'flags', n));
+    end if;
+end $$;
+
+create or replace function public.admin_moderation()
+returns json language plpgsql stable security definer set search_path = ''
+as $$ begin
+    if not public.is_admin() then raise exception 'Not an admin' using errcode = '42501'; end if;
+    return json_build_object(
+        'threshold', 3,
+        'hides', true,
+        'flags_30d', (select count(*) from public.traffic_report_flags where created_at > now() - interval '30 days'),
+        'hidden_count', (select count(*) from kova_private.traffic_reports where hidden_at is not null),
+        'flagged', (select coalesce(json_agg(x order by x.hidden_at desc nulls last, x.last desc), '[]'::json) from (
+            select f.report_id, count(*) as flags, max(f.created_at) as last, r.kind, r.latitude, r.longitude, r.user_id as reporter, r.created_at as reported_at,
+                   (r.id is null) as removed, r.hidden_at, r.hidden_reason
+              from public.traffic_report_flags f left join kova_private.traffic_reports r on r.id = f.report_id
+             group by f.report_id, r.id, r.kind, r.latitude, r.longitude, r.user_id, r.created_at, r.hidden_at, r.hidden_reason
+             order by max(f.created_at) desc limit 100) x),
+        'flaggers', (select coalesce(json_agg(x order by x.flags desc), '[]'::json) from (
+            select f.flagged_by as user_id, count(*) as flags, max(f.created_at) as last from public.traffic_report_flags f
+             where f.created_at > now() - interval '30 days' group by 1 order by 2 desc limit 20) x),
+        'blocked', (select coalesce(json_agg(b order by b.created_at desc), '[]'::json) from public.blocked_reporters b));
+end $$;
+
+-- Blocking another admin is an owner's call.
+create or replace function public.admin_block_reporter(target uuid, reason text default null)
+returns void language plpgsql security definer set search_path = ''
+as $$ begin
+    if not public.admin_can_write() then raise exception 'Editors only' using errcode = '42501'; end if;
+    if exists (select 1 from public.admin_users where user_id = target) and not public.admin_is_owner() then
+        raise exception 'Only owners can act on another admin' using errcode = '42501';
+    end if;
+    if not exists (select 1 from auth.users where id = target) then raise exception 'User not found' using errcode = 'P0002'; end if;
+    insert into public.blocked_reporters (user_id, reason) values (target, left(reason, 300)) on conflict (user_id) do update set reason = excluded.reason;
+    insert into public.admin_audit_log (actor, action, target_type, target_id, details) values (auth.uid(), 'reporter_blocked', 'user', target::text, jsonb_build_object('reason', left(reason, 300)));
+end $$;
+create or replace function public.admin_unblock_reporter(target uuid)
+returns void language plpgsql security definer set search_path = ''
+as $$ begin
+    if not public.admin_can_write() then raise exception 'Editors only' using errcode = '42501'; end if;
+    delete from public.blocked_reporters where user_id = target;
+    insert into public.admin_audit_log (actor, action, target_type, target_id) values (auth.uid(), 'reporter_unblocked', 'user', target::text);
+end $$;
+
+-- ===========================================================================================
+-- 4. Feedback and screenshots
+-- ===========================================================================================
+-- A screenshot is '<feedback id>.jpg' (lower-case UUID), the name every app uploads.
+do $$ begin
+    if not exists (select 1 from pg_constraint where conrelid = 'public.feedback'::regclass and conname = 'feedback_screenshot_path_bound') then
+        alter table public.feedback add constraint feedback_screenshot_path_bound
+            check (screenshot_path is null or screenshot_path = lower(id::text) || '.jpg') not valid;
+    end if;
+end $$;
+
+create or replace function public.feedback_guard()
+returns trigger language plpgsql security definer set search_path = ''
+as $$ begin
+    if not kova_private.from_api() then return new; end if;
+    if new.user_id is not null and new.user_id is distinct from auth.uid() then
+        raise exception 'Feedback is sent as yourself or anonymously' using errcode = '42501';
+    end if;
+    new.created_at := least(coalesce(new.created_at, now()), now());
+    new.status := 'new';
+    new.admin_note := null;
+    perform kova_private.enforce('feedback', 10, interval '1 hour', 1000);
+    return new;
+end $$;
+drop trigger if exists feedback_guard on public.feedback;
+create trigger feedback_guard before insert on public.feedback for each row execute function public.feedback_guard();
+
+-- Contact details are personal data: Tower reads them through admin_feedback_contacts() (masked for viewers).
+do $$ declare cols text; begin
+    select string_agg(quote_ident(a.attname), ', ' order by a.attnum) into cols
+      from pg_attribute a where a.attrelid = 'public.feedback'::regclass and a.attnum > 0 and not a.attisdropped and a.attname <> 'contact';
+    execute 'revoke select on public.feedback from anon, authenticated';
+    execute format('grant select (%s) on public.feedback to authenticated', cols);
+end $$;
+
+create or replace function public.admin_feedback_contacts(ids uuid[])
+returns table (id uuid, contact text) language plpgsql stable security definer set search_path = ''
+as $$
+#variable_conflict use_column
+declare pii boolean := public.admin_can_write();
+begin
+    if not public.is_admin() then raise exception 'Not an admin' using errcode = '42501'; end if;
+    return query select f.id, case when pii then f.contact::text when f.contact like '%@%' then kova_private.mask_email(f.contact) when f.contact is null then null else '•••' end
+        from public.feedback f where f.id = any(admin_feedback_contacts.ids[1:500]);
+end $$;
+
+-- Deletes feedback rows and returns their screenshot names, which Tower then removes from Storage
+-- (a screenshot can only be removed once no feedback row points at it).
+create or replace function public.admin_delete_feedback(ids uuid[])
+returns text[] language plpgsql security definer set search_path = ''
+as $$
+declare shots text[];
+begin
+    if not public.admin_can_write() then raise exception 'Editors and owners only' using errcode = '42501'; end if;
+    if cardinality(ids) > 500 then raise exception 'At most 500 at a time' using errcode = '22023'; end if;
+    with gone as (delete from public.feedback f where f.id = any(admin_delete_feedback.ids) returning f.screenshot_path)
+    select coalesce(array_agg(g.screenshot_path) filter (where g.screenshot_path is not null), '{}') into shots from gone g;
+    return shots;
+end $$;
+
+-- Storage policy helpers (run as owner: the uploader cannot read feedback).
+create or replace function public.feedback_screenshot_slot_open(object_name text)
+returns boolean language plpgsql volatile security definer set search_path = ''
+as $$
+declare fid uuid;
+begin
+    if object_name is null or object_name !~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jpg$' then return false; end if;
+    fid := left(object_name, 36)::uuid;
+    -- Open while no feedback row has this id yet (the apps upload first), or for a retry of the same
+    -- report within a day (the existing object then fails as a duplicate, as before).
+    if exists (select 1 from public.feedback f where f.id = fid
+               and (f.screenshot_path is distinct from object_name or f.created_at < now() - interval '1 day')) then
+        return false;
+    end if;
+    return kova_private.enforce('screenshot', 10, interval '1 hour', 500, true);
+end $$;
+create or replace function public.feedback_screenshot_referenced(object_name text)
+returns boolean language sql stable security definer set search_path = ''
+as $$ select exists (select 1 from public.feedback f where f.screenshot_path = object_name) $$;
+
+do $$ begin
+    if to_regclass('storage.buckets') is not null then
+        update storage.buckets set public = false, file_size_limit = 5242880, allowed_mime_types = array['image/jpeg']
+         where id = 'feedback-screenshots';
+    end if;
+    if to_regclass('storage.objects') is not null then
+        execute 'drop policy if exists "Anyone can upload feedback screenshots" on storage.objects';
+        execute $p$create policy "Anyone can upload feedback screenshots" on storage.objects for insert to anon, authenticated
+                   with check (bucket_id = 'feedback-screenshots' and public.feedback_screenshot_slot_open(name))$p$;
+        execute 'drop policy if exists "Admins delete feedback screenshots" on storage.objects';
+        execute $p$create policy "Admins delete feedback screenshots" on storage.objects for delete to authenticated
+                   using (bucket_id = 'feedback-screenshots' and (select public.admin_can_write()) and not public.feedback_screenshot_referenced(name))$p$;
+    end if;
+end $$;
+
+-- Screenshots no feedback row points at, older than a day. Called daily by tower-digest (service role),
+-- which removes them through the Storage API.
+create or replace function public.storage_orphan_screenshots(max_rows integer default 500)
+returns setof text language plpgsql stable security definer set search_path = ''
+as $$ begin
+    if to_regclass('storage.objects') is null then return; end if;
+    return query execute
+        'select o.name::text from storage.objects o
+          where o.bucket_id = ''feedback-screenshots'' and o.created_at < now() - interval ''1 day''
+            and not exists (select 1 from public.feedback f where f.screenshot_path = o.name)
+          order by o.created_at limit $1' using least(greatest(max_rows, 1), 1000);
+end $$;
+
+-- ===========================================================================================
+-- 5. client_errors: bounded, attributed only to the caller, rate limited (silently dropped when over)
+-- ===========================================================================================
+create or replace function public.client_errors_guard()
+returns trigger language plpgsql security definer set search_path = ''
+as $$ begin
+    if not kova_private.from_api() then return new; end if;
+    new.created_at := now();
+    if not kova_private.enforce('client_error', 30, interval '1 hour', 20000, true) then return null; end if;
+    return new;
+end $$;
+
+do $$ begin
+    if to_regclass('public.client_errors') is not null then
+        execute 'drop policy if exists "Anyone can file an error report" on public.client_errors';
+        execute $p$create policy "Anyone can file an error report" on public.client_errors for insert to anon, authenticated
+            with check (char_length(message) between 1 and 2000 and (stack is null or char_length(stack) <= 8000)
+                        and (url is null or char_length(url) <= 2000) and (user_agent is null or char_length(user_agent) <= 500)
+                        and app in ('web', 'ios', 'android') and (user_id is null or user_id = (select auth.uid())))$p$;
+        execute 'revoke all on public.client_errors from anon, authenticated';
+        execute 'grant insert (app, message, stack, url, user_agent, user_id) on public.client_errors to anon, authenticated';
+        execute 'grant select on public.client_errors to authenticated';  -- "Admins read error reports" policy still decides
+        execute 'drop trigger if exists client_errors_guard on public.client_errors';
+        execute 'create trigger client_errors_guard before insert on public.client_errors for each row execute function public.client_errors_guard()';
+    end if;
+end $$;
+
+-- ===========================================================================================
+-- 6. Push notifications
+-- ===========================================================================================
+do $$ begin
+    if to_regclass('public.push_subscriptions') is not null then
+        delete from public.push_subscriptions s where not exists (select 1 from public.admin_users a where a.user_id = s.user_id);
+        alter table public.push_subscriptions drop constraint if exists push_subscriptions_admin_fk;
+        alter table public.push_subscriptions add constraint push_subscriptions_admin_fk
+            foreign key (user_id) references public.admin_users (user_id) on delete cascade;
+        delete from public.push_subscriptions where endpoint !~ '^https://(fcm\.googleapis\.com|([a-z0-9-]+\.)+push\.apple\.com|updates\.push\.services\.mozilla\.com|([a-z0-9-]+\.)+notify\.windows\.com)(:443)?/';
+        alter table public.push_subscriptions drop constraint if exists push_subscriptions_endpoint_host;
+        alter table public.push_subscriptions add constraint push_subscriptions_endpoint_host
+            check (endpoint ~ '^https://(fcm\.googleapis\.com|([a-z0-9-]+\.)+push\.apple\.com|updates\.push\.services\.mozilla\.com|([a-z0-9-]+\.)+notify\.windows\.com)(:443)?/');
+    end if;
+end $$;
+
+create table if not exists kova_private.push_throttle (
+    event text primary key,
+    last_sent_at timestamptz,
+    suppressed integer not null default 0
+);
+revoke all on kova_private.push_throttle from public, anon, authenticated;
+
+-- A Vault secret by name, or null (Vault missing, or no such secret).
+create or replace function kova_private.vault_secret(secret_name text)
+returns text language plpgsql stable security definer set search_path = ''
+as $$
+declare v text;
+begin
+    if to_regclass('vault.decrypted_secrets') is null then return null; end if;
+    execute 'select decrypted_secret from vault.decrypted_secrets where name = $1 limit 1' into v using secret_name;
+    return v;
+exception when others then
+    return null;
+end $$;
+
+create or replace function kova_private.tower_push(event text, title text, body text, url text)
+returns void language plpgsql security definer set search_path = ''
+as $$
+declare u text; s text; k text;
+begin
+    select value into u from kova_private.settings where key = 'push_url';
+    s := coalesce(kova_private.vault_secret('tower_push_secret'), (select value from kova_private.settings where key = 'push_secret'));
+    select value into k from kova_private.settings where key = 'anon_key';
+    if u is null or s is null or k is null then return; end if;
+    perform net.http_post(
+        url := u,
+        body := jsonb_build_object('event', event, 'title', left(title, 120), 'body', left(body, 240), 'url', url),
+        headers := jsonb_build_object('Content-Type', 'application/json', 'Authorization', 'Bearer ' || k, 'x-tower-secret', s),
+        timeout_milliseconds := 5000);
+exception when others then
+    return;  -- never block the insert
+end $$;
+
+-- At most one push per event type per minute; events inside the minute are counted into the next push.
+-- Generic text: no message content or e-mail domain leaves the database through a push service.
+create or replace function kova_private.tower_push_event(event text, url text)
+returns void language plpgsql security definer set search_path = ''
+as $$
+declare t record; n integer;
+begin
+    insert into kova_private.push_throttle (event) values (tower_push_event.event) on conflict do nothing;
+    select * into t from kova_private.push_throttle p where p.event = tower_push_event.event for update;
+    if t.last_sent_at is not null and t.last_sent_at > now() - interval '1 minute' then
+        update kova_private.push_throttle p set suppressed = p.suppressed + 1 where p.event = tower_push_event.event;
+        return;
+    end if;
+    n := t.suppressed + 1;
+    update kova_private.push_throttle p set last_sent_at = now(), suppressed = 0 where p.event = tower_push_event.event;
+    perform kova_private.tower_push(tower_push_event.event,
+        case tower_push_event.event when 'feedback' then 'New feedback' else 'New Kova account' end,
+        case when n > 1 then n || ' new since the last notification. Open Tower to review.' else 'Open Tower to review.' end,
+        case when n > 1 then case tower_push_event.event when 'feedback' then '/#/feedback?status=new' else '/#/users' end else tower_push_event.url end);
+exception when others then
+    return;
+end $$;
+
+create or replace function kova_private.push_on_feedback()
+returns trigger language plpgsql security definer set search_path = ''
+as $$ begin
+    perform kova_private.tower_push_event('feedback', '/#/feedback/' || new.id::text);
+    return new;
+end $$;
+create or replace function kova_private.push_on_signup()
+returns trigger language plpgsql security definer set search_path = ''
+as $$ begin
+    perform kova_private.tower_push_event('signups', '/#/users/' || new.id::text);
+    return new;
+end $$;
+drop trigger if exists tower_push on public.feedback;
+create trigger tower_push after insert on public.feedback for each row execute function kova_private.push_on_feedback();
+drop trigger if exists tower_push on auth.users;
+create trigger tower_push after insert on auth.users for each row execute function kova_private.push_on_signup();
+
+-- ===========================================================================================
+-- 7. Roles
+-- ===========================================================================================
+alter table public.admin_users alter column role set default 'viewer';
+
+-- Internal: only the admin_* functions (running as owner) write the audit log.
+create or replace function public.admin_log(action text, target_type text, target_id text, details jsonb default null)
+returns void language plpgsql security definer set search_path = ''
+as $$ begin
+    if auth.uid() is not null and not public.is_admin() then raise exception 'Not an admin' using errcode = '42501'; end if;
+    insert into public.admin_audit_log (actor, action, target_type, target_id, details)
+    values (auth.uid(), action, target_type, target_id, details);
+end $$;
+
+create or replace function public.admin_sign_out_user(target uuid)
+returns integer language plpgsql security definer set search_path = ''
+as $$ declare n integer; begin
+    if not public.admin_is_owner() then raise exception 'Owners only' using errcode = '42501'; end if;
+    if target = auth.uid() then raise exception 'Use Sign out for your own account' using errcode = '42501'; end if;
+    delete from auth.sessions where user_id = target;
+    get diagnostics n = row_count;
+    perform public.admin_log('user_signed_out', 'user', target::text, jsonb_build_object('sessions', n));
+    return n;
+end $$;
+
+create or replace function public.admin_set_banned(target uuid, until_at timestamptz)
+returns void language plpgsql security definer set search_path = ''
+as $$ begin
+    if not public.admin_can_write() then raise exception 'Editors and owners only' using errcode = '42501'; end if;
+    if target = auth.uid() then raise exception 'You cannot disable your own account' using errcode = '42501'; end if;
+    if exists (select 1 from public.admin_users where user_id = target) and not public.admin_is_owner() then
+        raise exception 'Only owners can act on another admin' using errcode = '42501'; end if;
+    update auth.users set banned_until = until_at, updated_at = now() where id = target;
+    if not found then raise exception 'User not found' using errcode = 'P0002'; end if;
+    perform public.admin_log(case when until_at is null then 'user_enabled' else 'user_disabled' end, 'user', target::text,
+        case when until_at is null then null else jsonb_build_object('until', until_at) end);
+end $$;
+
+-- The audit trail keeps a deleted account's e-mail masked, not in full.
+create or replace function public.admin_delete_user(target uuid)
+returns void language plpgsql security definer set search_path = ''
+as $$ declare target_email text; begin
+    if not public.admin_is_owner() then raise exception 'Owners only' using errcode = '42501'; end if;
+    if target = auth.uid() then raise exception 'You cannot delete your own account from the console' using errcode = '42501'; end if;
+    select email into target_email from auth.users where id = target;
+    if not exists (select 1 from auth.users where id = target) then raise exception 'User not found' using errcode = 'P0002'; end if;
+    perform public.admin_log('user_deleted', 'user', target::text, jsonb_build_object('email', kova_private.mask_email(target_email)));
+    delete from auth.users where id = target;
+end $$;
+
+drop function if exists public.admin_grant(uuid);
+create or replace function public.admin_grant(target uuid, new_role text default 'viewer')
+returns void language plpgsql security definer set search_path = ''
+as $$ begin
+    if not public.admin_is_owner() then raise exception 'Owners only' using errcode = '42501'; end if;
+    if new_role not in ('owner', 'editor', 'viewer') then raise exception 'Unknown role' using errcode = '22023'; end if;
+    if not exists (select 1 from auth.users where id = target) then raise exception 'User not found' using errcode = 'P0002'; end if;
+    insert into public.admin_users (user_id, role) values (target, new_role)
+        on conflict (user_id) do update set role = excluded.role;
+    perform public.admin_log('admin_granted', 'user', target::text, jsonb_build_object('role', new_role));
+end $$;
+
+-- Reading the cached county mileage is for every admin; forcing the expensive recompute is not.
+create or replace function public.admin_speed_limit_counties(refresh boolean default false)
+returns json language plpgsql volatile security definer set search_path = ''
+as $$
+declare c record; v json;
+begin
+    if not public.is_admin() then raise exception 'Not an admin' using errcode = '42501'; end if;
+    if refresh and not public.admin_can_write() then raise exception 'Editors and owners only' using errcode = '42501'; end if;
+    select * into c from kova_private.admin_cache where key = 'speed_limit_counties';
+    if found and not refresh and c.computed_at > now() - interval '6 hours' then
+        return json_build_object('computed_at', c.computed_at, 'rows', c.value);
+    end if;
+    select coalesce(json_agg(x order by x.region, x.miles desc), '[]'::json) into v from (
+        select s.region, coalesce(s.county, '—') as county, count(*) as segments, round(sum(l.miles)::numeric, 1) as miles,
+               string_agg(distinct s.source, ', ') as sources,
+               min(s.mph) as min_mph, max(s.mph) as max_mph, round(avg(s.mph))::int as avg_mph,
+               count(*) filter (where s.mph >= 55) as highway_segments
+          from public.speed_limit_segments s
+          cross join lateral (
+              select coalesce(sum(3958.8 * 2 * asin(sqrt(least(1,
+                         power(sin(radians(lat - plat) / 2), 2) + cos(radians(plat)) * cos(radians(lat)) * power(sin(radians(lon - plon) / 2), 2))))), 0) as miles
+                from (select (e.p->>0)::float8 as lon, (e.p->>1)::float8 as lat,
+                             lag((e.p->>0)::float8) over (order by e.i) as plon, lag((e.p->>1)::float8) over (order by e.i) as plat
+                        from jsonb_array_elements(s.path) with ordinality e(p, i)) pts
+               where plat is not null) l
+         group by s.region, coalesce(s.county, '—')) x;
+    insert into kova_private.admin_cache (key, value, computed_at) values ('speed_limit_counties', v, now())
+        on conflict (key) do update set value = excluded.value, computed_at = excluded.computed_at;
+    return json_build_object('computed_at', now(), 'rows', v);
+end $$;
+
+-- Synced places are for editors and owners (support), not viewers.
+drop policy if exists "Admins read" on public.sync_snapshots;
+create policy "Admins read" on public.sync_snapshots for select to authenticated using ((select public.admin_can_write()));
+
+-- ---- Admin reads with e-mail addresses and phone numbers masked for viewers ----------------------
+create or replace function public.admin_user_overview()
+returns table (
+    user_id uuid, email text, display_name text, created_at timestamptz, last_sign_in_at timestamptz,
+    provider text, reports_count bigint, feedback_count bigint, has_sync boolean, sync_updated_at timestamptz,
+    favorites_count integer, recents_count integer, banned_until timestamptz, is_admin boolean
+)
+language plpgsql stable security definer set search_path = ''
+as $$ declare pii boolean := public.admin_can_write(); begin
+    if not public.is_admin() then raise exception 'Not an admin' using errcode = '42501'; end if;
+    return query
+        select u.id, kova_private.email_for(u.email::text, pii),
+            coalesce(u.raw_user_meta_data->>'full_name', u.raw_user_meta_data->>'name')::text,
+            u.created_at, u.last_sign_in_at,
+            u.raw_app_meta_data->>'provider', coalesce(r.n, 0::bigint), coalesce(f.n, 0::bigint),
+            s.user_id is not null, s.updated_at,
+            case when jsonb_typeof(s.favorites) = 'array' then jsonb_array_length(s.favorites) end,
+            case when jsonb_typeof(s.recents) = 'array' then jsonb_array_length(s.recents) end,
+            u.banned_until, a.user_id is not null
+        from auth.users u
+        left join (select t.user_id, count(*) n from kova_private.traffic_reports t group by t.user_id) r on r.user_id = u.id
+        left join (select t.user_id, count(*) n from public.feedback t group by t.user_id) f on f.user_id = u.id
+        left join public.sync_snapshots s on s.user_id = u.id
+        left join public.admin_users a on a.user_id = u.id;
+end $$;
+
+create or replace function public.admin_users_page(search text default null, filter text default null,
+    ascending boolean default false, page_size integer default 100, page_offset integer default 0)
+returns table (
+    user_id uuid, email text, display_name text, created_at timestamptz, last_sign_in_at timestamptz,
+    provider text, reports_count bigint, feedback_count bigint, has_sync boolean, sync_updated_at timestamptz,
+    favorites_count integer, recents_count integer, banned_until timestamptz, is_admin boolean
+)
+language plpgsql stable security definer set search_path = ''
+as $$
+declare pattern text := case when coalesce(trim(search), '') = '' then null
+    else '%' || replace(replace(replace(trim(search), '\', '\\'), '%', '\%'), '_', '\_') || '%' end;
+    pii boolean := public.admin_can_write();
+begin
+    if not public.is_admin() then raise exception 'Not an admin' using errcode = '42501'; end if;
+    return query
+    with page as (
+        select u.id, u.email::text as email, coalesce(u.raw_user_meta_data->>'full_name', u.raw_user_meta_data->>'name')::text as display_name,
+               u.created_at, u.last_sign_in_at, u.raw_app_meta_data->>'provider' as provider, u.banned_until
+        from auth.users u
+        where (pattern is null or (pii and u.email ilike pattern) or coalesce(u.raw_user_meta_data->>'full_name', u.raw_user_meta_data->>'name') ilike pattern
+               or u.id::text ilike pattern)
+          and (filter is distinct from 'admins' or exists (select 1 from public.admin_users a where a.user_id = u.id))
+          and (filter is distinct from 'disabled' or u.banned_until > now())
+          and (filter is distinct from 'sync' or exists (select 1 from public.sync_snapshots s where s.user_id = u.id))
+          and (filter is distinct from 'reporters' or exists (select 1 from kova_private.traffic_reports t where t.user_id = u.id))
+        order by case when ascending then u.last_sign_in_at end asc nulls last,
+                 case when not ascending then u.last_sign_in_at end desc nulls last, u.id
+        limit least(greatest(page_size, 1), 200) offset greatest(page_offset, 0)
+    )
+    select p.id, kova_private.email_for(p.email, pii), p.display_name, p.created_at, p.last_sign_in_at, p.provider,
+        (select count(*) from kova_private.traffic_reports t where t.user_id = p.id),
+        (select count(*) from public.feedback f where f.user_id = p.id),
+        s.user_id is not null, s.updated_at,
+        case when jsonb_typeof(s.favorites) = 'array' then jsonb_array_length(s.favorites) end,
+        case when jsonb_typeof(s.recents) = 'array' then jsonb_array_length(s.recents) end,
+        p.banned_until, a.user_id is not null
+    from page p
+    left join public.sync_snapshots s on s.user_id = p.id
+    left join public.admin_users a on a.user_id = p.id
+    order by case when ascending then p.last_sign_in_at end asc nulls last,
+             case when not ascending then p.last_sign_in_at end desc nulls last, p.id;
+end $$;
+
+create or replace function public.admin_user_detail(target uuid)
+returns json language plpgsql stable security definer set search_path = ''
+as $$ declare result json; pii boolean := public.admin_can_write(); begin
+    if not public.is_admin() then raise exception 'Not an admin' using errcode = '42501'; end if;
+    select json_build_object(
+        'user_id', u.id, 'email', kova_private.email_for(u.email::text, pii), 'phone', case when pii then u.phone::text end,
+        'pii', pii,
+        'display_name', coalesce(u.raw_user_meta_data->>'full_name', u.raw_user_meta_data->>'name'),
+        'avatar_url', u.raw_user_meta_data->>'avatar_url',
+        'created_at', u.created_at, 'last_sign_in_at', u.last_sign_in_at, 'updated_at', u.updated_at,
+        'email_confirmed_at', u.email_confirmed_at, 'banned_until', u.banned_until,
+        'provider', u.raw_app_meta_data->>'provider', 'providers', u.raw_app_meta_data->'providers',
+        'is_admin', exists (select 1 from public.admin_users a where a.user_id = u.id),
+        'identities', (select coalesce(json_agg(json_build_object('provider', i.provider, 'created_at', i.created_at, 'last_sign_in_at', i.last_sign_in_at) order by i.created_at), '[]'::json)
+                       from auth.identities i where i.user_id = u.id),
+        'reports_count', (select count(*) from kova_private.traffic_reports t where t.user_id = u.id),
+        'feedback_count', (select count(*) from public.feedback f where f.user_id = u.id),
+        'sync', (select json_build_object('updated_at', s.updated_at,
+                    'favorites_count', case when jsonb_typeof(s.favorites) = 'array' then jsonb_array_length(s.favorites) end,
+                    'recents_count', case when jsonb_typeof(s.recents) = 'array' then jsonb_array_length(s.recents) end)
+                 from public.sync_snapshots s where s.user_id = u.id))
+    into result from auth.users u where u.id = target;
+    return result;
+end $$;
+
+create or replace function public.admin_search(q text)
+returns json language plpgsql stable security definer set search_path = ''
+as $$ declare pattern text; pii boolean := public.admin_can_write(); begin
+    if not public.is_admin() then raise exception 'Not an admin' using errcode = '42501'; end if;
+    pattern := '%' || replace(replace(replace(trim(q), '\', '\\'), '%', '\%'), '_', '\_') || '%';
+    return json_build_object(
+        'users', (select coalesce(json_agg(x), '[]'::json) from (
+            select u.id as user_id, kova_private.email_for(u.email::text, pii) as email,
+                   coalesce(u.raw_user_meta_data->>'full_name', u.raw_user_meta_data->>'name') as display_name, u.last_sign_in_at
+            from auth.users u
+            where (pii and u.email ilike pattern) or u.id::text ilike pattern or coalesce(u.raw_user_meta_data->>'full_name', u.raw_user_meta_data->>'name') ilike pattern
+            order by u.last_sign_in_at desc nulls last limit 10) x),
+        'feedback', (select coalesce(json_agg(x), '[]'::json) from (
+            select f.id, f.kind, f.status, f.created_at, left(f.message, 160) as message,
+                   case when pii then f.contact when f.contact is null then null else kova_private.mask_email(f.contact) end as contact
+            from public.feedback f where f.message ilike pattern or (pii and f.contact ilike pattern) or f.admin_note ilike pattern or f.id::text ilike pattern
+            order by f.created_at desc limit 10) x),
+        'venues', (select coalesce(json_agg(x), '[]'::json) from (
+            select v.short_name, v.name, v.kind, v.enabled from public.venues v
+            where v.short_name ilike pattern or v.name ilike pattern order by v.short_name limit 10) x),
+        'feeds', (select coalesce(json_agg(x), '[]'::json) from (
+            select i.url, i.name, i.state, i.enabled from public.incident_feeds i
+            where i.name ilike pattern or i.url ilike pattern or i.state ilike pattern order by i.state limit 10) x),
+        'notes', (select coalesce(json_agg(x), '[]'::json) from (
+            select n.id, n.target_type, n.target_id, left(n.body, 160) as body, n.created_at from public.admin_notes n
+            where n.body ilike pattern order by n.created_at desc limit 10) x),
+        'tags', (select coalesce(json_agg(x), '[]'::json) from (
+            select t.target_type, t.target_id, t.tag from public.admin_tags t
+            where t.tag ilike pattern order by t.tag limit 20) x));
+end $$;
+
+create or replace function public.admin_activity(before_at timestamptz default null, page_size integer default 50, kinds text[] default null)
+returns table (at timestamptz, type text, actor uuid, target_type text, target_id text, summary text, details jsonb)
+language plpgsql stable security definer set search_path = ''
+as $$
+declare n integer := least(greatest(page_size, 1), 200); pii boolean := public.admin_can_write();
+begin
+    if not public.is_admin() then raise exception 'Not an admin' using errcode = '42501'; end if;
+    return query
+    select e.at, e.type, e.actor, e.target_type, e.target_id, e.summary, e.details from (
+        (select u.created_at as at, 'signup'::text as type, u.id as actor, 'user'::text as target_type, u.id::text as target_id,
+                coalesce(kova_private.email_for(u.email::text, pii), 'New account')::text as summary, jsonb_build_object('provider', u.raw_app_meta_data->>'provider') as details
+         from auth.users u
+         where (kinds is null or 'signup' = any(kinds)) and (before_at is null or u.created_at < before_at)
+         order by u.created_at desc limit n)
+        union all
+        (select u.last_sign_in_at, 'signin', u.id, 'user', u.id::text, coalesce(kova_private.email_for(u.email::text, pii), u.id::text)::text, null::jsonb
+         from auth.users u
+         where (kinds is null or 'signin' = any(kinds)) and u.last_sign_in_at is not null and u.last_sign_in_at <> u.created_at
+           and (before_at is null or u.last_sign_in_at < before_at)
+         order by u.last_sign_in_at desc limit n)
+        union all
+        (select t.created_at, 'report', t.user_id, 'report', t.id::text, t.kind::text, jsonb_build_object('latitude', t.latitude, 'longitude', t.longitude)
+         from kova_private.traffic_reports t
+         where (kinds is null or 'report' = any(kinds)) and (before_at is null or t.created_at < before_at)
+         order by t.created_at desc limit n)
+        union all
+        (select f.created_at, 'feedback', f.user_id, 'feedback', f.id::text, (f.kind || ': ' || left(f.message, 120))::text, jsonb_build_object('status', f.status)
+         from public.feedback f
+         where (kinds is null or 'feedback' = any(kinds)) and (before_at is null or f.created_at < before_at)
+         order by f.created_at desc limit n)
+        union all
+        (select l.at, l.action, l.actor, l.target_type, l.target_id, l.action::text,
+                case when pii or l.details is null then l.details else l.details - 'email' end
+         from public.admin_audit_log l
+         where (kinds is null or l.action = any(kinds)) and (before_at is null or l.at < before_at)
+         order by l.at desc limit n)
+    ) e
+    where e.at is not null
+    order by e.at desc limit n;
+end $$;
+
+create or replace function public.admin_user_labels(ids uuid[])
+returns table (user_id uuid, email text, display_name text)
+language plpgsql stable security definer set search_path = ''
+as $$ declare pii boolean := public.admin_can_write(); begin
+    if not public.is_admin() then raise exception 'Not an admin' using errcode = '42501'; end if;
+    return query select u.id, kova_private.email_for(u.email::text, pii), coalesce(u.raw_user_meta_data->>'full_name', u.raw_user_meta_data->>'name')::text
+        from auth.users u where u.id = any(ids[1:1000]);
+end $$;
+
+drop function if exists public.admin_list();
+create function public.admin_list()
+returns table (user_id uuid, email text, added_at timestamptz, last_sign_in_at timestamptz, role text, digest boolean)
+language plpgsql stable security definer set search_path = ''
+as $$ declare pii boolean := public.admin_can_write(); begin
+    if not public.is_admin() then raise exception 'Not an admin' using errcode = '42501'; end if;
+    return query select a.user_id, kova_private.email_for(u.email::text, pii), a.added_at, u.last_sign_in_at, a.role, a.digest
+        from public.admin_users a left join auth.users u on u.id = a.user_id order by a.added_at;
+end $$;
+
+create or replace function public.admin_messages()
+returns table (id uuid, audience text, user_id uuid, email text, title text, body text, level text, url text,
+    starts_at timestamptz, ends_at timestamptz, active boolean, created_at timestamptz, created_by uuid, reads bigint)
+language plpgsql stable security definer set search_path = ''
+as $$ declare pii boolean := public.admin_can_write(); begin
+    if not public.is_admin() then raise exception 'Not an admin' using errcode = '42501'; end if;
+    return query select m.id, m.audience, m.user_id, kova_private.email_for(u.email::text, pii), m.title, m.body, m.level, m.url, m.starts_at, m.ends_at,
+        m.active, m.created_at, m.created_by, (select count(*) from public.app_message_reads r where r.message_id = m.id)
+        from public.app_messages m left join auth.users u on u.id = m.user_id order by m.created_at desc limit 200;
+end $$;
+
+create or replace function public.admin_digest(since timestamptz default now() - interval '24 hours')
+returns json language plpgsql stable security definer set search_path = ''
+as $$ declare pii boolean; begin
+    if auth.role() is distinct from 'service_role' and not public.is_admin() then raise exception 'Not an admin' using errcode = '42501'; end if;
+    pii := auth.role() = 'service_role' or public.admin_can_write();
+    return json_build_object(
+        'since', since, 'until', now(),
+        'signups', (select count(*) from auth.users where created_at >= since),
+        'signups_list', (select coalesce(json_agg(x), '[]'::json) from (select kova_private.email_for(email::text, pii) as email, created_at, raw_app_meta_data->>'provider' as provider from auth.users where created_at >= since order by created_at desc limit 20) x),
+        'active_users', (select count(*) from auth.users where last_sign_in_at >= since),
+        'total_users', (select count(*) from auth.users),
+        'reports', (select count(*) from kova_private.traffic_reports where created_at >= since),
+        'reports_by_kind', (select coalesce(json_object_agg(kind, n), '{}'::json) from (select kind, count(*) n from kova_private.traffic_reports where created_at >= since group by kind) x),
+        'feedback', (select count(*) from public.feedback where created_at >= since),
+        'feedback_new_total', (select count(*) from public.feedback where status = 'new'),
+        'feedback_list', (select coalesce(json_agg(x), '[]'::json) from (select id, kind, left(message, 280) as message,
+                              case when pii then contact when contact is null then null else kova_private.mask_email(contact) end as contact, created_at
+                              from public.feedback where created_at >= since order by created_at desc limit 20) x),
+        'admin_actions', (select count(*) from public.admin_audit_log where at >= since),
+        'recipients', (select coalesce(json_agg(kova_private.email_for(u.email::text, pii)), '[]'::json) from public.admin_users a join auth.users u on u.id = a.user_id where a.digest and u.email is not null));
+end $$;
+
+-- ===========================================================================================
+-- 8. App-facing functions: bounded inputs, rate limits, pinned search_path
+-- ===========================================================================================
+-- Check-ins. Never moves an install that belongs to one account onto another; rate limited (silently).
+create or replace function public.report_client(install_id uuid, platform text, app_version text, build text default null,
+                                                os_version text default null, channel text default null, config_keys text[] default null)
+returns void language plpgsql security definer set search_path = ''
+as $$
+#variable_conflict use_column
+declare ch text := case when lower(report_client.channel) in ('production', 'beta', 'test', 'dev') then lower(report_client.channel) else 'production' end;
+        keys text[]; uid uuid := auth.uid(); bound uuid;
+begin
+    if report_client.install_id is null then raise exception 'install_id is required' using errcode = '22023'; end if;
+    if report_client.platform is null or report_client.platform not in ('ios', 'android', 'web') then raise exception 'Unknown platform' using errcode = '22023'; end if;
+    if report_client.app_version is null or char_length(trim(report_client.app_version)) = 0 then raise exception 'app_version is required' using errcode = '22023'; end if;
+    if not kova_private.take('client:install:' || report_client.install_id::text, 30, interval '1 hour') then return; end if;
+    if not kova_private.enforce('client', 60, interval '1 hour', 500000, true) then return; end if;
+    select c.user_id into bound from public.app_clients c where c.install_id = report_client.install_id;
+    if bound is not null and uid is not null and bound <> uid then return; end if;
+    if report_client.config_keys is not null then
+        select array_agg(distinct left(k, 64)) into keys from (select unnest(report_client.config_keys[1:64]) k) x where k ~ '^[a-z0-9_.]+$';
+        keys := coalesce(keys, '{}');
+    end if;
+    insert into public.app_clients (install_id, platform, app_version, build, os_version, user_id, channel, config_keys)
+    values (report_client.install_id, report_client.platform, left(report_client.app_version, 32), left(report_client.build, 32),
+            left(report_client.os_version, 64), uid, ch, keys)
+    on conflict (install_id) do update set platform = excluded.platform, app_version = excluded.app_version,
+        build = excluded.build, os_version = excluded.os_version, channel = excluded.channel,
+        config_keys = case when report_client.config_keys is not null then excluded.config_keys
+                           when public.app_clients.platform = excluded.platform and public.app_clients.app_version is not distinct from excluded.app_version
+                                and public.app_clients.build is not distinct from excluded.build then public.app_clients.config_keys
+                           else null end,
+        user_id = coalesce(public.app_clients.user_id, excluded.user_id), last_seen = now();
+    if public.client_counted(report_client.platform, left(report_client.app_version, 32), left(report_client.build, 32), ch) then
+        insert into public.app_client_days (day, platform, install_id, user_id)
+        values ((now() at time zone 'utc')::date, report_client.platform, report_client.install_id, uid)
+        on conflict (day, platform, install_id) do update
+            set user_id = coalesce(public.app_client_days.user_id, excluded.user_id);
+    end if;
+end $$;
+
+-- Coverage: finite in-range cells only, at most 100 per call and 1,000 miles per call, at most 2,000 cells per
+-- install per day; rate limited (silently).
+create or replace function public.report_coverage(install_id uuid, platform text, app_version text, cells jsonb)
+returns void language plpgsql security definer set search_path = ''
+as $$
+#variable_conflict use_column
+declare c jsonb; m real; lat numeric; lon numeric; budget real := 1000; today date := (now() at time zone 'utc')::date; held integer; reg text;
+begin
+    if report_coverage.install_id is null then raise exception 'install_id is required' using errcode = '22023'; end if;
+    if report_coverage.platform is null or report_coverage.platform not in ('ios', 'android', 'web') then raise exception 'Unknown platform' using errcode = '22023'; end if;
+    if cells is null or jsonb_typeof(cells) <> 'array' or jsonb_array_length(cells) > 100 then raise exception 'cells must be an array of at most 100' using errcode = '22023'; end if;
+    if not kova_private.take('coverage:install:' || report_coverage.install_id::text, 30, interval '1 hour') then return; end if;
+    if not kova_private.enforce('coverage', 60, interval '1 hour', 200000, true) then return; end if;
+    select count(*) into held from public.coverage_cells t
+     where t.day = today and t.platform = report_coverage.platform and t.install_id = report_coverage.install_id;
+    for c in select * from jsonb_array_elements(cells) loop
+        continue when jsonb_typeof(c) <> 'object' or jsonb_typeof(c->'lat') <> 'number' or jsonb_typeof(c->'lon') <> 'number'
+                   or jsonb_typeof(c->'miles') <> 'number';
+        lat := round((c->>'lat')::numeric, 1); lon := round((c->>'lon')::numeric, 1);
+        continue when lat not between -90 and 90 or lon not between -180 and 180;
+        m := least(greatest((c->>'miles')::real, 0), 500, budget);
+        continue when m <= 0;
+        if not exists (select 1 from public.coverage_cells t where t.day = today and t.platform = report_coverage.platform
+                         and t.install_id = report_coverage.install_id and t.cell_lat = lat and t.cell_lon = lon) then
+            continue when held >= 2000;
+            held := held + 1;
+        end if;
+        budget := budget - m;
+        reg := case when c->>'region' ~ '^[A-Za-z0-9_-]{1,32}$' then c->>'region' end;
+        insert into public.coverage_cells as t (day, platform, install_id, cell_lat, cell_lon, region, app_version,
+                                                miles, miles_limit_db, miles_limit_osm, miles_limit_none, miles_rural, miles_sparse)
+        values (today, report_coverage.platform, report_coverage.install_id, lat, lon, reg, left(report_coverage.app_version, 32), m,
+                least(greatest(case when jsonb_typeof(c->'limit_db') = 'number' then (c->>'limit_db')::real else 0 end, 0), m),
+                least(greatest(case when jsonb_typeof(c->'limit_osm') = 'number' then (c->>'limit_osm')::real else 0 end, 0), m),
+                least(greatest(case when jsonb_typeof(c->'limit_none') = 'number' then (c->>'limit_none')::real else 0 end, 0), m),
+                least(greatest(case when jsonb_typeof(c->'rural') = 'number' then (c->>'rural')::real else 0 end, 0), m),
+                least(greatest(case when jsonb_typeof(c->'sparse') = 'number' then (c->>'sparse')::real else 0 end, 0), m))
+        on conflict (day, platform, install_id, cell_lat, cell_lon) do update set
+            miles = least(t.miles + excluded.miles, 2000),
+            miles_limit_db = least(t.miles_limit_db + excluded.miles_limit_db, 2000),
+            miles_limit_osm = least(t.miles_limit_osm + excluded.miles_limit_osm, 2000),
+            miles_limit_none = least(t.miles_limit_none + excluded.miles_limit_none, 2000),
+            miles_rural = least(t.miles_rural + excluded.miles_rural, 2000),
+            miles_sparse = least(t.miles_sparse + excluded.miles_sparse, 2000),
+            region = coalesce(excluded.region, t.region), app_version = excluded.app_version, updated_at = now();
+        exit when budget <= 0;
+    end loop;
+end $$;
+
+-- Box queries: finite corners, south <= north, west <= east, at most 0.6° a side.
+create or replace function kova_private.check_box(p_south double precision, p_west double precision, p_north double precision, p_east double precision)
+returns void language plpgsql immutable set search_path = ''
+as $$ begin
+    if p_south is null or p_west is null or p_north is null or p_east is null
+       or p_south in ('NaN'::float8, 'Infinity'::float8, '-Infinity'::float8) or p_north in ('NaN'::float8, 'Infinity'::float8, '-Infinity'::float8)
+       or p_west in ('NaN'::float8, 'Infinity'::float8, '-Infinity'::float8) or p_east in ('NaN'::float8, 'Infinity'::float8, '-Infinity'::float8)
+       or p_south < -90 or p_north > 90 or p_west < -180 or p_east > 180 or p_south > p_north or p_west > p_east then
+        raise exception 'Box corners must be finite, in range and ordered' using errcode = '22023';
+    end if;
+    if p_north - p_south > 0.6 or p_east - p_west > 0.6 then
+        raise exception 'Box is larger than 0.6 degrees a side' using errcode = '22023';
+    end if;
+end $$;
+
+create or replace function public.speed_limits_in_box(p_south double precision, p_west double precision, p_north double precision, p_east double precision, p_max integer default 6000)
+returns jsonb language plpgsql stable security definer set search_path = '' as $f$
+begin
+    perform kova_private.check_box(p_south, p_west, p_north, p_east);
+    return (select coalesce(jsonb_agg(jsonb_build_object('mph', t.mph, 'path', t.path, 'authoritative', t.authoritative)), '[]'::jsonb)
+    from (
+        select s.mph, s.path, s.authoritative
+        from public.speed_limit_segments s
+        where box(point(s.west, s.south), point(s.east, s.north)) && box(point(p_west, p_south), point(p_east, p_north))
+          and s.region <> all (public.disabled_regions('speed_limits'))
+          and s.source <> all (public.disabled_regions('speed_limit_sources'))
+        order by s.authoritative desc, s.id
+        limit least(greatest(coalesce(p_max, 6000), 1), 8000)
+    ) t);
+end $f$;
+
+do $$ begin
+    if to_regclass('public.enforcement_cameras') is not null then
+        execute $fn$
+        create or replace function public.cameras_in_box(p_south double precision, p_west double precision, p_north double precision, p_east double precision)
+        returns json language plpgsql stable security definer set search_path = ''
+        as $body$ begin
+            perform kova_private.check_box(p_south, p_west, p_north, p_east);
+            return (select coalesce(json_agg(json_build_object('id', c.id, 'kind', c.kind, 'lat', c.lat, 'lon', c.lon,
+                    'bearing', c.travel_bearing, 'mph', c.mph, 'name', c.name)), '[]'::json)
+               from (select * from public.enforcement_cameras e
+                      where e.lat between p_south and p_north and e.lon between p_west and p_east
+                        and e.source <> all (public.disabled_regions('camera_sources'))
+                      limit 2000) c);
+        end $body$
+        $fn$;
+    end if;
+end $$;
+
+create or replace function public.delete_my_account()
+returns void language plpgsql security definer set search_path = ''
+as $$ begin
+    if auth.uid() is null then raise exception 'not signed in' using errcode = '42501'; end if;
+    delete from auth.users where id = auth.uid();
+end $$;
+
+-- Sync snapshots: size caps and an updated_at the server bounds (never in the future, so a client clock
+-- set ahead cannot make one snapshot win every later merge).
+do $$ begin
+    if not exists (select 1 from pg_constraint where conrelid = 'public.sync_snapshots'::regclass and conname = 'sync_snapshots_size_cap') then
+        alter table public.sync_snapshots add constraint sync_snapshots_size_cap
+            check (pg_column_size(favorites) <= 1048576 and pg_column_size(recents) <= 524288) not valid;
+    end if;
+end $$;
+create or replace function public.sync_snapshots_touch()
+returns trigger language plpgsql set search_path = ''
+as $$ begin
+    new.updated_at := least(coalesce(new.updated_at, now()), now());
+    return new;
+end $$;
+drop trigger if exists sync_snapshots_touch on public.sync_snapshots;
+create trigger sync_snapshots_touch before insert or update on public.sync_snapshots for each row execute function public.sync_snapshots_touch();
+revoke all on public.sync_snapshots from anon;
+
+-- ===========================================================================================
+-- 9. Execute privileges and table grants
+-- ===========================================================================================
+-- Start from nothing for the API roles on every function in public and kova_private (extension functions
+-- excluded), keep the service role, then grant back only what clients call.
+do $$ declare f record; begin
+    for f in select p.oid::regprocedure as sig
+               from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+              where n.nspname in ('public', 'kova_private') and p.prokind in ('f', 'p')
+                and not exists (select 1 from pg_depend d where d.classid = 'pg_proc'::regclass and d.objid = p.oid and d.deptype = 'e') loop
+        execute format('revoke all on routine %s from public, anon, authenticated', f.sig);
+        execute format('grant execute on routine %s to service_role', f.sig);
+    end loop;
+end $$;
+
+do $$ declare f record; begin
+    -- Apps, signed in or not. is_admin is the traffic_reports view's helper and answers only about the caller.
+    for f in select p.oid::regprocedure as sig from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+              where n.nspname = 'public' and p.proname in ('report_client', 'report_coverage', 'speed_limits_in_box', 'cameras_in_box', 'disabled_regions', 'is_admin') loop
+        execute format('grant execute on function %s to anon, authenticated', f.sig);
+    end loop;
+    -- Apps, signed in. Storage policy helpers run inside the storage API as the caller.
+    for f in select p.oid::regprocedure as sig from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+              where n.nspname = 'public' and p.proname in ('delete_my_account', 'admin_mfa_status') loop
+        execute format('grant execute on function %s to authenticated', f.sig);
+    end loop;
+    for f in select p.oid::regprocedure as sig from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+              where n.nspname = 'public' and p.proname in ('feedback_screenshot_slot_open', 'feedback_screenshot_referenced') loop
+        execute format('grant execute on function %s to anon, authenticated', f.sig);
+    end loop;
+    -- Tower: every admin_* function checks the caller's role itself. admin_log is internal.
+    for f in select p.oid::regprocedure as sig from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+              where n.nspname = 'public' and p.proname like 'admin\_%' and p.prokind = 'f'
+                and p.prorettype <> 'trigger'::regtype
+                and p.proname not in ('admin_log', 'admin_audit_trigger', 'admin_touch_updated_at') loop
+        execute format('grant execute on function %s to authenticated', f.sig);
+    end loop;
+end $$;
+
+-- New functions get no execute for PUBLIC/anon/authenticated unless a migration grants it.
+alter default privileges revoke execute on functions from public;
+alter default privileges in schema public revoke execute on functions from anon, authenticated;
+alter default privileges in schema kova_private revoke all on tables from anon, authenticated;
+do $$ begin
+    if exists (select 1 from pg_roles where rolname = 'supabase_admin') then
+        begin
+            execute 'alter default privileges for role supabase_admin revoke execute on functions from public';
+            execute 'alter default privileges for role supabase_admin in schema public revoke execute on functions from anon, authenticated';
+        exception when insufficient_privilege then
+            raise notice 'Could not change supabase_admin default privileges (needs that role); postgres defaults were changed.';
+        end;
+    end if;
+end $$;
+
+-- Signed-out apps read only (key, value) of app_config. Tower (authenticated) keeps the full rows.
+revoke select on public.app_config from anon;
+grant select (key, value) on public.app_config to anon;
+
+-- Private tables the API roles never need directly.
+do $$ declare t text; begin
+    foreach t in array array['admin_users', 'admin_audit_log', 'admin_notes', 'admin_tags', 'push_subscriptions', 'app_clients',
+                             'app_client_days', 'coverage_cells', 'test_builds', 'data_regions', 'app_message_reads'] loop
+        if to_regclass('public.' || t) is not null then execute format('revoke all on public.%I from anon', t); end if;
+    end loop;
+    if to_regclass('public.admin_users') is not null then execute 'revoke all on public.admin_users from authenticated'; end if;
+end $$;
+-- Anonymous feedback stays insert-only, on the app's columns.
+revoke all on public.feedback from anon;
+grant insert (id, created_at, user_id, kind, message, contact, diagnostics, screenshot_path) on public.feedback to anon, authenticated;
+
+-- ===========================================================================================
+-- 10. Digest cron: secret from Vault at run time
+-- ===========================================================================================
+-- After applying: select vault.create_secret('<DIGEST_SECRET>', 'digest_secret');  (and rotate the secret:
+-- the old one sat in cron.job and cron.job_run_details).
+create or replace function kova_private.run_digest()
+returns void language plpgsql security definer set search_path = ''
+as $$
+declare s text := kova_private.vault_secret('digest_secret'); u text;
+begin
+    if s is null then raise notice 'digest_secret is not in Vault; digest skipped'; return; end if;
+    u := coalesce((select value from kova_private.settings where key = 'digest_url'),
+                  'https://fbumdslhguoytlhlrkyr.supabase.co/functions/v1/tower-digest');
+    perform net.http_post(url := u, body := '{}'::jsonb,
+        headers := jsonb_build_object('Content-Type', 'application/json', 'x-digest-secret', s), timeout_milliseconds := 10000);
+end $$;
+revoke all on function kova_private.run_digest() from public, anon, authenticated;
+
+do $$ begin
+    if to_regclass('cron.job') is not null then
+        if exists (select 1 from cron.job where jobname = 'tower-digest') then
+            perform cron.unschedule('tower-digest');
+        end if;
+        perform cron.schedule('tower-digest', '0 13 * * *', 'select kova_private.run_digest()');
+        begin
+            if to_regclass('cron.job_run_details') is not null then
+                delete from cron.job_run_details where command like '%x-digest-secret%';
+            end if;
+        exception when insufficient_privilege then
+            raise notice 'Could not clear old digest runs from cron.job_run_details; delete them by hand (see docs/security-migration.md).';
+        end;
+    else
+        raise notice 'pg_cron is not installed; schedule kova_private.run_digest() once it is (see docs/security-migration.md).';
+    end if;
+end $$;
+
+notify pgrst, 'reload schema';
+commit;

@@ -1,0 +1,469 @@
+-- Tests for migration 0027 (security hardening). Run by supabase/tests/run.sh against a throwaway local
+-- Postgres with supabase/tests/stubs.sql standing in for Supabase. Everything happens in one transaction
+-- that is rolled back, so the file can run again (e.g. after the rollback and a re-apply).
+-- Callers are simulated with SET ROLE plus request.jwt.claims / request.headers, as PostgREST sets them.
+\set ON_ERROR_STOP 1
+\o /dev/null
+begin;
+
+create schema test;
+grant usage on schema test to anon, authenticated, service_role;
+create table test.results (n serial primary key, ok boolean not null, msg text not null);
+grant all on test.results to anon, authenticated, service_role;
+grant usage on sequence test.results_n_seq to anon, authenticated, service_role;
+
+-- Act as someone: 'postgres' (the owner), 'anon', 'service', or a user id (authenticated).
+create function test.as_(who text, aal text default 'aal1', ip text default '203.0.113.9') returns void language plpgsql as $$
+begin
+    execute 'reset role';
+    perform set_config('request.headers', json_build_object('cf-connecting-ip', ip)::text, true);
+    if who = 'postgres' then
+        perform set_config('request.jwt.claims', '', true);
+    elsif who = 'anon' then
+        perform set_config('request.jwt.claims', json_build_object('role', 'anon')::text, true);
+        execute 'set local role anon';
+    elsif who = 'service' then
+        perform set_config('request.jwt.claims', json_build_object('role', 'service_role')::text, true);
+        execute 'set local role service_role';
+    else
+        perform set_config('request.jwt.claims', json_build_object('sub', who, 'role', 'authenticated', 'aal', aal)::text, true);
+        execute 'set local role authenticated';
+    end if;
+end $$;
+create function test.ok(cond boolean, msg text) returns void language plpgsql as $$
+begin
+    insert into test.results (ok, msg) values (coalesce(cond, false), msg);
+    if not coalesce(cond, false) then raise warning 'FAIL: %', msg; end if;
+end $$;
+create function test.err(sql text, state text, msg text) returns void language plpgsql as $$
+begin
+    execute sql;
+    perform test.ok(false, msg || ' (expected ' || state || ', no error)');
+exception when others then
+    perform test.ok(sqlstate = state, msg || case when sqlstate = state then '' else ' (expected ' || state || ', got ' || sqlstate || ': ' || sqlerrm || ')' end);
+end $$;
+create function test.count(sql text) returns bigint language plpgsql as $$
+declare n bigint; begin execute 'select count(*) from (' || sql || ') x' into n; return n; end $$;
+grant execute on all functions in schema test to anon, authenticated, service_role;
+
+-- People. a1 owner, a2 editor, a3 viewer; b1..b4 ordinary drivers (a few days old), b5 brand new, b6 blocked.
+insert into auth.users (id, email, phone, created_at) values
+    ('00000000-0000-0000-0000-0000000000a1', 'owner@kova.test', null, now() - interval '30 days'),
+    ('00000000-0000-0000-0000-0000000000a2', 'editor@kova.test', null, now() - interval '30 days'),
+    ('00000000-0000-0000-0000-0000000000a3', 'viewer@kova.test', null, now() - interval '30 days'),
+    ('00000000-0000-0000-0000-0000000000b1', 'alice@example.com', '+15550001', now() - interval '3 days'),
+    ('00000000-0000-0000-0000-0000000000b2', 'bob@example.com', null, now() - interval '3 days'),
+    ('00000000-0000-0000-0000-0000000000b3', 'carol@example.com', null, now() - interval '3 days'),
+    ('00000000-0000-0000-0000-0000000000b4', 'dave@example.com', null, now() - interval '3 days'),
+    ('00000000-0000-0000-0000-0000000000b5', 'newbie@example.com', null, now() - interval '1 hour'),
+    ('00000000-0000-0000-0000-0000000000b6', 'blocked@example.com', null, now() - interval '3 days');
+insert into public.admin_users (user_id, role) values
+    ('00000000-0000-0000-0000-0000000000a1', 'owner'), ('00000000-0000-0000-0000-0000000000a2', 'editor'),
+    ('00000000-0000-0000-0000-0000000000a3', 'viewer');
+insert into public.blocked_reporters (user_id, reason) values ('00000000-0000-0000-0000-0000000000b6', 'test');
+insert into public.sync_snapshots (user_id, favorites, recents) values ('00000000-0000-0000-0000-0000000000b1', '[{"title":"Home"}]', '[]');
+
+-- =====================================================================================================
+-- 1. Traffic reports
+-- =====================================================================================================
+select test.as_('anon');
+select test.ok(test.count('select * from public.traffic_reports') = 0, 'anon reads no reports');
+select test.err($$insert into public.traffic_reports (kind, latitude, longitude) values ('Hazard', 1, 1)$$, '42501', 'anon cannot file a report');
+select test.err($$select * from kova_private.traffic_reports$$, '42501', 'anon has no access to kova_private');
+
+select test.as_('00000000-0000-0000-0000-0000000000b1');
+insert into public.traffic_reports (id, user_id, kind, latitude, longitude, created_at)
+values ('11111111-1111-1111-1111-111111111111', '00000000-0000-0000-0000-0000000000b1', 'Hazard', 38.9, -77.0, now() + interval '3 days');
+select test.ok(not exists (select 1 from public.traffic_reports where id = '11111111-1111-1111-1111-111111111111'), 'client-supplied report id is ignored');
+select test.ok((select count(*) = 1 and bool_and(created_at <= now() + interval '1 second') and bool_and(user_id = '00000000-0000-0000-0000-0000000000b1')
+                from public.traffic_reports), 'report gets server time and the caller as reporter');
+select test.err($$insert into public.traffic_reports (user_id, kind, latitude, longitude) values ('00000000-0000-0000-0000-0000000000b2', 'Hazard', 1, 1)$$, '42501', 'cannot file as someone else');
+select test.err($$insert into public.traffic_reports (kind, latitude, longitude) values ('Hazard', 'NaN', 1)$$, '22023', 'non-finite latitude refused');
+select test.err($$insert into public.traffic_reports (kind, latitude, longitude) values ('Hazard', 91, 1)$$, '22023', 'out-of-range latitude refused');
+select test.err($$select * from kova_private.traffic_reports$$, '42501', 'signed-in user has no access to kova_private');
+select test.err($$update public.traffic_reports set kind = 'x'$$, '42501', 'reports cannot be updated');
+
+select test.as_('00000000-0000-0000-0000-0000000000b6');
+select test.err($$insert into public.traffic_reports (kind, latitude, longitude) values ('Hazard', 1, 1)$$, '42501', 'blocked reporter cannot file');
+
+select test.as_('00000000-0000-0000-0000-0000000000b2');
+select test.ok((select count(*) = 1 and bool_and(user_id = '00000000-0000-0000-0000-000000000000') from public.traffic_reports), 'others see the report with the reporter hidden');
+delete from public.traffic_reports;
+select test.as_('postgres');
+select test.ok((select count(*) from kova_private.traffic_reports) = 1, 'a stranger cannot delete someone else''s report');
+
+-- Older and hidden reports.
+insert into kova_private.traffic_reports (id, user_id, kind, latitude, longitude, created_at) values
+    ('22222222-2222-2222-2222-222222222222', '00000000-0000-0000-0000-0000000000b3', 'Accident', 40, -74, now() - interval '3 hours'),
+    ('33333333-3333-3333-3333-333333333333', '00000000-0000-0000-0000-0000000000b3', 'Accident', 40, -74, now() - interval '10 minutes');
+update kova_private.traffic_reports set hidden_at = now() where id = '33333333-3333-3333-3333-333333333333';
+select test.as_('00000000-0000-0000-0000-0000000000b2');
+select test.ok(not exists (select 1 from public.traffic_reports where id in ('22222222-2222-2222-2222-222222222222', '33333333-3333-3333-3333-333333333333')),
+               'others do not see reports older than two hours or hidden ones');
+select test.as_('00000000-0000-0000-0000-0000000000b3');
+select test.ok((select count(*) from public.traffic_reports where user_id = '00000000-0000-0000-0000-0000000000b3') = 2, 'a reporter still sees their own old and hidden reports');
+select test.as_('00000000-0000-0000-0000-0000000000a3');
+select test.ok((select count(*) from public.traffic_reports) = 3, 'admins see every report');
+select test.ok(exists (select 1 from public.traffic_reports where user_id = '00000000-0000-0000-0000-0000000000b3'), 'admins see real reporter ids');
+delete from public.traffic_reports where id = '22222222-2222-2222-2222-222222222222';
+select test.as_('postgres');
+select test.ok(exists (select 1 from kova_private.traffic_reports where id = '22222222-2222-2222-2222-222222222222'), 'a viewer cannot delete reports');
+select test.as_('00000000-0000-0000-0000-0000000000a2');
+delete from public.traffic_reports where id = '22222222-2222-2222-2222-222222222222';
+select test.as_('00000000-0000-0000-0000-0000000000b1');
+delete from public.traffic_reports where user_id = '00000000-0000-0000-0000-0000000000b1';
+select test.as_('postgres');
+select test.ok(not exists (select 1 from kova_private.traffic_reports where id = '22222222-2222-2222-2222-222222222222'), 'an editor can delete any report');
+select test.ok(not exists (select 1 from kova_private.traffic_reports where user_id = '00000000-0000-0000-0000-0000000000b1'), 'a reporter can delete their own report');
+select test.ok(exists (select 1 from public.admin_audit_log where action = 'report_deleted' and actor = '00000000-0000-0000-0000-0000000000a2'), 'editor deletion is audited');
+
+-- Ten reports an hour.
+select test.as_('00000000-0000-0000-0000-0000000000b4');
+do $$ declare i integer; got text := null; begin
+    for i in 1..11 loop
+        begin
+            insert into public.traffic_reports (kind, latitude, longitude) values ('Hazard', 10 + i * 0.01, 10);
+        exception when others then got := i || ':' || sqlstate; exit;
+        end;
+    end loop;
+    perform test.ok(got = '11:PT429', 'eleventh report in an hour is refused with PT429 (got ' || coalesce(got, 'none') || ')');
+end $$;
+
+select test.as_('postgres');
+select test.ok((select relkind = 'v' and coalesce(array_to_string(reloptions, ','), '') like '%security_barrier=true%'
+                       and coalesce(array_to_string(reloptions, ','), '') like '%security_invoker=false%'
+                  from pg_class where oid = 'public.traffic_reports'::regclass), 'traffic_reports is an owner-run security-barrier view');
+select test.ok(not has_schema_privilege('authenticated', 'kova_private', 'usage') and not has_schema_privilege('anon', 'kova_private', 'usage'), 'no usage on kova_private for API roles');
+select test.ok(not exists (select 1 from pg_publication_tables where pubname = 'supabase_realtime'
+                           and (schemaname = 'kova_private' or tablename in ('feedback', 'traffic_reports'))), 'private tables are out of the realtime publication');
+
+-- =====================================================================================================
+-- 2. Flags
+-- =====================================================================================================
+insert into kova_private.traffic_reports (id, user_id, kind, latitude, longitude, created_at) values
+    ('44444444-4444-4444-4444-444444444444', '00000000-0000-0000-0000-0000000000b1', 'Road Closed', 41, -73, now());
+select test.as_('00000000-0000-0000-0000-0000000000b5');
+select test.err($$insert into public.traffic_report_flags (report_id, flagged_by) values ('44444444-4444-4444-4444-444444444444', '00000000-0000-0000-0000-0000000000b5')$$, '42501', 'accounts under a day old cannot flag');
+select test.as_('00000000-0000-0000-0000-0000000000b1');
+select test.err($$insert into public.traffic_report_flags (report_id, flagged_by) values ('44444444-4444-4444-4444-444444444444', '00000000-0000-0000-0000-0000000000b1')$$, '42501', 'cannot flag your own report');
+select test.as_('00000000-0000-0000-0000-0000000000b6');
+select test.err($$insert into public.traffic_report_flags (report_id, flagged_by) values ('44444444-4444-4444-4444-444444444444', '00000000-0000-0000-0000-0000000000b6')$$, '42501', 'blocked accounts cannot flag');
+select test.as_('00000000-0000-0000-0000-0000000000b2');
+select test.err($$insert into public.traffic_report_flags (report_id, flagged_by) values ('44444444-4444-4444-4444-444444444444', '00000000-0000-0000-0000-0000000000b3')$$, '42501', 'cannot flag as someone else');
+insert into public.traffic_report_flags (report_id, flagged_by) values ('44444444-4444-4444-4444-444444444444', '00000000-0000-0000-0000-0000000000b2');
+insert into public.traffic_report_flags (report_id, flagged_by) values ('44444444-4444-4444-4444-444444444444', '00000000-0000-0000-0000-0000000000b2');
+-- Android sends flags as an upsert with ignoreDuplicates (ON CONFLICT DO NOTHING).
+insert into public.traffic_report_flags (report_id, flagged_by) values ('44444444-4444-4444-4444-444444444444', '00000000-0000-0000-0000-0000000000b2') on conflict do nothing;
+select test.ok(true, 'a repeated flag (plain or upsert) is accepted silently');
+select test.as_('00000000-0000-0000-0000-0000000000b3');
+insert into public.traffic_report_flags (report_id, flagged_by) values ('44444444-4444-4444-4444-444444444444', '00000000-0000-0000-0000-0000000000b3');
+select test.as_('postgres');
+select test.ok((select hidden_at is null from kova_private.traffic_reports where id = '44444444-4444-4444-4444-444444444444'), 'two flags do not hide a report');
+select test.as_('00000000-0000-0000-0000-0000000000b4');
+insert into public.traffic_report_flags (report_id, flagged_by) values ('44444444-4444-4444-4444-444444444444', '00000000-0000-0000-0000-0000000000b4');
+select test.as_('postgres');
+select test.ok((select hidden_at is not null from kova_private.traffic_reports where id = '44444444-4444-4444-4444-444444444444'), 'three flags hide the report (not deleted)');
+select test.as_('00000000-0000-0000-0000-0000000000b2');
+select test.ok(not exists (select 1 from public.traffic_reports where id = '44444444-4444-4444-4444-444444444444'), 'a hidden report leaves other people''s maps');
+select test.ok(test.count('select * from public.traffic_report_flags') = 0, 'flags are not readable');
+select test.as_('00000000-0000-0000-0000-0000000000a3');
+select test.ok(exists (select 1 from json_array_elements(public.admin_moderation() -> 'flagged') f
+                       where f ->> 'report_id' = '44444444-4444-4444-4444-444444444444' and f ->> 'hidden_at' is not null and (f ->> 'flags')::int = 3),
+               'moderation lists the hidden report with its flags');
+select test.err($$select public.admin_resolve_flagged_report('44444444-4444-4444-4444-444444444444', 'restore')$$, '42501', 'viewers cannot resolve flags');
+select test.as_('00000000-0000-0000-0000-0000000000a2');
+select public.admin_resolve_flagged_report('44444444-4444-4444-4444-444444444444', 'restore');
+select test.as_('postgres');
+select test.ok((select hidden_at is null from kova_private.traffic_reports where id = '44444444-4444-4444-4444-444444444444')
+               and not exists (select 1 from public.traffic_report_flags where report_id = '44444444-4444-4444-4444-444444444444'), 'restore unhides and clears flags');
+select test.as_('00000000-0000-0000-0000-0000000000a2');
+select public.admin_resolve_flagged_report('44444444-4444-4444-4444-444444444444', 'remove');
+select test.as_('postgres');
+select test.ok(not exists (select 1 from kova_private.traffic_reports where id = '44444444-4444-4444-4444-444444444444')
+               and exists (select 1 from public.admin_audit_log where action = 'report_flags_confirmed'), 'remove deletes and audits');
+
+-- Ten flags an hour.
+insert into kova_private.traffic_reports (id, user_id, kind, latitude, longitude, created_at)
+select gen_random_uuid(), '00000000-0000-0000-0000-0000000000b1', 'Hazard', 20 + g * 0.01, 20, now() from generate_series(1, 12) g;
+select test.as_('00000000-0000-0000-0000-0000000000b3');
+do $$ declare r record; i integer := 0; got text := null; begin
+    for r in select id from public.traffic_reports where latitude >= 20 and latitude < 21 order by latitude loop
+        i := i + 1;
+        begin
+            insert into public.traffic_report_flags (report_id, flagged_by) values (r.id, '00000000-0000-0000-0000-0000000000b3');
+        exception when others then got := i || ':' || sqlstate; exit;
+        end;
+    end loop;
+    -- b3 already flagged once this hour above.
+    perform test.ok(got = '10:PT429', 'flags beyond ten an hour are refused (got ' || coalesce(got, 'none') || ')');
+end $$;
+
+-- =====================================================================================================
+-- 3. Rate limiter, feedback, client_errors
+-- =====================================================================================================
+select test.as_('postgres');
+select test.ok(kova_private.take('t:x', 2, interval '1 hour') and kova_private.take('t:x', 2, interval '1 hour') and not kova_private.take('t:x', 2, interval '1 hour'), 'take() allows the limit then refuses');
+
+select test.as_('anon', 'aal1', '198.51.100.1');
+do $$ declare i integer; got text := null; begin
+    for i in 1..11 loop
+        begin
+            insert into public.feedback (id, kind, message) values (gen_random_uuid(), 'bug', 'msg ' || i);
+        exception when others then got := i || ':' || sqlstate; exit;
+        end;
+    end loop;
+    perform test.ok(got = '11:PT429', 'eleventh feedback an hour from one IP is refused (got ' || coalesce(got, 'none') || ')');
+end $$;
+select test.as_('anon', 'aal1', '198.51.100.2');
+insert into public.feedback (id, kind, message, created_at) values ('55555555-5555-5555-5555-555555555555', 'idea', 'from another IP', now() + interval '1 day');
+select test.err($$insert into public.feedback (id, kind, message, status) values (gen_random_uuid(), 'bug', 'x', 'done')$$, '42501', 'feedback cannot set triage status');
+select test.err($$insert into public.feedback (id, kind, message, screenshot_path) values ('66666666-6666-6666-6666-666666666666', 'bug', 'x', 'other.jpg')$$, '23514', 'feedback screenshot must be <id>.jpg');
+select test.err($$insert into public.feedback (id, kind, message, user_id) values (gen_random_uuid(), 'bug', 'x', '00000000-0000-0000-0000-0000000000b1')$$, '42501', 'anonymous feedback cannot claim a user');
+select test.err($$select id from public.feedback$$, '42501', 'anon cannot read feedback');
+select test.as_('postgres');
+select test.ok((select created_at <= now() from public.feedback where id = '55555555-5555-5555-5555-555555555555'), 'future feedback time is clamped');
+update public.feedback set contact = 'alice@example.com', user_id = '00000000-0000-0000-0000-0000000000b1' where id = '55555555-5555-5555-5555-555555555555';
+select test.as_('00000000-0000-0000-0000-0000000000b2');
+select test.ok(test.count('select id from public.feedback') = 0, 'drivers read no feedback');
+select test.as_('00000000-0000-0000-0000-0000000000a3');
+select test.ok(test.count('select id, message from public.feedback') > 0, 'viewers read feedback');
+select test.err($$select contact from public.feedback$$, '42501', 'viewers cannot read feedback.contact directly');
+select test.ok((select contact from public.admin_feedback_contacts(array['55555555-5555-5555-5555-555555555555']::uuid[])) = 'a•••@example.com', 'viewers get masked contacts');
+select test.as_('00000000-0000-0000-0000-0000000000a2');
+select test.ok((select contact from public.admin_feedback_contacts(array['55555555-5555-5555-5555-555555555555']::uuid[])) = 'alice@example.com', 'editors get full contacts');
+
+select test.as_('anon', 'aal1', '198.51.100.3');
+insert into public.client_errors (app, message, url, user_agent) values ('web', 'boom', 'https://app.kovamaps.com/', 'UA');
+select test.err($$insert into public.client_errors (app, message) values ('evil', 'boom')$$, '42501', 'client_errors app must be web/ios/android');
+select test.err($$insert into public.client_errors (app, message, url) values ('web', 'boom', repeat('u', 2001))$$, '42501', 'client_errors url is capped');
+select test.err($$insert into public.client_errors (app, message, user_agent) values ('web', 'boom', repeat('u', 501))$$, '42501', 'client_errors user_agent is capped');
+select test.err($$insert into public.client_errors (app, message, user_id) values ('web', 'boom', '00000000-0000-0000-0000-0000000000b1')$$, '42501', 'anon error reports cannot claim a user');
+select test.err($$insert into public.client_errors (app, message, created_at) values ('web', 'boom', now())$$, '42501', 'client_errors created_at is server-set');
+select test.err($$select * from public.client_errors$$, '42501', 'anon cannot read client_errors');
+do $$ declare i integer; begin for i in 1..40 loop insert into public.client_errors (app, message) values ('web', 'loop ' || i); end loop; end $$;
+select test.as_('postgres');
+select test.ok((select count(*) from public.client_errors) = 30, 'client_errors over 30 an hour per IP are dropped silently (kept ' || (select count(*) from public.client_errors) || ')');
+select test.as_('00000000-0000-0000-0000-0000000000b1');
+select test.err($$insert into public.client_errors (app, message, user_id) values ('ios', 'boom', '00000000-0000-0000-0000-0000000000b2')$$, '42501', 'error reports cannot claim another user');
+insert into public.client_errors (app, message, user_id) values ('ios', 'mine', '00000000-0000-0000-0000-0000000000b1');
+select test.ok(true, 'error reports may name the caller');
+
+-- =====================================================================================================
+-- 4. Screenshots
+-- =====================================================================================================
+select test.as_('postgres');
+insert into storage.buckets (id, name, public) values ('feedback-screenshots', 'feedback-screenshots', true) on conflict (id) do update set public = true, file_size_limit = null, allowed_mime_types = null;
+-- The migration ran before this bucket row existed in the stubs; run its bucket update again here.
+update storage.buckets set public = false, file_size_limit = 5242880, allowed_mime_types = array['image/jpeg'] where id = 'feedback-screenshots';
+select test.as_('anon', 'aal1', '198.51.100.4');
+select test.err($$insert into storage.objects (bucket_id, name) values ('feedback-screenshots', '../evil.jpg')$$, '42501', 'arbitrary screenshot names are refused');
+select test.err($$insert into storage.objects (bucket_id, name) values ('feedback-screenshots', '77777777-7777-7777-7777-777777777777.png')$$, '42501', 'only .jpg screenshots');
+insert into storage.objects (bucket_id, name) values ('feedback-screenshots', '77777777-7777-7777-7777-777777777777.jpg');
+insert into public.feedback (id, kind, message, screenshot_path) values ('77777777-7777-7777-7777-777777777777', 'bug', 'with shot', '77777777-7777-7777-7777-777777777777.jpg');
+select test.err($$insert into storage.objects (bucket_id, name) values ('feedback-screenshots', '77777777-7777-7777-7777-777777777777.jpg')$$, '23505', 'a retried upload of the same report fails as a duplicate, as before');
+select test.err($$insert into storage.objects (bucket_id, name) values ('feedback-screenshots', '55555555-5555-5555-5555-555555555555.jpg')$$, '42501', 'cannot attach a screenshot to someone else''s existing feedback');
+update storage.objects set name = 'x.jpg';
+select test.as_('postgres');
+select test.ok(test.count($$select 1 from storage.objects where name = 'x.jpg'$$) = 0, 'screenshots cannot be renamed or overwritten');
+select test.as_('00000000-0000-0000-0000-0000000000a2');
+delete from storage.objects where name = '77777777-7777-7777-7777-777777777777.jpg';
+select test.as_('postgres');
+select test.ok(exists (select 1 from storage.objects where name = '77777777-7777-7777-7777-777777777777.jpg'), 'a screenshot still attached to feedback cannot be deleted');
+select test.as_('00000000-0000-0000-0000-0000000000a3');
+select test.err($$select public.admin_delete_feedback(array['77777777-7777-7777-7777-777777777777']::uuid[])$$, '42501', 'viewers cannot delete feedback');
+select test.as_('00000000-0000-0000-0000-0000000000a2');
+select test.ok(public.admin_delete_feedback(array['77777777-7777-7777-7777-777777777777']::uuid[]) = array['77777777-7777-7777-7777-777777777777.jpg'], 'admin_delete_feedback returns the bound screenshot');
+delete from storage.objects where name = '77777777-7777-7777-7777-777777777777.jpg';
+select test.as_('postgres');
+select test.ok(not exists (select 1 from storage.objects where name = '77777777-7777-7777-7777-777777777777.jpg'), 'the screenshot can be deleted once its feedback is gone');
+insert into storage.objects (bucket_id, name, created_at) values ('feedback-screenshots', '88888888-8888-8888-8888-888888888888.jpg', now() - interval '2 days');
+select test.as_('service');
+select test.ok('88888888-8888-8888-8888-888888888888.jpg' in (select public.storage_orphan_screenshots()), 'orphaned screenshots are listed for cleanup');
+select test.as_('anon');
+select test.err($$select public.storage_orphan_screenshots()$$, '42501', 'anon cannot list orphans');
+select test.as_('postgres');
+select test.ok((select not public and file_size_limit = 5242880 and allowed_mime_types = array['image/jpeg'] from storage.buckets where id = 'feedback-screenshots'), 'bucket is private, 5 MB, JPEG only');
+
+-- =====================================================================================================
+-- 5. Push
+-- =====================================================================================================
+select test.as_('00000000-0000-0000-0000-0000000000a1');
+select test.err($$insert into public.push_subscriptions (user_id, endpoint, p256dh, auth) values ('00000000-0000-0000-0000-0000000000a1', 'https://evil.example.com/push', 'k', 'a')$$, '23514', 'unknown push hosts are refused');
+select test.err($$insert into public.push_subscriptions (user_id, endpoint, p256dh, auth) values ('00000000-0000-0000-0000-0000000000a1', 'https://fcm.googleapis.com@evil.example.com/x', 'k', 'a')$$, '23514', 'userinfo tricks are refused');
+select test.err($$insert into public.push_subscriptions (user_id, endpoint, p256dh, auth) values ('00000000-0000-0000-0000-0000000000a1', 'https://push.apple.com.evil.example/x', 'k', 'a')$$, '23514', 'look-alike hosts are refused');
+insert into public.push_subscriptions (user_id, endpoint, p256dh, auth) values ('00000000-0000-0000-0000-0000000000a1', 'https://web.push.apple.com/abc', 'k', 'a');
+insert into public.push_subscriptions (user_id, endpoint, p256dh, auth) values ('00000000-0000-0000-0000-0000000000a1', 'https://fcm.googleapis.com/fcm/send/abc', 'k', 'a');
+select test.as_('postgres');
+delete from public.admin_users where user_id = '00000000-0000-0000-0000-0000000000a1';
+select test.ok(not exists (select 1 from public.push_subscriptions), 'devices go with admin access');
+insert into public.admin_users (user_id, role) values ('00000000-0000-0000-0000-0000000000a1', 'owner');
+select test.ok((select role from public.admin_users where user_id = '00000000-0000-0000-0000-0000000000a1') = 'owner', 'owner restored');
+
+insert into kova_private.settings (key, value) values ('push_url', 'https://push.test/fn'), ('push_secret', 'settings-secret'), ('anon_key', 'anon')
+on conflict (key) do update set value = excluded.value;
+select vault.create_secret('vault-secret', 'tower_push_secret');
+delete from kova_private.push_throttle; delete from net.calls;
+insert into public.feedback (id, kind, message) values (gen_random_uuid(), 'bug', 'secret message one'), (gen_random_uuid(), 'bug', 'secret message two'), (gen_random_uuid(), 'bug', 'three');
+select test.ok((select count(*) from net.calls) = 1, 'three feedback in a minute send one push');
+select test.ok((select bool_and(body ->> 'body' not like '%secret message%' and body ->> 'title' = 'New feedback') from net.calls), 'push text is generic');
+select test.ok((select bool_and(headers ->> 'x-tower-secret' = 'vault-secret') from net.calls), 'push secret comes from Vault when present');
+update kova_private.push_throttle set last_sent_at = now() - interval '2 minutes';
+insert into public.feedback (id, kind, message) values (gen_random_uuid(), 'bug', 'four');
+select test.ok((select body ->> 'body' from net.calls order by id desc limit 1) like '3 new since%', 'the next push counts what was held back');
+
+-- =====================================================================================================
+-- 6. Roles and viewer masking
+-- =====================================================================================================
+insert into public.admin_users (user_id) values ('00000000-0000-0000-0000-0000000000b4');
+select test.ok((select role from public.admin_users where user_id = '00000000-0000-0000-0000-0000000000b4') = 'viewer', 'new admins default to viewer');
+delete from public.admin_users where user_id = '00000000-0000-0000-0000-0000000000b4';
+
+select test.as_('00000000-0000-0000-0000-0000000000b1');
+select test.err($$select public.admin_log('x', 'user', 'y', null)$$, '42501', 'admin_log is not callable by clients');
+select test.err($$select public.admin_stats()$$, '42501', 'non-admins are refused by admin functions');
+select test.as_('00000000-0000-0000-0000-0000000000a2');
+select test.err($$select public.admin_sign_out_user('00000000-0000-0000-0000-0000000000b1')$$, '42501', 'editors cannot sign users out');
+select test.err($$select public.admin_set_banned('00000000-0000-0000-0000-0000000000a3', now() + interval '1 day')$$, '42501', 'editors cannot disable another admin');
+select test.err($$select public.admin_block_reporter('00000000-0000-0000-0000-0000000000a3', 'x')$$, '42501', 'editors cannot block another admin');
+select test.ok(test.count($$select * from public.sync_snapshots$$) = 1, 'editors read synced places');
+select test.ok((public.admin_user_detail('00000000-0000-0000-0000-0000000000b1') ->> 'email') = 'alice@example.com', 'editors see e-mail');
+select test.ok((select count(*) from public.admin_users_page('alice@')) = 1, 'editors search by e-mail');
+select test.as_('00000000-0000-0000-0000-0000000000a1');
+select test.ok(public.admin_sign_out_user('00000000-0000-0000-0000-0000000000b1') = 0, 'owners can sign users out');
+select test.as_('00000000-0000-0000-0000-0000000000a3');
+select test.err($$select public.admin_speed_limit_counties(true)$$, '42501', 'viewers cannot force the county recompute');
+select test.ok(public.admin_speed_limit_counties(false) is not null, 'viewers read county mileage');
+select test.ok(test.count($$select * from public.sync_snapshots$$) = 0, 'viewers cannot read synced places');
+select test.ok((public.admin_user_detail('00000000-0000-0000-0000-0000000000b1') ->> 'email') = 'a•••@example.com', 'viewers see masked e-mail');
+select test.ok((public.admin_user_detail('00000000-0000-0000-0000-0000000000b1') ->> 'phone') is null, 'viewers do not see phone numbers');
+select test.ok((select count(*) from public.admin_users_page('alice@')) = 0, 'viewers cannot search by e-mail');
+select test.ok((select bool_and(email like '%•••@%') from public.admin_users_page()), 'user directory masks e-mail for viewers');
+select test.ok((select bool_and(email like '%•••@%') from public.admin_list()), 'admin list masks e-mail for viewers');
+select test.ok((select bool_and(email like '%•••@%') from public.admin_user_labels(array['00000000-0000-0000-0000-0000000000b1']::uuid[])), 'labels mask e-mail for viewers');
+select test.ok((select bool_and(summary not like '%@example.com%' or summary like '%•••@%') from public.admin_activity(null, 200, array['signup'])), 'activity masks e-mail for viewers');
+select test.ok(public.admin_search('example.com')::text not like '%alice@example.com%', 'search does not reveal e-mail to viewers');
+select test.ok(public.admin_digest()::text not like '%owner@kova.test%', 'digest preview masks recipients for viewers');
+select test.as_('service');
+select test.ok(public.admin_digest()::text like '%owner@kova.test%', 'the digest job still gets real recipients');
+
+-- =====================================================================================================
+-- 7. MFA gate
+-- =====================================================================================================
+select test.as_('postgres');
+update kova_private.settings set value = 'true' where key = 'require_admin_mfa';
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal1');
+select test.ok(not public.is_admin() and not public.admin_can_write() and not public.admin_is_owner(), 'with MFA required an aal1 session is not an admin');
+select test.ok((public.admin_mfa_status() ->> 'listed')::boolean and (public.admin_mfa_status() ->> 'required')::boolean, 'admin_mfa_status tells Tower to ask for a code');
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2');
+select test.ok(public.is_admin() and public.admin_is_owner(), 'an aal2 session is an admin');
+select test.as_('postgres');
+update kova_private.settings set value = 'false' where key = 'require_admin_mfa';
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal1');
+select test.err($$select public.admin_set_require_mfa(true)$$, '42501', 'requiring MFA needs an aal2 session');
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2');
+select public.admin_set_require_mfa(true);
+select test.as_('postgres');
+select test.ok((select value from kova_private.settings where key = 'require_admin_mfa') = 'true', 'an owner with aal2 can require MFA');
+select test.as_('00000000-0000-0000-0000-0000000000a2', 'aal2');
+select test.err($$select public.admin_set_require_mfa(false)$$, '42501', 'editors cannot change the MFA rule');
+select test.as_('postgres');
+update kova_private.settings set value = 'false' where key = 'require_admin_mfa';
+
+-- =====================================================================================================
+-- 8. Grants
+-- =====================================================================================================
+select test.ok(not exists (
+    select 1 from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+     where n.nspname in ('public', 'kova_private') and has_function_privilege('anon', p.oid, 'execute')
+       and p.proname not in ('report_client', 'report_coverage', 'speed_limits_in_box', 'cameras_in_box', 'disabled_regions', 'is_admin',
+                             'feedback_screenshot_slot_open', 'feedback_screenshot_referenced')),
+    'anon executes only the listed functions: ' || coalesce((select string_agg(p.proname, ', ') from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+     where n.nspname in ('public', 'kova_private') and has_function_privilege('anon', p.oid, 'execute')
+       and p.proname not in ('report_client', 'report_coverage', 'speed_limits_in_box', 'cameras_in_box', 'disabled_regions', 'is_admin',
+                             'feedback_screenshot_slot_open', 'feedback_screenshot_referenced')), 'ok'));
+select test.ok(not exists (
+    select 1 from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+     where n.nspname in ('public', 'kova_private') and has_function_privilege('authenticated', p.oid, 'execute')
+       and not (p.proname like 'admin\_%' and p.proname not in ('admin_log', 'admin_audit_trigger', 'admin_touch_updated_at'))
+       and p.proname not in ('report_client', 'report_coverage', 'speed_limits_in_box', 'cameras_in_box', 'disabled_regions', 'is_admin',
+                             'feedback_screenshot_slot_open', 'feedback_screenshot_referenced', 'delete_my_account')),
+    'authenticated executes only the listed functions: ' || coalesce((select string_agg(p.proname, ', ') from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+     where n.nspname in ('public', 'kova_private') and has_function_privilege('authenticated', p.oid, 'execute')
+       and not (p.proname like 'admin\_%' and p.proname not in ('admin_log', 'admin_audit_trigger', 'admin_touch_updated_at'))
+       and p.proname not in ('report_client', 'report_coverage', 'speed_limits_in_box', 'cameras_in_box', 'disabled_regions', 'is_admin',
+                             'feedback_screenshot_slot_open', 'feedback_screenshot_referenced', 'delete_my_account')), 'ok'));
+select test.ok(not has_function_privilege('authenticated', 'public.admin_log(text, text, text, jsonb)', 'execute'), 'admin_log is internal');
+create function public.zz_new_function() returns int language sql as 'select 1';
+select test.ok(not has_function_privilege('anon', 'public.zz_new_function()', 'execute') and not has_function_privilege('authenticated', 'public.zz_new_function()', 'execute'),
+               'new functions are not executable by API roles by default');
+select test.as_('anon');
+select test.ok(test.count('select key, value from public.app_config') > 0, 'anon reads app_config key and value');
+select test.err($$select description from public.app_config$$, '42501', 'anon cannot read other app_config columns');
+select test.err($$select * from public.sync_snapshots$$, '42501', 'anon has no access to sync_snapshots');
+
+-- =====================================================================================================
+-- 9. Boxes, sync, check-ins, coverage, account deletion
+-- =====================================================================================================
+select test.err($$select public.speed_limits_in_box(28, -82, 28.7, -81.9)$$, '22023', 'speed limit boxes over 0.6 degrees are refused');
+select test.err($$select public.speed_limits_in_box('NaN', -82, 28.1, -81.9)$$, '22023', 'non-finite corners are refused');
+select test.err($$select public.speed_limits_in_box(28.5, -82, 28.1, -81.9)$$, '22023', 'reversed corners are refused');
+select test.ok(public.speed_limits_in_box(28, -82, 28.5, -81.5) = '[]'::jsonb, 'a 0.5 degree box works');
+select test.err($$select public.cameras_in_box(38, -77.5, 38.7, -77)$$, '22023', 'camera boxes over 0.6 degrees are refused');
+select test.ok(public.cameras_in_box(38.8, -77.1, 39, -76.9)::text = '[]', 'a small camera box works');
+
+select test.as_('00000000-0000-0000-0000-0000000000b1');
+insert into public.sync_snapshots (user_id, favorites, recents, updated_at) values ('00000000-0000-0000-0000-0000000000b1', '[]', '[]', now() + interval '10 years')
+on conflict (user_id) do update set favorites = excluded.favorites, updated_at = excluded.updated_at;
+select test.ok((select updated_at <= now() from public.sync_snapshots), 'sync updated_at never lands in the future');
+select test.err($$update public.sync_snapshots set favorites = (select jsonb_agg(repeat(md5(g::text), 40)) from generate_series(1, 2000) g)$$, '23514', 'oversized sync snapshots are refused');
+
+select public.report_client('99999999-9999-9999-9999-999999999999', 'ios', '1.0.0', '84', '27.1', 'production', array['features.carplay']);
+select test.as_('00000000-0000-0000-0000-0000000000b2');
+select public.report_client('99999999-9999-9999-9999-999999999999', 'android', '9.9.9', '1', 'x', 'production', null);
+select test.as_('anon');
+select public.report_client('99999999-9999-9999-9999-999999999999', 'ios', '1.0.1', '85', '27.1', 'production', null);
+select test.as_('postgres');
+select test.ok((select user_id = '00000000-0000-0000-0000-0000000000b1' and platform = 'ios' from public.app_clients where install_id = '99999999-9999-9999-9999-999999999999'),
+               'another account cannot take over an install');
+select test.ok((select bool_and(user_id = '00000000-0000-0000-0000-0000000000b1') from public.app_client_days where install_id = '99999999-9999-9999-9999-999999999999'),
+               'daily rows keep the install''s account');
+select test.as_('anon', 'aal1', '192.0.2.50');
+do $$ declare i integer; begin for i in 1..40 loop perform public.report_client('aaaaaaaa-9999-9999-9999-999999999999', 'web', '1.0.' || i, '90', 'x'); end loop; end $$;
+select test.as_('postgres');
+select test.ok((select app_version from public.app_clients where install_id = 'aaaaaaaa-9999-9999-9999-999999999999') = '1.0.30', 'check-ins over 30 an hour per install are ignored');
+
+select test.as_('anon', 'aal1', '192.0.2.51');
+select public.report_coverage('bbbbbbbb-9999-9999-9999-999999999999', 'ios', '1.0',
+    '[{"lat": 95, "lon": 10, "miles": 5}, {"lat": "x", "lon": 10, "miles": 5}, {"lat": 28.43, "lon": -81.31, "miles": 600, "limit_db": 900, "region": "FL"},
+      {"lat": 28.53, "lon": -81.31, "miles": 600}, {"lat": 28.63, "lon": -81.31, "miles": 600}, {"lat": 28.7, "lon": -81.3, "miles": 3, "region": "<script>"}]'::jsonb);
+select test.as_('postgres');
+select test.ok((select count(*) from public.coverage_cells where install_id = 'bbbbbbbb-9999-9999-9999-999999999999') = 2, 'invalid coverage cells are skipped and a call stops at 1,000 miles');
+select test.ok((select max(miles) <= 500 and sum(miles) <= 1000 and bool_and(miles_limit_db <= miles) from public.coverage_cells where install_id = 'bbbbbbbb-9999-9999-9999-999999999999'), 'coverage miles are bounded');
+select test.err($$select public.report_coverage('bbbbbbbb-9999-9999-9999-999999999999', 'ios', '1.0', (select jsonb_agg(jsonb_build_object('lat', 1, 'lon', 1, 'miles', 1)) from generate_series(1, 101)))$$, '22023', 'more than 100 cells are refused');
+
+select test.ok((select proconfig = array['search_path=""'] from pg_proc where oid = 'public.delete_my_account()'::regprocedure), 'delete_my_account pins search_path');
+select test.ok((select proconfig = array['search_path=""'] from pg_proc where oid = 'public.speed_limits_in_box(double precision, double precision, double precision, double precision, integer)'::regprocedure), 'speed_limits_in_box pins search_path');
+select test.as_('00000000-0000-0000-0000-0000000000b5');
+select public.delete_my_account();
+select test.as_('postgres');
+select test.ok(not exists (select 1 from auth.users where id = '00000000-0000-0000-0000-0000000000b5'), 'delete_my_account still works');
+
+-- =====================================================================================================
+-- 10. Digest cron
+-- =====================================================================================================
+select test.ok((select command from cron.job where jobname = 'tower-digest') = 'select kova_private.run_digest()', 'the digest job carries no secret');
+select test.ok(not exists (select 1 from cron.job_run_details where command like '%x-digest-secret%'), 'old runs with the secret are cleared');
+select vault.create_secret('digest-from-vault', 'digest_secret');
+delete from net.calls;
+select kova_private.run_digest();
+select test.ok((select headers ->> 'x-digest-secret' from net.calls order by id desc limit 1) = 'digest-from-vault', 'the digest secret is read from Vault at run time');
+
+-- =====================================================================================================
+select test.as_('postgres');
+\o
+select (select count(*) from test.results where ok) as passed, (select count(*) from test.results where not ok) as failed;
+select n, msg from test.results where not ok order by n;
+do $$ begin
+    if exists (select 1 from test.results where not ok) then raise exception '% test(s) failed', (select count(*) from test.results where not ok); end if;
+end $$;
+rollback;
