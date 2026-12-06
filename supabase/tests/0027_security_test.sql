@@ -214,6 +214,22 @@ do $$ declare i integer; got text := null; begin
     end loop;
     perform test.ok(got = '11:PT429', 'eleventh feedback an hour from one IP is refused (got ' || coalesce(got, 'none') || ')');
 end $$;
+-- No IP header at all: no shared per-IP bucket, only the global ceiling.
+select test.as_('anon', 'aal1', '198.51.100.9');
+select set_config('request.headers', '{}', true);
+do $$ declare i integer; got text := null; begin
+    for i in 1..12 loop
+        begin
+            insert into public.feedback (id, kind, message) values (gen_random_uuid(), 'bug', 'no header ' || i);
+        exception when others then got := i || ':' || sqlstate; exit;
+        end;
+    end loop;
+    perform test.ok(got is null, 'signed-out callers without an IP header are not pooled into one bucket (got ' || coalesce(got, 'none') || ')');
+end $$;
+select test.as_('00000000-0000-0000-0000-0000000000a1');
+select test.ok(public.admin_request_ip_source() = 'cf-connecting-ip', 'owners can see which header keys the limiter');
+select test.as_('00000000-0000-0000-0000-0000000000a2');
+select test.err($$select public.admin_request_ip_source()$$, '42501', 'only owners probe the limiter header');
 select test.as_('anon', 'aal1', '198.51.100.2');
 insert into public.feedback (id, kind, message, created_at) values ('55555555-5555-5555-5555-555555555555', 'idea', 'from another IP', now() + interval '1 day');
 select test.err($$insert into public.feedback (id, kind, message, status) values (gen_random_uuid(), 'bug', 'x', 'done')$$, '42501', 'feedback cannot set triage status');
@@ -396,6 +412,12 @@ select test.ok(not has_function_privilege('authenticated', 'public.admin_log(tex
 create function public.zz_new_function() returns int language sql as 'select 1';
 select test.ok(not has_function_privilege('anon', 'public.zz_new_function()', 'execute') and not has_function_privilege('authenticated', 'public.zz_new_function()', 'execute'),
                'new functions are not executable by API roles by default');
+select test.ok(not exists (select 1 from information_schema.role_table_grants g where g.table_schema = 'public' and g.grantee in ('anon', 'authenticated')
+                           and g.privilege_type in ('TRUNCATE', 'REFERENCES', 'TRIGGER')), 'API roles hold no TRUNCATE/REFERENCES/TRIGGER in public');
+select test.ok(not has_table_privilege('anon', 'public.enforcement_cameras', 'insert') and not has_table_privilege('authenticated', 'public.enforcement_cameras', 'delete')
+               and not has_table_privilege('anon', 'public.speed_limit_segments', 'update'), 'tables without write policies grant no writes');
+select test.ok(has_table_privilege('authenticated', 'public.venues', 'update') and has_table_privilege('authenticated', 'public.sync_snapshots', 'insert'),
+               'tables with write policies keep their grants');
 select test.as_('anon');
 select test.ok(test.count('select key, value from public.app_config') > 0, 'anon reads app_config key and value');
 select test.err($$select description from public.app_config$$, '42501', 'anon cannot read other app_config columns');

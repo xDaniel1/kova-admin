@@ -1,0 +1,72 @@
+-- Checks that supabase/rollback/0027_security_hardening_rollback.sql puts back what the apps relied on.
+-- Run by run.sh right after the rollback; everything is rolled back at the end.
+\set ON_ERROR_STOP 1
+\o /dev/null
+begin;
+create schema rbtest;
+create table rbtest.results (n serial primary key, ok boolean not null, msg text not null);
+grant usage on schema rbtest to anon, authenticated;
+grant all on rbtest.results to anon, authenticated;
+grant usage on sequence rbtest.results_n_seq to anon, authenticated;
+create function rbtest.ok(cond boolean, msg text) returns void language plpgsql as $$
+begin
+    insert into rbtest.results (ok, msg) values (coalesce(cond, false), msg);
+    if not coalesce(cond, false) then raise warning 'FAIL: %', msg; end if;
+end $$;
+create function rbtest.as_(who text) returns void language plpgsql as $$
+begin
+    execute 'reset role';
+    perform set_config('request.headers', '{"cf-connecting-ip": "203.0.113.77"}', true);
+    if who = 'postgres' then perform set_config('request.jwt.claims', '', true);
+    elsif who = 'anon' then perform set_config('request.jwt.claims', '{"role": "anon"}', true); execute 'set local role anon';
+    else perform set_config('request.jwt.claims', json_build_object('sub', who, 'role', 'authenticated')::text, true); execute 'set local role authenticated';
+    end if;
+end $$;
+grant execute on all functions in schema rbtest to anon, authenticated;
+
+insert into auth.users (id, email, created_at) values
+    ('00000000-0000-0000-0000-0000000000c1', 'c1@example.com', now() - interval '1 hour'),
+    ('00000000-0000-0000-0000-0000000000c2', 'c2@example.com', now() - interval '1 hour'),
+    ('00000000-0000-0000-0000-0000000000c3', 'c3@example.com', now() - interval '1 hour');
+
+select rbtest.ok((select coalesce(array_to_string(reloptions, ','), '') like '%security_invoker=true%' and coalesce(array_to_string(reloptions, ','), '') not like '%security_barrier%'
+                  from pg_class where oid = 'public.traffic_reports'::regclass), 'traffic_reports is the 0008 invoker view again');
+select rbtest.ok((select value from kova_private.settings where key = 'require_admin_mfa') = 'false', 'admin MFA is off');
+
+-- Reports as before: twelve in a row, client time and id accepted.
+select rbtest.as_('00000000-0000-0000-0000-0000000000c1');
+insert into public.traffic_reports (id, user_id, kind, latitude, longitude, created_at)
+select gen_random_uuid(), '00000000-0000-0000-0000-0000000000c1', 'Hazard', 30 + g * 0.01, 30, now() from generate_series(1, 12) g;
+insert into public.traffic_reports (id, user_id, kind, latitude, longitude)
+values ('cccccccc-cccc-cccc-cccc-cccccccccccc', '00000000-0000-0000-0000-0000000000c1', 'Speed Trap', 31, 31);
+select rbtest.ok((select count(*) from public.traffic_reports where user_id = '00000000-0000-0000-0000-0000000000c1') = 13, 'reports file without limits again');
+select rbtest.ok(exists (select 1 from public.traffic_reports where id = 'cccccccc-cccc-cccc-cccc-cccccccccccc'), 'client-supplied report ids are kept again');
+
+-- Brand-new accounts flag; two flags delete.
+select rbtest.as_('00000000-0000-0000-0000-0000000000c2');
+insert into public.traffic_report_flags (report_id, flagged_by) values ('cccccccc-cccc-cccc-cccc-cccccccccccc', '00000000-0000-0000-0000-0000000000c2');
+select rbtest.as_('00000000-0000-0000-0000-0000000000c3');
+insert into public.traffic_report_flags (report_id, flagged_by) values ('cccccccc-cccc-cccc-cccc-cccccccccccc', '00000000-0000-0000-0000-0000000000c3');
+select rbtest.as_('postgres');
+select rbtest.ok(not exists (select 1 from kova_private.traffic_reports where id = 'cccccccc-cccc-cccc-cccc-cccccccccccc'), 'two flags delete a report again');
+
+-- Feedback and error reports without the guards.
+select rbtest.as_('anon');
+do $$ declare i integer; begin for i in 1..15 loop insert into public.feedback (id, kind, message) values (gen_random_uuid(), 'bug', 'rb ' || i); end loop; end $$;
+insert into public.client_errors (app, message) values ('something-else', 'boom');
+insert into storage.objects (bucket_id, name) values ('feedback-screenshots', 'any-name.png');
+select rbtest.ok(true, 'feedback, error reports and screenshot uploads accept what they did before');
+select rbtest.ok((select count(*) from public.app_config where description is not null or description is null) > 0, 'anon reads every app_config column again');
+select rbtest.ok(public.speed_limits_in_box(20, -90, 30, -80) is not null, 'large speed-limit boxes work again');
+select rbtest.ok(public.is_blocked_reporter() is not null, 'non-admin functions are callable again');
+select rbtest.as_('postgres');
+select rbtest.ok(has_table_privilege('authenticated', 'public.feedback', 'select') and has_column_privilege('authenticated', 'public.feedback', 'contact', 'select'),
+                 'authenticated may select every feedback column again (policy decides)');
+select rbtest.ok(not has_function_privilege('authenticated', 'public.admin_log(text, text, text, jsonb)', 'execute'), 'admin_log stays internal');
+
+\o
+select (select count(*) from rbtest.results where ok) as passed, (select count(*) from rbtest.results where not ok) as failed;
+do $$ begin
+    if exists (select 1 from rbtest.results where not ok) then raise exception '% rollback check(s) failed', (select count(*) from rbtest.results where not ok); end if;
+end $$;
+rollback;

@@ -16,7 +16,7 @@ mode="${1:-all}"
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/kova-pgtest.XXXXXX")"
 port=$((54000 + RANDOM % 1000))
-cleanup() { pg_ctl -D "$work/data" -m immediate stop >/dev/null 2>&1 || true; rm -rf "$work"; }
+cleanup() { [ -n "${KEEP:-}" ] && { echo "KEEP: cluster left running: PGHOST=$work PGPORT=$port"; return; }; pg_ctl -D "$work/data" -m immediate stop >/dev/null 2>&1 || true; rm -rf "$work"; }
 trap cleanup EXIT
 
 initdb -D "$work/data" -U postgres -A trust >/dev/null

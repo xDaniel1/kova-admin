@@ -139,20 +139,41 @@ create or replace function kova_private.request_header(name text)
 returns text language sql stable set search_path = ''
 as $$ select nullif(trim(nullif(current_setting('request.headers', true), '')::json ->> name), '') $$;
 
--- Who is asking: the account when signed in, else a salted hash of the client IP. cf-connecting-ip is set by
--- the edge and cannot be supplied by the client; x-real-ip and the first x-forwarded-for hop are fallbacks.
+-- Where the caller's IP comes from: cf-connecting-ip is set by the edge and cannot be supplied by the client;
+-- x-real-ip and the first x-forwarded-for hop are fallbacks. Null when none is present.
+create or replace function kova_private.client_ip(out ip text, out source text)
+language plpgsql stable set search_path = ''
+as $$ begin
+    begin
+        source := case when kova_private.request_header('cf-connecting-ip') is not null then 'cf-connecting-ip'
+                       when kova_private.request_header('x-real-ip') is not null then 'x-real-ip'
+                       when nullif(trim(split_part(kova_private.request_header('x-forwarded-for'), ',', 1)), '') is not null then 'x-forwarded-for' end;
+        ip := case source when 'cf-connecting-ip' then kova_private.request_header('cf-connecting-ip')
+                          when 'x-real-ip' then kova_private.request_header('x-real-ip')
+                          when 'x-forwarded-for' then trim(split_part(kova_private.request_header('x-forwarded-for'), ',', 1)) end;
+    exception when others then ip := null; source := null;
+    end;
+end $$;
+
+-- Who is asking: the account when signed in, else a salted hash of the client IP. Null when signed out and
+-- no IP header is present: callers then skip the per-caller limit (the global ceiling still applies), so a
+-- missing header can never pool every signed-out app into one bucket.
 create or replace function kova_private.client_key()
 returns text language plpgsql stable security definer set search_path = ''
 as $$
-declare ip text;
+declare ip text := (kova_private.client_ip()).ip;
 begin
     if auth.uid() is not null then return 'u:' || auth.uid()::text; end if;
-    begin
-        ip := coalesce(kova_private.request_header('cf-connecting-ip'), kova_private.request_header('x-real-ip'),
-                       nullif(trim(split_part(kova_private.request_header('x-forwarded-for'), ',', 1)), ''), 'unknown');
-    exception when others then ip := 'unknown';
-    end;
+    if ip is null then return null; end if;
     return 'ip:' || encode(sha256(convert_to(left(ip, 64) || ':' || coalesce((select s.value from kova_private.settings s where s.key = 'rate_salt'), ''), 'UTF8')), 'hex');
+end $$;
+
+-- For the owner after applying: which header the limiter keys signed-out callers on (never the IP itself).
+create or replace function public.admin_request_ip_source()
+returns text language plpgsql stable security definer set search_path = ''
+as $$ begin
+    if not public.admin_is_owner() then raise exception 'Owners only' using errcode = '42501'; end if;
+    return coalesce((kova_private.client_ip()).source, 'none');
 end $$;
 
 -- Counts one hit for key in the current window. True while the count is within limit.
@@ -172,8 +193,10 @@ end $$;
 -- Raises SQLSTATE PT429, which PostgREST turns into HTTP 429.
 create or replace function kova_private.enforce(p_scope text, p_limit integer, p_window interval, p_daily_global integer, p_silent boolean default false)
 returns boolean language plpgsql volatile security definer set search_path = ''
-as $$ begin
-    if not kova_private.take(p_scope || ':' || kova_private.client_key(), p_limit, p_window)
+as $$
+declare k text := kova_private.client_key();
+begin
+    if (k is not null and not kova_private.take(p_scope || ':' || k, p_limit, p_window))
        or not kova_private.take(p_scope || ':global', p_daily_global, interval '1 day') then
         if p_silent then return false; end if;
         raise exception 'Too many requests, try again later' using errcode = 'PT429';
@@ -1234,6 +1257,23 @@ do $$ declare t text; begin
         if to_regclass('public.' || t) is not null then execute format('revoke all on public.%I from anon', t); end if;
     end loop;
     if to_regclass('public.admin_users') is not null then execute 'revoke all on public.admin_users from authenticated'; end if;
+end $$;
+-- Writes the API roles hold on public tables without any policy that could allow them (RLS already refuses
+-- them; the grant goes so a later policy cannot open them by accident), and TRUNCATE/REFERENCES/TRIGGER,
+-- which no client uses and RLS does not cover.
+do $$ declare t record; c text; r text; begin
+    for t in select c2.oid, c2.relname from pg_class c2 join pg_namespace n on n.oid = c2.relnamespace
+              where n.nspname = 'public' and c2.relkind in ('r', 'p') loop
+        execute format('revoke truncate, references, trigger on public.%I from public, anon, authenticated', t.relname);
+        foreach r in array array['anon', 'authenticated'] loop
+            foreach c in array array['INSERT', 'UPDATE', 'DELETE'] loop
+                if not exists (select 1 from pg_policies p where p.schemaname = 'public' and p.tablename = t.relname
+                                and p.cmd in (c, 'ALL') and (r = any(p.roles) or 'public' = any(p.roles))) then
+                    execute format('revoke %s on public.%I from %I', c, t.relname, r);
+                end if;
+            end loop;
+        end loop;
+    end loop;
 end $$;
 -- Anonymous feedback stays insert-only, on the app's columns.
 revoke all on public.feedback from anon;
