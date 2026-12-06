@@ -4,6 +4,26 @@ Tower uses the shared Kova version (semantic version plus a build number that on
 
 ## Unreleased
 
+### 1.0.0 (build 11) · security hardening (branch `sec/hardening`)
+
+Deploy this Tower before applying database migration 0027 (see `docs/security-migration.md`).
+
+- Fixed a stored cross-site scripting hole: table rows put a feed URL or venue short name into the page unescaped, so an editor could run script in an owner's session. Row ids are now escaped, every `raw()` takes literals only, and `scripts/lint-html.mjs` (run in CI) fails the build on unsafe markup.
+- Content-Security-Policy: scripts only from Tower itself. supabase-js 2.49.1 is self-hosted under `vendor/` with a Subresource Integrity hash, and the inline theme script and font `onload` handler are gone. Message links must be http(s), and avatars https.
+- Sign-in uses the PKCE flow. Email links and Google return a one-time `?code=`, not tokens in the address bar. Errors in the link (for example an expired link) are shown, then the address is cleaned. The home-screen app still accepts a pasted link or code.
+- Two-factor sign-in (TOTP). System → Security sets it up or removes it. When an owner requires it for every admin, Tower asks for a code, or asks to set one up, before opening. System → Security also shows which header the database rate limits key on.
+- Moderation:
+  - three flags hide a report until an editor removes or restores it;
+  - viewers see e-mail addresses masked and no synced places or phone numbers;
+  - signing users out, admin access and deleting accounts are owner-only (hidden for others);
+  - new admins start as viewers.
+- Feedback:
+  - contacts load through `admin_feedback_contacts`, masked for viewers;
+  - deleting feedback deletes the row first, then its screenshot (left-overs are cleaned daily);
+  - error groups clear through `admin_clear_error_group` when the database has it.
+- Notifications open only Tower pages. The service worker cache is `tower-shell-v3`.
+- Tests: `npm test` runs the HTML-safety lint, the security helper tests, a jsdom smoke test that renders every page with hostile data as owner and viewer, and the Edge Function helper checks. `npm run test:db` runs the database tests. GitHub Actions runs `npm test` on every push.
+
 - Database migration 0020 (already applied to production): `speed_limits_in_box` no longer times out for signed-out apps. Row-level security stopped Postgres from using the overlap index, so every call scanned 1.86 M rows (about 5.2 s, past the 3 s limit). It now takes 0.2–0.5 s, and the Speed limits region and source switches still apply. Fixes database speed limits on iPhone and web.
 
 ## 1.0.0 (build 10) · 2026-11-13

@@ -1,0 +1,116 @@
+// Renders every Tower page in jsdom against a stubbed API (tests/stubs-security/api.js) whose text fields all
+// carry markup, then checks that none of it became live markup: no injected elements, no event-handler
+// attributes, no script URLs, and row ids that read back exactly as stored. Needs jsdom: npm install, then
+//   node tests/pages-smoke.test.mjs
+import { registerHooks } from 'node:module';
+import { JSDOM } from 'jsdom';
+
+const stubs = new URL('./stubs-security/', import.meta.url).href;
+registerHooks({
+  resolve(spec, ctx, next) {
+    const r = next(spec, ctx);
+    if (r.url.endsWith('/js/api.js')) return { ...r, url: stubs + 'api.js' };
+    if (r.url.endsWith('/js/app.js')) return { ...r, url: stubs + 'app.js' };
+    return r;
+  },
+});
+
+const dom = new JSDOM('<!doctype html><html><body><main id="main"><div id="outlet"></div></main></body></html>', { url: 'https://tower.kovamaps.com/#/' });
+const { window } = dom;
+for (const k of ['window', 'document', 'location', 'HTMLElement', 'Element', 'Node', 'NodeFilter', 'customElements', 'CustomEvent', 'Event', 'FormData', 'getComputedStyle', 'requestAnimationFrame', 'localStorage', 'sessionStorage', 'history']) {
+  try { Object.defineProperty(globalThis, k, { value: window[k], configurable: true, writable: true }); } catch {}
+}
+Object.defineProperty(globalThis, 'navigator', { value: window.navigator, configurable: true, writable: true });
+globalThis.matchMedia = window.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
+globalThis.confirm = window.confirm = () => false;
+globalThis.prompt = window.prompt = () => null;
+globalThis.fetch = window.fetch = async () => { throw new Error('network disabled in tests'); };
+globalThis.requestAnimationFrame ??= cb => setTimeout(cb, 0);
+
+const api = await import(stubs + 'api.js');
+const { state } = await import(stubs + 'app.js');
+
+let failed = 0, passed = 0;
+const ok = (c, m) => { if (c) passed++; else { failed++; console.log('FAIL ' + m); } };
+
+const F = '55555555-5555-5555-5555-555555555555', R = '44444444-4444-4444-4444-444444444444', U = '00000000-0000-0000-0000-0000000000b1';
+const PAGES = [
+  ['home', 'default', []], ['activity', 'default', []], ['users', 'default', []], ['users', 'userProfile', [U]],
+  ['feedback', 'default', []], ['feedback', 'feedbackDetail', [F]], ['reports', 'default', []],
+  ['venues', 'default', []], ['feeds', 'default', []], ['mapdata', 'default', []], ['errors', 'default', []],
+  ['moderation', 'default', []], ['admins', 'default', []], ['search', 'default', []], ['controls', 'default', []],
+  ['system', 'default', []], ['messages', 'default', []],
+];
+
+// Anything the stub data could have turned into markup.
+function audit(el, label) {
+  const bad = [];
+  for (const n of el.querySelectorAll('*')) {
+    for (const a of n.attributes) {
+      if (/^on/i.test(a.name)) bad.push(`${n.tagName.toLowerCase()}[${a.name}]`);
+      if (/^(href|src|action|formaction|xlink:href)$/i.test(a.name) && /^\s*(javascript|vbscript|data:text)/i.test(a.value)) bad.push(`${n.tagName.toLowerCase()}[${a.name}=${a.value}]`);
+    }
+    if (n.tagName === 'IMG' && n.getAttribute('src') === 'x') bad.push('injected <img src=x>');
+    if (n.tagName === 'SCRIPT') bad.push('<script>');
+  }
+  ok(bad.length === 0, `${label}: no live markup from data (${bad.join(', ')})`);
+  ok(!window.__xss, `${label}: no injected handler ran`);
+}
+
+async function render(file, name, params, role) {
+  state.role = role;
+  const el = document.createElement('div'); document.body.append(el);
+  const notices = [], fails = [];
+  const ctx = { el, params, query: {}, user: state.user, alive: () => true, title() {}, notice: m => notices.push(m), fail: e => fails.push(e), refreshStats: async () => {} };
+  const mod = await import(`../js/pages/${file}.js`);
+  try { await mod[name](ctx); } catch (e) { fails.push(e); }
+  await new Promise(r => setTimeout(r, 20));  // cards that load after the first paint
+  return { el, fails };
+}
+
+for (const role of ['owner', 'viewer']) {
+  for (const [file, name, params] of PAGES) {
+    const label = `${file}${name === 'default' ? '' : '.' + name} as ${role}`;
+    const { el, fails } = await render(file, name, params, role);
+    const real = fails.filter(e => !/network disabled/.test(e?.message || ''));
+    ok(real.length === 0, `${label}: renders without errors (${real.map(e => e?.stack || e).join(' | ')})`);
+    ok(el.innerHTML.length > 0, `${label}: renders something`);
+    audit(el, label);
+    el.remove();
+  }
+}
+
+// The confirmed hole: feed URLs and venue short names in row ids.
+{
+  const { el } = await render('feeds', 'default', [], 'owner');
+  const ids = [...el.querySelectorAll('[data-id]')].map(n => n.dataset.id);
+  ok(ids.includes('https://feeds.example/"><img src=x onerror="window.__xss=1">'), 'feeds: data-id reads back as the stored URL');
+  el.remove();
+}
+{
+  const { el } = await render('venues', 'default', [], 'owner');
+  const ids = [...el.querySelectorAll('[data-id]')].map(n => n.dataset.id);
+  ok(ids.includes('"><img src=x onerror="window.__xss=1">'), 'venues: data-id reads back as the stored short name');
+  el.remove();
+}
+// Viewers: no synced-places tab when the database withholds personal data.
+{
+  const { el } = await render('users', 'userProfile', [U], 'viewer');
+  ok(![...el.querySelectorAll('a,button')].some(n => /Saved places/.test(n.textContent)), 'profile without pii hides Saved places');
+  el.remove();
+}
+// Moderation: hidden reports get Remove / Restore.
+{
+  const { el } = await render('moderation', 'default', [], 'owner');
+  ok(el.querySelector(`[data-resolve="remove"][data-report="${R}"]`) && el.querySelector(`[data-resolve="restore"][data-report="${R}"]`), 'hidden flagged report offers Remove and Restore');
+  el.remove();
+}
+// Profile actions that are owner-only carry the owner-only class (hidden by CSS for everyone else).
+{
+  const { el } = await render('users', 'userProfile', [U], 'owner');
+  for (const act of ['signout', 'grant', 'delete']) ok(el.querySelector(`[data-act="${act}"]`)?.classList.contains('owner-only'), `profile "${act}" is owner-only`);
+  el.remove();
+}
+
+console.log(`${passed} passed, ${failed} failed`);
+process.exit(failed ? 1 : 0);
