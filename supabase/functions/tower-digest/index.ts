@@ -6,7 +6,8 @@
 // Secrets: RESEND_API_KEY, DIGEST_SECRET (any long random string), optional DIGEST_FROM
 //          (defaults to "Kova Tower <onboarding@resend.dev>", which Resend only delivers to the
 //          address that owns the Resend account until kovamaps.com is verified there).
-// Schedule: supabase/digest-cron.sql.
+// Schedule: supabase/digest-cron.sql (the job reads DIGEST_SECRET from Vault, secret name digest_secret).
+// Each run also removes feedback screenshots no feedback row points at (storage_orphan_screenshots, 0027).
 import { createClient } from "jsr:@supabase/supabase-js@2";
 
 type Digest = {
@@ -19,6 +20,30 @@ type Digest = {
 
 const esc = (s: unknown) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+
+// <helpers> (kept in this file so it can be pasted into the dashboard; tested by scripts/test-edge-helpers.mjs)
+// Constant-time secret comparison: both sides are hashed first, so neither length nor content leaks through timing.
+async function secretMatches(given: string | null, expected: string): Promise<boolean> {
+  if (!given || !expected) return false;
+  const enc = new TextEncoder();
+  const [a, b] = await Promise.all([crypto.subtle.digest("SHA-256", enc.encode(given)), crypto.subtle.digest("SHA-256", enc.encode(expected))]);
+  const x = new Uint8Array(a), y = new Uint8Array(b);
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
+  return diff === 0;
+}
+// </helpers>
+
+// Screenshots no feedback row points at (older than a day): removed through the Storage API, which also
+// deletes the file (a SQL delete on storage.objects would leave it behind).
+async function removeOrphanScreenshots(admin: ReturnType<typeof createClient>): Promise<number | string> {
+  const { data, error } = await admin.rpc("storage_orphan_screenshots", { max_rows: 500 });
+  if (error) return `list failed: ${error.message}`;
+  const names = (data as string[] | null) ?? [];
+  if (!names.length) return 0;
+  const { error: rmError } = await admin.storage.from("feedback-screenshots").remove(names);
+  return rmError ? `remove failed: ${rmError.message}` : names.length;
+}
 
 function render(d: Digest): { subject: string; html: string; text: string } {
   const tower = "https://tower.kovamaps.com/#";
@@ -48,19 +73,19 @@ function render(d: Digest): { subject: string; html: string; text: string } {
 }
 
 Deno.serve(async (req) => {
-  const secret = Deno.env.get("DIGEST_SECRET");
-  if (!secret || req.headers.get("x-digest-secret") !== secret) return json(401, { error: "unauthorized" });
+  if (!(await secretMatches(req.headers.get("x-digest-secret"), Deno.env.get("DIGEST_SECRET") ?? ""))) return json(401, { error: "unauthorized" });
   const key = Deno.env.get("RESEND_API_KEY");
   if (!key) return json(500, { error: "RESEND_API_KEY is not set" });
 
   const admin = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
+  const orphans = await removeOrphanScreenshots(admin);
   const { data, error } = await admin.rpc("admin_digest");
-  if (error) return json(500, { error: error.message });
+  if (error) return json(500, { error: error.message, orphans });
   const d = data as Digest;
   const url = new URL(req.url);
   const quiet = d.signups + d.feedback + d.reports + d.admin_actions === 0;
-  if (quiet && url.searchParams.get("force") !== "1") return json(200, { sent: 0, skipped: "nothing happened" });
-  if (!d.recipients.length) return json(200, { sent: 0, skipped: "no recipients" });
+  if (quiet && url.searchParams.get("force") !== "1") return json(200, { sent: 0, skipped: "nothing happened", orphans });
+  if (!d.recipients.length) return json(200, { sent: 0, skipped: "no recipients", orphans });
 
   const { subject, html, text } = render(d);
   const res = await fetch("https://api.resend.com/emails", {
@@ -68,6 +93,6 @@ Deno.serve(async (req) => {
     headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
     body: JSON.stringify({ from: Deno.env.get("DIGEST_FROM") ?? "Kova Tower <onboarding@resend.dev>", to: d.recipients, subject, html, text }),
   });
-  if (!res.ok) return json(502, { error: `Resend ${res.status}: ${await res.text()}` });
-  return json(200, { sent: d.recipients.length });
+  if (!res.ok) return json(502, { error: `Resend ${res.status}: ${await res.text()}`, orphans });
+  return json(200, { sent: d.recipients.length, orphans });
 });
