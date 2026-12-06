@@ -9,10 +9,13 @@ export const qsa = (sel, root = document) => Array.from(root.querySelectorAll(se
 export const esc = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
 class Raw { constructor(s) { this.s = s; } toString() { return this.s; } }
+/** Trusted markup. Only ever pass string literals (or a condition choosing between literals): anything
+ *  else must go through html`` so it is escaped. scripts/lint-html.mjs enforces this. */
 export const raw = s => new Raw(String(s ?? ''));
+export const isRaw = v => v instanceof Raw;
 const part = v => v instanceof Raw ? v.s : Array.isArray(v) ? v.map(part).join('') : v == null || v === false ? '' : esc(v);
 /** Tagged template: `html\`<b>${userText}</b>\`` escapes values; wrap trusted markup with raw(). */
-export const html = (strings, ...values) => raw(strings.reduce((out, s, i) => out + s + (i < values.length ? part(values[i]) : ''), ''));
+export const html = (strings, ...values) => raw(strings.reduce((out, s, i) => out + s + (i < values.length ? part(values[i]) : ''), '')); // lint-allow-raw: the escaping tag itself
 
 export const fmtDate = value => value ? new Date(value).toLocaleString(undefined, {dateStyle: 'medium', timeStyle: 'short'}) : 'Never';
 export const fmtDay = value => value ? new Date(value).toLocaleDateString(undefined, {dateStyle: 'medium'}) : '—';
@@ -34,8 +37,10 @@ export function dayLabel(value) {
   return d.toLocaleDateString(undefined, {weekday: 'long', month: 'long', day: 'numeric'});
 }
 
-export const safeURL = value => { try { const u = new URL(value); return ['https:', 'http:'].includes(u.protocol) ? u.href : null; } catch { return null; } };
-export const extLink = (url, label) => { const safe = safeURL(url); return safe ? html`<a href="${safe}" target="_blank" rel="noopener noreferrer">${label}</a>` : raw(esc(label)); };
+export const safeURL = value => { try { const u = new URL(value); return ['https:', 'http:'].includes(u.protocol) && !u.username && !u.password ? u.href : null; } catch { return null; } };
+/** https only, for images and anything loaded without a click (avatars come from sign-in providers). */
+export const safeImageURL = value => { const s = safeURL(value); return s && s.startsWith('https:') ? s : null; };
+export const extLink = (url, label) => { const safe = safeURL(url); return safe ? html`<a href="${safe}" target="_blank" rel="noopener noreferrer">${label}</a>` : html`${label}`; };
 export const mapsLink = (lat, lon) => extLink('https://maps.apple.com/?ll=' + encodeURIComponent(lat + ',' + lon), (+lat).toFixed(5) + ', ' + (+lon).toFixed(5));
 export const isEmail = v => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(v || '').trim());
 
@@ -58,8 +63,9 @@ export const go = (path, query) => { location.hash = href(path, query).slice(1);
 
 export const badge = (text, tone = '') => html`<span class="badge ${tone}">${text}</span>`;
 export const empty = (text = 'Nothing here yet.') => html`<div class="empty"><span class="empty-mark" aria-hidden="true"></span><p>${text}</p></div>`;
+/** rows: arrays of cells (escaped unless built with html``). opts.rowId(i) puts an escaped data-id on row i. */
 export const table = (headers, rows, opts = {}) => rows.length
-  ? html`<div class="scroll"><table class="${opts.clickable ? 'clickable' : ''}"><thead><tr>${headers.map(h => html`<th scope="col">${h}</th>`)}</tr></thead><tbody>${rows.map((cells, i) => html`<tr ${opts.rowAttr ? raw(opts.rowAttr(i)) : ''}>${cells.map(c => html`<td>${c}</td>`)}</tr>`)}</tbody></table></div>`
+  ? html`<div class="scroll"><table class="${opts.clickable ? 'clickable' : ''}"><thead><tr>${headers.map(h => html`<th scope="col">${h}</th>`)}</tr></thead><tbody>${rows.map((cells, i) => { const id = opts.rowId ? opts.rowId(i) : null; return html`<tr${id == null ? '' : html` data-id="${id}"`}>${cells.map(c => html`<td>${c}</td>`)}</tr>`; })}</tbody></table></div>`
   : empty(opts.emptyText);
 
 /** Compact single-series bar chart; data is [{day, n}]. One series, so no legend. */
@@ -77,7 +83,7 @@ export function barChart(label, days) {
 export const kindLabel = { bug: 'Bug', idea: 'Idea', map_data: 'Map data', other: 'Other' };
 export const statusTone = { new: 'tone-new', seen: 'tone-seen', done: 'tone-done' };
 
-export const upgradeCard = () => html`<section class="card setup"><h2>Database update needed</h2><p>This part of Tower reads tables and functions added by <code>supabase/migrations/0003_notes_tags_audit.sql</code> in the kova-admin repository. Run that file in the Supabase SQL Editor as the database owner (it is safe to rerun), then refresh this page.</p></section>`.s;
+export const upgradeCard = () => html`<section class="card setup"><h2>Database update needed</h2><p>This part of Tower reads tables and functions added by <code>supabase/migrations/0003_notes_tags_audit.sql</code> in the kova-admin repository. Run that file in the Supabase SQL Editor as the database owner (it is safe to rerun), then refresh this page.</p></section>`;
 
 /** Download rows as a CSV file. Cells are quoted; formulas are neutralised so spreadsheets stay safe. */
 export function downloadCSV(name, headers, rows) {

@@ -74,12 +74,12 @@ export function renderNav() {
   const path = currentPath();
   const counts = { ...(state.stats || {}) };
   if (counts.feedback_new == null) counts.feedback_new = counts.feedback_by_status?.new;
-  $('nav').innerHTML = NAV.map(([p, label, iconName, countKey]) => p === 'group'
+  $('nav').innerHTML = html`${NAV.map(([p, label, iconName, countKey]) => p === 'group'
     ? html`<div class="group">${label}</div>`
-    : html`<a href="#${p}" ${raw(path === p || (p !== '/' && path.startsWith(p + '/')) ? 'aria-current="page"' : '')}><span class="ico">${raw(icon(iconName))}</span><span>${label}</span>${countKey && counts[countKey] ? html`<span class="badge accent count">${counts[countKey]}</span>` : ''}</a>`
-  ).join('');
-  const tab = (p, label, iconName, count) => html`<a href="#${p}" ${raw(path === p || (p !== '/' && path.startsWith(p + '/')) ? 'aria-current="page"' : '')}>${raw(icon(iconName))}<span>${label}</span>${count ? html`<span class="badge accent count">${count}</span>` : ''}</a>`;
-  $('tabbar').innerHTML = html`${tab('/', 'Home', 'home')}${tab('/users', 'Users', 'users')}${tab('/feedback', 'Feedback', 'feedback', counts.feedback_new)}${tab('/controls', 'Controls', 'controls')}<button type="button" data-more>${raw(icon('more'))}<span>More</span></button>`.s;
+    : html`<a href="#${p}" ${raw(path === p || (p !== '/' && path.startsWith(p + '/')) ? 'aria-current="page"' : '')}><span class="ico">${icon(iconName)}</span><span>${label}</span>${countKey && counts[countKey] ? html`<span class="badge accent count">${counts[countKey]}</span>` : ''}</a>`
+  )}`;
+  const tab = (p, label, iconName, count) => html`<a href="#${p}" ${raw(path === p || (p !== '/' && path.startsWith(p + '/')) ? 'aria-current="page"' : '')}>${icon(iconName)}<span>${label}</span>${count ? html`<span class="badge accent count">${count}</span>` : ''}</a>`;
+  $('tabbar').innerHTML = html`${tab('/', 'Home', 'home')}${tab('/users', 'Users', 'users')}${tab('/feedback', 'Feedback', 'feedback', counts.feedback_new)}${tab('/controls', 'Controls', 'controls')}<button type="button" data-more>${icon('more')}<span>More</span></button>`.s;
   $('tabbar').querySelector('[data-more]').onclick = () => openMenu(true);
 }
 let statsAt = 0, statsInFlight = null;

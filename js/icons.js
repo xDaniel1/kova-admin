@@ -1,5 +1,6 @@
 // Inline stroke icons (24x24 viewBox, currentColor). Kept tiny on purpose: no icon font, no CDN.
 'use strict';
+import { raw } from './util.js';
 const wrap = paths => `<svg class="i" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
 export const icons = {
   flag: wrap('<path d="M5 21V4"/><path d="M5 4h11l-2 4 2 4H5"/>'),
@@ -36,4 +37,5 @@ export const icons = {
   message: wrap('<path d="M4 5.5A1.5 1.5 0 0 1 5.5 4h13A1.5 1.5 0 0 1 20 5.5v10a1.5 1.5 0 0 1-1.5 1.5H9l-5 4V5.5Z"/><path d="M8 9h8M8 12.5h5"/>'),
   plus: wrap('<path d="M12 5v14M5 12h14"/>'),
 };
-export const icon = name => icons[name] || icons.dot;
+// Icons are constant markup from this file, so they are trusted (Raw) and can be interpolated directly.
+export const icon = name => raw(Object.hasOwn(icons, name) ? icons[name] : icons.dot); // lint-allow-raw: constant icon table

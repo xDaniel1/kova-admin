@@ -61,7 +61,7 @@ export default async function home(ctx) {
     try {
       const rows = (await api.feedback({ status: 'new' })).slice(0, 6);
       if (!ctx.alive()) return;
-      host.innerHTML = rows.length ? rows.map(r => html`<a class="feedback-item" href="${href('/feedback/' + r.id)}"><div class="top">${badge(kindLabel[r.kind] || r.kind)}<span>${rel(r.created_at)}</span>${r.contact ? html`<span>· ${r.contact}</span>` : ''}</div><p class="text">${r.message}</p></a>`).join('') : empty('Inbox zero. No new feedback.').s;
+      host.innerHTML = rows.length ? html`${rows.map(r => html`<a class="feedback-item" href="${href('/feedback/' + r.id)}"><div class="top">${badge(kindLabel[r.kind] || r.kind)}<span>${rel(r.created_at)}</span>${r.contact ? html`<span>· ${r.contact}</span>` : ''}</div><p class="text">${r.message}</p></a>`)}` : empty('Inbox zero. No new feedback.').s;
     } catch (e) { if (ctx.alive()) host.innerHTML = html`<p class="muted">${e.message}</p>`.s; }
   })());
   tasks.push((async () => {
@@ -81,7 +81,7 @@ export default async function home(ctx) {
       if (!ctx.alive()) return;
       const label = await api.labels(rows.map(r => r.author));
       if (!ctx.alive()) return;
-      host.innerHTML = rows.length ? rows.map(n => html`<article class="note"><div class="meta"><a href="${recordHref(n.target_type, n.target_id)}">${typeLabel[n.target_type]} · ${n.target_type === 'user' || n.target_type === 'feedback' || n.target_type === 'report' ? n.target_id.slice(0, 8) : n.target_id}</a><span>${label(n.author)?.email || 'admin'} · ${rel(n.created_at)}</span></div><p class="body">${n.body.length > 220 ? n.body.slice(0, 220) + '…' : n.body}</p></article>`).join('') : empty('No notes yet. Open any record to add one.').s;
+      host.innerHTML = rows.length ? html`${rows.map(n => html`<article class="note"><div class="meta"><a href="${recordHref(n.target_type, n.target_id)}">${typeLabel[n.target_type]} · ${n.target_type === 'user' || n.target_type === 'feedback' || n.target_type === 'report' ? n.target_id.slice(0, 8) : n.target_id}</a><span>${label(n.author)?.email || 'admin'} · ${rel(n.created_at)}</span></div><p class="body">${n.body.length > 220 ? n.body.slice(0, 220) + '…' : n.body}</p></article>`)}` : empty('No notes yet. Open any record to add one.').s;
     } catch (e) { if (!ctx.alive()) return; host.innerHTML = e.needsUpgrade ? '<p class="muted">Notes need <code>supabase/migrations/0003_notes_tags_audit.sql</code>.</p>' : html`<p class="muted">${e.message}</p>`.s; }
   })());
   await Promise.all(tasks);

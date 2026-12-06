@@ -42,7 +42,7 @@ export default async function venues(ctx) {
     list.innerHTML = table(['Short name', 'Name', 'Kind', 'Location', 'Radius', 'Sources', 'Updated', 'Enabled'], rows.map(r => [
       html`<strong>${r.short_name}</strong> <span class="chips">${tagChips(tags[r.short_name])}</span>`, r.name, r.kind, mapsLink(r.latitude, r.longitude), r.radius_m + ' m', (r.sources || []).join(', '), html`<span title="${fmtDate(r.updated_at)}">${rel(r.updated_at)}</span>`,
       html`<input type="checkbox" data-toggle="${r.short_name}" aria-label="Enabled: ${r.name}" ${raw(r.enabled ? 'checked' : '')}>`,
-    ]), { clickable: true, rowAttr: i => `data-id="${rows[i].short_name}"`, emptyText: 'No venues yet.' }).s;
+    ]), { clickable: true, rowId: i => rows[i].short_name, emptyText: 'No venues yet.' }).s;
     qsa('tr[data-id]', list).forEach(tr => tr.onclick = e => { if (e.target.closest('a,input,button')) return; location.hash = '/venues/' + encodeURIComponent(tr.dataset.id); });
     qsa('[data-toggle]', list).forEach(el => el.onchange = async () => { el.disabled = true; try { await api.updateVenue(el.dataset.toggle, { enabled: el.checked }); ctx.notice(el.checked ? 'Venue enabled.' : 'Venue disabled.'); await ctx.refreshStats(); } catch (err) { el.checked = !el.checked; ctx.fail(err); } finally { el.disabled = false; } });
   }

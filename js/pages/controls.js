@@ -4,9 +4,10 @@ import { html, raw, qs, qsa, fmtDate, rel, badge, upgradeCard, versionLess } fro
 import * as api from '../api.js';
 import { annotations, auditList } from '../records.js';
 
-const field = (label, name, value, opts = {}) => html`<label>${label}<input name="${name}" type="${opts.type || 'text'}" value="${value ?? ''}" ${raw(opts.attrs || '')} placeholder="${opts.placeholder || ''}"></label>`;
+// opts: type, placeholder, maxlength, pattern, title. Every attribute value is escaped.
+const field = (label, name, value, opts = {}) => html`<label>${label}<input name="${name}" type="${opts.type || 'text'}" value="${value ?? ''}"${opts.maxlength ? html` maxlength="${opts.maxlength}"` : ''}${opts.pattern ? html` pattern="${opts.pattern}"` : ''}${opts.title ? html` title="${opts.title}"` : ''} placeholder="${opts.placeholder || ''}"></label>`;
 const toggle = (label, name, on, hint) => html`<label class="inline switch"><input type="checkbox" name="${name}" ${raw(on ? 'checked' : '')}><span><strong>${label}</strong>${hint ? html`<br><span class="muted small">${hint}</span>` : ''}</span></label>`;
-const VER = 'pattern="[0-9]+(\\.[0-9]+)*" title="Numbers separated by dots, e.g. 1.2.0"';
+const VER = { pattern: '[0-9]+(\\.[0-9]+)*', title: 'Numbers separated by dots, e.g. 1.2.0' };
 const local = iso => iso ? new Date(iso).toISOString().slice(0, 16) : '';
 
 // Every switch the apps can read. Who reads it today is in the hint; a switch an app does not read yet is harmless.
@@ -49,20 +50,20 @@ const SECTIONS = {
   },
   released_versions: {
     title: 'Released versions', blurb: 'What has shipped. One shared version across products, plus a build number per platform that only goes up. Informational: the apps do not act on it.',
-    form: v => html`<div class="form-grid">${REL.map(([k, l, b]) => html`${field(l + ' version', k, (v[k] || {}).version, { placeholder: '1.0.0', attrs: VER })}${b ? field(l + ' ' + b, k + '_build', (v[k] || {}).build, { placeholder: '1', attrs: 'pattern="[0-9]+" title="A whole number"' }) : ''}${b ? field(l + ' pending ' + b, k + '_pending', (v[k] || {}).pending_build, { placeholder: 'in review', attrs: 'pattern="[0-9]*" title="A whole number, or empty"' }) : ''}${b ? field(l + ' release tag', k + '_tag', (v[k] || {}).tag, { placeholder: k + '-v1.0.0-b5' }) : ''}${k === 'ios' || k === 'android' ? field(l + ' public beta build', k + '_beta', (v[k] || {}).beta_build, { placeholder: 'TestFlight / beta link', attrs: 'pattern="[0-9]*"' }) : ''}`)}</div>`,
+    form: v => html`<div class="form-grid">${REL.map(([k, l, b]) => html`${field(l + ' version', k, (v[k] || {}).version, { placeholder: '1.0.0', ...VER })}${b ? field(l + ' ' + b, k + '_build', (v[k] || {}).build, { placeholder: '1', pattern: '[0-9]+', title: 'A whole number' }) : ''}${b ? field(l + ' pending ' + b, k + '_pending', (v[k] || {}).pending_build, { placeholder: 'in review', pattern: '[0-9]*', title: 'A whole number, or empty' }) : ''}${b ? field(l + ' release tag', k + '_tag', (v[k] || {}).tag, { placeholder: k + '-v1.0.0-b5' }) : ''}${k === 'ios' || k === 'android' ? field(l + ' public beta build', k + '_beta', (v[k] || {}).beta_build, { placeholder: 'TestFlight / beta link', pattern: '[0-9]*' }) : ''}`)}</div>`,
     read: (f, cur = {}) => Object.fromEntries(REL.map(([k, , b]) => [k, { ...(cur[k] || {}), version: f.get(k).trim(), build: b ? f.get(k + '_build').trim() || null : null,
       ...(b ? { pending_build: f.get(k + '_pending').trim() || null, tag: f.get(k + '_tag').trim() || null } : {}), ...(k === 'ios' || k === 'android' ? { beta_build: f.get(k + '_beta').trim() || null } : {}) }])),
     status: v => badge(REL.map(([k, l]) => `${l} ${(v[k] || {}).version || '–'}${(v[k] || {}).build ? ' (' + v[k].build + ')' : ''}`).join(' · ')),
   },
   min_version: {
     title: 'Minimum supported version', blurb: 'Builds below these must update before they continue. Leave a platform empty to never block it.',
-    form: v => html`<div class="form-grid">${field('iOS', 'ios', v.ios, { placeholder: '1.0', attrs: VER })}${field('Android', 'android', v.android, { placeholder: '1.0', attrs: VER })}${field('Web', 'web', v.web, { placeholder: '0.1', attrs: VER })}</div><label>Message<textarea name="message" maxlength="300">${v.message || ''}</textarea></label>`,
+    form: v => html`<div class="form-grid">${field('iOS', 'ios', v.ios, { placeholder: '1.0', ...VER })}${field('Android', 'android', v.android, { placeholder: '1.0', ...VER })}${field('Web', 'web', v.web, { placeholder: '0.1', ...VER })}</div><label>Message<textarea name="message" maxlength="300">${v.message || ''}</textarea></label>`,
     read: f => ({ ios: f.get('ios').trim(), android: f.get('android').trim(), web: f.get('web').trim(), message: f.get('message').trim() }),
     status: v => badge(`iOS ≥ ${v.ios || '–'} · Android ≥ ${v.android || '–'} · web ≥ ${v.web || '–'}`),
   },
   latest_version: {
     title: 'Latest released version', blurb: 'Apps older than this show a dismissible "update available" nudge. It never blocks.',
-    form: v => { const u = v.store_urls || {}; return html`<div class="form-grid">${field('iOS', 'ios', v.ios, { placeholder: '1.0.0', attrs: VER })}${field('Android', 'android', v.android, { placeholder: '1.0.0', attrs: VER })}${field('Web', 'web', v.web, { placeholder: '0.1.0', attrs: VER })}</div><label>Message<textarea name="message" maxlength="300">${v.message || ''}</textarea></label><div class="form-grid">${field('App Store link', 'url_ios', u.ios, { type: 'url' })}${field('Play Store link', 'url_android', u.android, { type: 'url' })}${field('Web app link', 'url_web', u.web, { type: 'url' })}</div>`; },
+    form: v => { const u = v.store_urls || {}; return html`<div class="form-grid">${field('iOS', 'ios', v.ios, { placeholder: '1.0.0', ...VER })}${field('Android', 'android', v.android, { placeholder: '1.0.0', ...VER })}${field('Web', 'web', v.web, { placeholder: '0.1.0', ...VER })}</div><label>Message<textarea name="message" maxlength="300">${v.message || ''}</textarea></label><div class="form-grid">${field('App Store link', 'url_ios', u.ios, { type: 'url' })}${field('Play Store link', 'url_android', u.android, { type: 'url' })}${field('Web app link', 'url_web', u.web, { type: 'url' })}</div>`; },
     read: f => ({ ios: f.get('ios').trim(), android: f.get('android').trim(), web: f.get('web').trim(), message: f.get('message').trim(), store_urls: { ios: f.get('url_ios').trim() || null, android: f.get('url_android').trim() || null, web: f.get('url_web').trim() || null } }),
     status: v => badge(`iOS ${v.ios || '–'} · Android ${v.android || '–'} · web ${v.web || '–'}`),
   },
@@ -97,7 +98,7 @@ const SECTIONS = {
   },
   announcement: {
     title: 'Announcement banner', blurb: 'A banner in the apps. Leave the window empty to show it whenever it is enabled.',
-    form: v => html`${toggle('Show the announcement', 'enabled', v.enabled)}<div class="form-grid">${field('Title', 'title', v.title, { attrs: 'maxlength="80"' })}<label>Level<select name="level">${['info', 'warning', 'critical'].map(l => html`<option ${raw(l === (v.level || 'info') ? 'selected' : '')}>${l}</option>`)}</select></label></div><label>Body<textarea name="body" maxlength="500">${v.body || ''}</textarea></label><div class="form-grid">${field('Link (optional)', 'url', v.url, { type: 'url', placeholder: 'https://' })}${field('Starts', 'starts_at', local(v.starts_at), { type: 'datetime-local' })}${field('Ends', 'ends_at', local(v.ends_at), { type: 'datetime-local' })}</div>`,
+    form: v => html`${toggle('Show the announcement', 'enabled', v.enabled)}<div class="form-grid">${field('Title', 'title', v.title, { maxlength: 80 })}<label>Level<select name="level">${['info', 'warning', 'critical'].map(l => html`<option ${raw(l === (v.level || 'info') ? 'selected' : '')}>${l}</option>`)}</select></label></div><label>Body<textarea name="body" maxlength="500">${v.body || ''}</textarea></label><div class="form-grid">${field('Link (optional)', 'url', v.url, { type: 'url', placeholder: 'https://' })}${field('Starts', 'starts_at', local(v.starts_at), { type: 'datetime-local' })}${field('Ends', 'ends_at', local(v.ends_at), { type: 'datetime-local' })}</div>`,
     read: f => ({ enabled: f.get('enabled') === 'on', title: f.get('title').trim(), body: f.get('body').trim(), level: f.get('level'), url: f.get('url').trim() || null, starts_at: f.get('starts_at') ? new Date(f.get('starts_at')).toISOString() : null, ends_at: f.get('ends_at') ? new Date(f.get('ends_at')).toISOString() : null }),
     status: v => v.enabled ? badge('Live', 'accent') : badge('Hidden'),
   },

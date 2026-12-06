@@ -5,7 +5,8 @@ import * as api from '../api.js';
 import { state } from '../app.js';
 
 const ROLES = [['owner', 'Owner', 'Everything, including accounts and admin access'], ['editor', 'Editor', 'All edits except accounts and admin access'], ['viewer', 'Viewer', 'Read-only']];
-const roleSelect = (value, attrs = '') => html`<select ${raw(attrs)}>${ROLES.map(([v, l]) => html`<option value="${v}" ${raw(v === value ? 'selected' : '')}>${l}</option>`)}</select>`;
+// data: 'newrole' for the grant form, or a user id for an admin's row (escaped either way).
+const roleSelect = (value, data) => html`<select ${data === 'newrole' ? html`data-newrole` : html`data-role="${data}"`}>${ROLES.map(([v, l]) => html`<option value="${v}" ${raw(v === value ? 'selected' : '')}>${l}</option>`)}</select>`;
 
 export default async function admins(ctx) {
   const owner = state.role === 'owner';
@@ -14,7 +15,7 @@ export default async function admins(ctx) {
       <dl class="kv" style="margin-top:14px">${ROLES.map(([, l, d]) => html`<dt>${l}</dt><dd class="muted small">${d}</dd>`)}</dl></section>
     <div class="stack">
       ${owner ? html`<section class="card"><h2>Add an admin</h2><p class="muted small">The person must have signed in to Kova Maps or Tower once. Search by email, choose a role, grant.</p>
-        <div class="form-grid" style="margin-top:10px"><label>Find account<input data-find type="search" placeholder="Start typing an email…" autocomplete="off"></label><label>Role${roleSelect('editor', 'data-newrole')}</label></div><div data-matches style="margin-top:10px"></div></section>` : ''}
+        <div class="form-grid" style="margin-top:10px"><label>Find account<input data-find type="search" placeholder="Start typing an email…" autocomplete="off"></label><label>Role${roleSelect('viewer', 'newrole')}</label></div><div data-matches style="margin-top:10px"></div></section>` : ''}
       <section class="card"><div class="card-head"><h2>Daily digest</h2><label class="inline" style="margin:0"><input type="checkbox" data-digest> Email me</label></div>
         <p class="muted small" style="margin-top:-4px">A morning email with sign-ups, reports, new feedback and admin actions from the last 24 hours. Preview of what it would say right now:</p>
         <div data-preview><p class="loading">Loading…</p></div></section>
@@ -28,7 +29,7 @@ export default async function admins(ctx) {
     dg.onchange = async () => { try { await api.setDigest(dg.checked); ctx.notice(dg.checked ? 'You will get the daily digest.' : 'Digest turned off.'); } catch (e) { dg.checked = !dg.checked; ctx.fail(e); } };
     list.innerHTML = table(['Admin', 'Role', 'Last sign-in', ''], rows.map(a => [
       html`<a href="${href('/users/' + a.user_id)}">${a.email || a.user_id}</a>${a.user_id === ctx.user.id ? html` ${badge('You')}` : ''}<br><span class="muted small">added ${fmtDate(a.added_at)}</span>`,
-      a.role ? (owner && a.user_id !== ctx.user.id ? roleSelect(a.role, `data-role="${a.user_id}"`) : badge(a.role, a.role === 'owner' ? 'accent' : '')) : '—',
+      a.role ? (owner && a.user_id !== ctx.user.id ? roleSelect(a.role, a.user_id) : badge(a.role, a.role === 'owner' ? 'accent' : '')) : '—',
       a.last_sign_in_at ? rel(a.last_sign_in_at) : 'Never',
       owner && a.user_id !== ctx.user.id ? html`<button type="button" class="sm danger" data-revoke="${a.user_id}" data-email="${a.email || a.user_id}">Revoke</button>` : '',
     ]), { emptyText: 'No admins listed.' }).s;
