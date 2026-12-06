@@ -58,7 +58,8 @@ Deno.serve(async (req) => {
   try { payload = await req.json(); } catch { return json(400, { error: 'JSON body required' }); }
 
   const trusted = await secretMatches(req.headers.get('x-tower-secret'), env('TOWER_PUSH_SECRET'));
-  let query = admin.from('push_subscriptions').select('id,endpoint,p256dh,auth,user_id');
+  // Only devices whose owner is still an admin (inner join on the push_subscriptions_admin_fk relation).
+  let query = admin.from('push_subscriptions').select('id,endpoint,p256dh,auth,user_id,admin_users!inner(user_id)');
   if (trusted) {
     if (!['feedback', 'signups'].includes(payload.event ?? '')) return json(400, { error: 'unknown event' });
     payload = { event: payload.event, ...eventMessage(payload.event!, payload.body, payload.url) };
@@ -68,8 +69,13 @@ Deno.serve(async (req) => {
     const token = (req.headers.get('authorization') ?? '').replace(/^Bearer\s+/i, '');
     const { data: who } = await admin.auth.getUser(token);
     if (!who?.user) return json(401, { error: 'sign in' });
-    const { data: row } = await admin.from('admin_users').select('user_id').eq('user_id', who.user.id).maybeSingle();
-    if (!row) return json(403, { error: 'admins only' });
+    // Asked as the caller, so the database's two-factor rule applies (is_admin() is false for an aal1
+    // session while two-factor is required).
+    const caller = createClient(env('SUPABASE_URL'), env('SUPABASE_ANON_KEY'), {
+      auth: { persistSession: false }, global: { headers: { Authorization: `Bearer ${token}` } },
+    });
+    const { data: isAdmin, error: adminError } = await caller.rpc('is_admin');
+    if (adminError || isAdmin !== true) return json(403, { error: 'admins only' });
     payload = { event: 'test', title: 'Tower notifications are on', body: 'You will get new feedback and sign-ups here.', url: '/#/system' };
     query = query.eq('user_id', who.user.id);
   }
@@ -80,6 +86,9 @@ Deno.serve(async (req) => {
   let sent = 0, removed = 0;
   await Promise.all((subs ?? []).map(async (s) => {
     if (!pushEndpointAllowed(s.endpoint)) { removed++; await admin.from('push_subscriptions').delete().eq('id', s.id); return; }
+    // Re-checked right before sending: access revoked since the list was read deletes the device (FK cascade).
+    const { data: still } = await admin.from('push_subscriptions').select('id').eq('id', s.id).maybeSingle();
+    if (!still) return;
     try {
       await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } }, message, { TTL: 3600, urgency: 'normal' });
       sent++;

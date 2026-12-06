@@ -97,7 +97,10 @@ select id, user_id, split_part(endpoint, '/', 3) as host from public.push_subscr
   - `id` and `created_at` are always `gen_random_uuid()` / `now()`; client values are ignored.
 - Deletes go through an `INSTEAD OF DELETE` trigger. Only the reporter or an editor/owner can delete
   (`admin_can_write()`). Anything else deletes nothing, as RLS did.
-- New `NOT VALID` checks: `created_at <= now() + 5 min`, and lat/lon/kind sanity.
+- `created_at <= now() + 5 min` is checked on every row: reports filed before 0027 with a future time are
+  first moved just outside the two-hour window (admins still see them), then the check is validated.
+  The view also ignores anything dated more than five minutes ahead.
+- New `NOT VALID` check: lat/lon/kind sanity.
 - New columns `hidden_at` and `hidden_reason`.
 - Private tables are removed from the `supabase_realtime` publication.
 
@@ -124,10 +127,16 @@ or `report_restored`. Restoring clears that report's flags.
   `kova_private.enforce(scope, limit, window, daily_global, silent)`.
 - Key:
   - Signed in: the account (`u:<uid>`).
-  - Signed out: a salted SHA-256 of the client IP. The IP comes from `cf-connecting-ip`, then
-    `x-real-ip`, then the first `x-forwarded-for` hop. The salt is `kova_private.settings.rate_salt`,
-    generated on first apply.
-  - Signed out with no IP header: only the global ceiling applies, so signed-out apps never share one bucket.
+  - Signed out: a salted SHA-256 of the client IP. The IP comes from exactly one header, named by
+    `kova_private.settings.ip_header`: `cf-connecting-ip` (default, set by Cloudflare in front of the API),
+    `x-real-ip`, or `none`. `x-forwarded-for` is never used: its first hop is written by the caller.
+    The salt is `kova_private.settings.rate_salt`, generated on first apply.
+  - Signed out with the header absent: only the global ceiling applies, so signed-out apps never share one bucket.
+- Screenshot quotas are not hits in `rate_hits`: Supabase Storage checks the upload policy in a
+  transaction it rolls back, so anything the policy wrote would vanish. They count objects already in the
+  bucket instead (`storage.objects.owner` per account, everything for the global ones). Signed-out uploads
+  have no per-IP quota for that reason; a signed upload URL issued by an Edge Function would add one, but
+  needs an app release.
 - Over the limit, the call is refused with SQLSTATE `PT429`, which PostgREST returns as HTTP 429. The
   silent variants instead drop the row or skip the call.
 
@@ -136,7 +145,7 @@ or `report_restored`. Restoring clears that report's flags.
 | reports | 10 / h | 5,000 | 429 |
 | flags | 10 / h | 2,000 | 429 |
 | feedback | 10 / h | 1,000 | 429 |
-| screenshot uploads | 10 / h | 500 | upload refused (403) |
+| screenshot uploads | 10 / h per account (signed out: none) | 60 / h and 300 / day | upload refused (403) |
 | client_errors | 30 / h | 20,000 | row dropped, 201 |
 | report_client | 30 / h per install, 60 / h per caller | 500,000 | ignored |
 | report_coverage | 30 / h per install, 60 / h per caller | 200,000 | ignored |
@@ -163,16 +172,24 @@ user_agent, user_id)`.
   - Limit: 10 an hour per account or IP.
 - `feedback.contact` cannot be selected directly. Tower reads it through `admin_feedback_contacts(ids)`:
   full for editors and owners, masked for viewers.
-- `feedback_screenshot_path_bound` (`NOT VALID`): `screenshot_path` is null or `lower(id) || '.jpg'`.
+- Trigger `feedback_screenshot_bind`: when a row is filed, or its `id` or `screenshot_path` changes,
+  `screenshot_path` must be null or `lower(id) || '.jpg'` (23514). Older rows with other names can still be
+  triaged. (Round 1 used a `NOT VALID` check, which Postgres re-checks on every update; it is dropped.)
+- Tombstones (`kova_private.screenshot_tombstones`): `admin_delete_feedback` and the orphan listing record the
+  names they let go. A tombstoned name cannot be uploaded again, and binding one sets `screenshot_path` to
+  null (the feedback is kept). Binding and tombstoning take the same per-name advisory lock, so a late retry
+  and a deletion cannot interleave.
 - Bucket `feedback-screenshots`: private, 5 MB, `image/jpeg` only.
 - Upload policy: the object name must match `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jpg$`.
   The slot is open while:
   - no feedback row has that id (the apps upload first), or
   - the row points at that same name and is under a day old (a retry; the existing object then fails
     with a 409 duplicate, as before).
-- Delete policy: editors only, and only once no feedback row points at the object. Tower calls
+- Delete policy: editors only, only for a tombstoned object that no feedback row points at
+  (`feedback_screenshot_deletable`). A fresh upload whose feedback is still on its way cannot be deleted. Tower calls
   `admin_delete_feedback(ids)`, which returns the screenshot names, and then removes them from Storage.
-- Orphans (unreferenced, older than a day) are listed by `storage_orphan_screenshots()` (service role).
+- Orphans (unreferenced, older than a day) are claimed (tombstoned) and listed by
+  `storage_orphan_screenshots()` (service role).
   `tower-digest` removes them daily through the Storage API.
 
 ### 6. Push
@@ -188,6 +205,10 @@ user_agent, user_id)`.
   content or e-mail domain goes to a push service. `tower-push` builds the text itself.
 - The shared secret is read from Vault (`tower_push_secret`), falling back to `kova_private.settings.push_secret`.
 - `tower-push` and `tower-digest` compare secrets in constant time.
+- `tower-push` sends only to devices whose owner is still in `admin_users` (inner join), and re-reads each
+  device right before sending, so access revoked meanwhile (which deletes the device) stops the send.
+- A test push from Tower is authorised by calling `is_admin()` with the caller's own token, so the
+  two-factor rule applies.
 
 ### 7. Roles
 
@@ -195,6 +216,12 @@ user_agent, user_id)`.
 - `admin_sign_out_user` is owner-only.
 - `admin_set_banned` and `admin_block_reporter` against another admin are owner-only.
 - `admin_users.role` defaults to `viewer`, and `admin_grant`'s default role is `viewer`.
+- Kova always keeps an owner: statement triggers on `admin_users` refuse any update or delete (including the
+  cascade when an `auth.users` row goes) that would leave no owner.
+- `delete_my_account()` by a listed admin needs an `aal2` session when two-factor is required.
+- The digest e-mail goes to each recipient separately. Owners and editors get the full digest; viewers get
+  `admin_digest(masked => true)`, with masked addresses and contacts. Only the service role gets
+  `recipient_list`.
 - `admin_speed_limit_counties(true)` (forced recompute) needs editor; reading the cache stays open to all admins.
 - `admin_purge_reports` needs editor.
 - Viewers:
@@ -364,20 +391,31 @@ its own clock.
    - Run `select vault.create_secret('<TOWER_PUSH_SECRET>', 'tower_push_secret');`.
    - Then remove the old copy: `delete from kova_private.settings where key = 'push_secret';`.
    - Rotate it the same way if it may have leaked.
-3. **IP header.** In Tower, open System → Security; it calls `admin_request_ip_source()`.
-   - `cf-connecting-ip`, `x-real-ip` or `x-forwarded-for` means per-IP limits work.
-   - `none` means signed-out callers are only held by the global ceilings. Report it.
+3. **IP header.** In Tower, open System → Security; it shows `admin_request_ip_source()`: the trusted
+   header and an 8-character fingerprint of the address it gave (never the address).
+   - `none` means the header is absent: signed-out callers are only held by the global ceilings. Check which
+     header the API receives and set it: `update kova_private.settings set value = 'x-real-ip' where key = 'ip_header';`.
+   - Prove the header cannot be forged: call the RPC twice with your owner token, once plainly and once
+     with a made-up value for the same header, e.g.
+     `curl -s -X POST "$SUPABASE_URL/rest/v1/rpc/admin_request_ip_source" -H "apikey: $ANON" -H "Authorization: Bearer $OWNER_JWT" -H "cf-connecting-ip: 192.0.2.1"`.
+     The fingerprint must be the same both times. If it changes, the header is caller-controlled: set
+     `ip_header` to another header or to `none`.
 4. **MFA.**
    - Turn on TOTP in Supabase (Authentication → Multi-Factor). It is on by default on current projects.
    - Each admin enrols in Tower (System → Security).
    - Then an owner, signed in with a code, turns on "Require two-factor for Tower". The SQL equivalent
      is `admin_set_require_mfa(true)`.
 5. **Magic links.**
-   - Tower now uses the PKCE flow. The default e-mail template (`{{ .ConfirmationURL }}`) works unchanged.
-   - If the template was customised to build a link from `{{ .TokenHash }}`, keep `type=magiclink`
-     (or `email`); the paste-link path accepts it.
+   - Tower now uses the PKCE flow. The link in the e-mail (`{{ .ConfirmationURL }}`) works in the browser
+     that asked for it.
+   - Tower no longer redeems a pasted link (that would bypass PKCE's binding to the requesting browser). The
+     iPhone home-screen app signs in with Google, or with the 6-digit code: make sure the Magic Link e-mail
+     template shows `{{ .Token }}` (Authentication → Emails → Magic Link).
    - Keep `https://tower.kovamaps.com/**` in the redirect allow list.
-6. **Edge Functions.** Deploy `tower-push` and `tower-digest` from this branch. The first digest run
+6. **Framing.** Tower breaks out of frames in script (GitHub Pages cannot send headers, and a meta CSP
+   ignores `frame-ancestors`). If Tower is ever served through Cloudflare or another proxy, add the header
+   `Content-Security-Policy: frame-ancestors 'none'` there.
+7. **Edge Functions.** Deploy `tower-push` and `tower-digest` from this branch. The first digest run
    removes orphaned screenshots older than a day.
 
 ## Trade-offs to know
@@ -387,7 +425,10 @@ its own clock.
   UTC day. The values sit far above current volume; raise them in the migration if real traffic nears them.
 - A signed-out check-in may still update the version of an install bound to an account. It needs the
   install's random UUID, and it cannot change the binding.
-- The `NOT VALID` checks hold new and updated rows only; old rows are left as they are.
+- The remaining `NOT VALID` checks (report sanity, sync size caps) hold new and updated rows only; old rows
+  are left as they are.
+- Signed-out screenshot uploads have only the global quotas (60 an hour, 300 a day), so a flood can block
+  screenshots for everyone for up to a day. Feedback itself still goes through.
 
 ## Tests
 
@@ -399,7 +440,7 @@ its own clock.
 3. Applies 0003–0026: this checkout's migrations, plus 0021–0026 from `origin/feat/android-sync` and
    `origin/feat/ios-b81-sync` when fetched. `--main` skips those.
 4. Seeds pre-0027 data, then applies 0027 twice (rerunnable).
-5. Runs `0027_security_test.sql`, about 160 assertions made as anon, drivers, viewer, editor, owner and
+5. Runs `0027_security_test.sql`, about 180 assertions made as anon, drivers, viewer, editor, owner and
    the service role.
 6. Applies the rollback and runs `0027_rollback_test.sql`.
 7. Re-applies 0027 and runs the tests again.

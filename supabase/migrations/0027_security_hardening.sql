@@ -139,21 +139,23 @@ create or replace function kova_private.request_header(name text)
 returns text language sql stable set search_path = ''
 as $$ select nullif(trim(nullif(current_setting('request.headers', true), '')::json ->> name), '') $$;
 
--- Where the caller's IP comes from: cf-connecting-ip is set by the edge and cannot be supplied by the client;
--- x-real-ip and the first x-forwarded-for hop are fallbacks. Null when none is present.
+-- Where the caller's IP comes from: exactly one header, set by the edge in front of the API, which a caller
+-- cannot supply. kova_private.settings 'ip_header' names it (default cf-connecting-ip; also allowed:
+-- x-real-ip, or 'none' for global ceilings only). No fallback to x-forwarded-for, whose first hop the caller
+-- writes. Null when the configured header is absent.
+insert into kova_private.settings (key, value) values ('ip_header', 'cf-connecting-ip') on conflict (key) do nothing;
 create or replace function kova_private.client_ip(out ip text, out source text)
-language plpgsql stable set search_path = ''
+language plpgsql stable security definer set search_path = ''
 as $$ begin
     begin
-        source := case when kova_private.request_header('cf-connecting-ip') is not null then 'cf-connecting-ip'
-                       when kova_private.request_header('x-real-ip') is not null then 'x-real-ip'
-                       when nullif(trim(split_part(kova_private.request_header('x-forwarded-for'), ',', 1)), '') is not null then 'x-forwarded-for' end;
-        ip := case source when 'cf-connecting-ip' then kova_private.request_header('cf-connecting-ip')
-                          when 'x-real-ip' then kova_private.request_header('x-real-ip')
-                          when 'x-forwarded-for' then trim(split_part(kova_private.request_header('x-forwarded-for'), ',', 1)) end;
+        source := coalesce((select s.value from kova_private.settings s where s.key = 'ip_header'), 'cf-connecting-ip');
+        if source not in ('cf-connecting-ip', 'x-real-ip') then ip := null; source := null; return; end if;
+        ip := left(kova_private.request_header(source), 64);
+        if ip is null then source := null; end if;
     exception when others then ip := null; source := null;
     end;
 end $$;
+revoke all on function kova_private.client_ip() from public, anon, authenticated;
 
 -- Who is asking: the account when signed in, else a salted hash of the client IP. Null when signed out and
 -- no IP header is present: callers then skip the per-caller limit (the global ceiling still applies), so a
@@ -173,7 +175,10 @@ create or replace function public.admin_request_ip_source()
 returns text language plpgsql stable security definer set search_path = ''
 as $$ begin
     if not public.admin_is_owner() then raise exception 'Owners only' using errcode = '42501'; end if;
-    return coalesce((kova_private.client_ip()).source, 'none');
+    -- The header, plus 8 hex characters of a salted hash of the address it gave: call this once normally and once
+    -- with a forged copy of the header; if the fingerprint changes, the header is caller-controlled (see docs).
+    return coalesce((select c.source || ' ' || left(encode(sha256(convert_to(c.ip || ':' || coalesce((select s.value from kova_private.settings s where s.key = 'rate_salt'), ''), 'UTF8')), 'hex'), 8)
+                       from kova_private.client_ip() c where c.ip is not null), 'none');
 end $$;
 
 -- Counts one hit for key in the current window. True while the count is within limit.
@@ -230,6 +235,10 @@ do $$ begin
             check (latitude between -90 and 90 and longitude between -180 and 180 and char_length(kind) between 1 and 40) not valid;
     end if;
 end $$;
+-- Rows filed before this migration with a time in the future would stay "fresh" until then: move them just
+-- outside the two-hour window (admins still see them), then check every row.
+update kova_private.traffic_reports set created_at = now() - interval '2 hours 1 minute' where created_at > now() + interval '5 minutes';
+alter table kova_private.traffic_reports validate constraint traffic_reports_not_future;
 create index if not exists traffic_reports_hidden_idx on kova_private.traffic_reports (hidden_at) where hidden_at is not null;
 
 -- Browser roles never touch the base table or the private schema again.
@@ -255,7 +264,7 @@ from kova_private.traffic_reports r
 where (select auth.uid()) is not null
   and ((select public.is_admin())
        or r.user_id = (select auth.uid())
-       or (r.hidden_at is null and r.created_at > now() - interval '2 hours'));
+       or (r.hidden_at is null and r.created_at > now() - interval '2 hours' and r.created_at <= now() + interval '5 minutes'));
 alter view public.traffic_reports set (security_invoker = false, security_barrier = true);
 alter view public.traffic_reports alter column id drop default;
 alter view public.traffic_reports alter column created_at drop default;
@@ -487,13 +496,47 @@ end $$;
 -- ===========================================================================================
 -- 4. Feedback and screenshots
 -- ===========================================================================================
--- A screenshot is '<feedback id>.jpg' (lower-case UUID), the name every app uploads.
-do $$ begin
-    if not exists (select 1 from pg_constraint where conrelid = 'public.feedback'::regclass and conname = 'feedback_screenshot_path_bound') then
-        alter table public.feedback add constraint feedback_screenshot_path_bound
-            check (screenshot_path is null or screenshot_path = lower(id::text) || '.jpg') not valid;
-    end if;
+-- A screenshot is '<feedback id>.jpg' (lower-case UUID), the name every app uploads. Checked by a trigger
+-- when a row is filed or its binding changes, so rows from before this rule can still be triaged.
+alter table public.feedback drop constraint if exists feedback_screenshot_path_bound;
+
+-- Screenshot names that were let go (their feedback deleted, or claimed as orphans). A tombstoned name can
+-- never be uploaded or bound again, and only a tombstoned, unreferenced object can be deleted. Binding and
+-- tombstoning take the same per-name advisory lock, so a late upload retry and a deletion cannot interleave.
+create table if not exists kova_private.screenshot_tombstones (
+    name text primary key,
+    at timestamptz not null default now()
+);
+revoke all on kova_private.screenshot_tombstones from public, anon, authenticated;
+create or replace function kova_private.lock_screenshot(object_name text)
+returns void language sql volatile set search_path = ''
+as $$ select pg_advisory_xact_lock(hashtextextended('kova-screenshot:' || object_name, 0)) $$;
+create or replace function kova_private.tombstone_screenshot(object_name text)
+returns boolean language plpgsql volatile security definer set search_path = ''
+as $$ begin
+    perform kova_private.lock_screenshot(object_name);
+    if exists (select 1 from public.feedback f where f.screenshot_path = object_name) then return false; end if;
+    insert into kova_private.screenshot_tombstones (name) values (object_name) on conflict (name) do update set at = now();
+    return true;
 end $$;
+revoke all on function kova_private.lock_screenshot(text), kova_private.tombstone_screenshot(text) from public, anon, authenticated;
+
+create or replace function public.feedback_screenshot_bind()
+returns trigger language plpgsql security definer set search_path = ''
+as $$ begin
+    if new.screenshot_path is null then return new; end if;
+    if tg_op = 'UPDATE' and new.screenshot_path is not distinct from old.screenshot_path and new.id = old.id then return new; end if;
+    if new.screenshot_path <> lower(new.id::text) || '.jpg' then
+        raise exception 'A screenshot is named <feedback id>.jpg' using errcode = '23514';
+    end if;
+    perform kova_private.lock_screenshot(new.screenshot_path);
+    -- Deleted or cleaned up meanwhile: keep the feedback, drop the dangling screenshot reference.
+    if exists (select 1 from kova_private.screenshot_tombstones t where t.name = new.screenshot_path) then new.screenshot_path := null; end if;
+    return new;
+end $$;
+drop trigger if exists feedback_screenshot_bind on public.feedback;
+create trigger feedback_screenshot_bind before insert or update of id, screenshot_path on public.feedback
+    for each row execute function public.feedback_screenshot_bind();
 
 create or replace function public.feedback_guard()
 returns trigger language plpgsql security definer set search_path = ''
@@ -548,6 +591,8 @@ begin
     if cardinality(ids) > 500 then raise exception 'At most 500 at a time' using errcode = '22023'; end if;
     with gone as (delete from public.feedback f where f.id = any(admin_delete_feedback.ids) returning f.screenshot_path)
     select coalesce(array_agg(g.screenshot_path) filter (where g.screenshot_path is not null), '{}') into shots from gone g;
+    perform kova_private.tombstone_screenshot(x) from unnest(shots) x;
+    perform public.admin_log('feedback_deleted', 'feedback', 'bulk', jsonb_build_object('count', cardinality(ids), 'screenshots', cardinality(shots)));
     return shots;
 end $$;
 
@@ -565,8 +610,25 @@ begin
                and (f.screenshot_path is distinct from object_name or f.created_at < now() - interval '1 day')) then
         return false;
     end if;
-    return kova_private.enforce('screenshot', 10, interval '1 hour', 500, true);
+    if exists (select 1 from kova_private.screenshot_tombstones t where t.name = object_name) then return false; end if;
+    -- Quotas count objects already stored, not hits written here: Supabase Storage checks this policy in a
+    -- transaction it rolls back, so anything written now would not persist. Per account 10 an hour; for
+    -- everyone together 60 an hour and 300 a day (orphans are removed after a day). Signed-out uploads have
+    -- no per-caller quota here (see docs/security-migration.md); they are bounded by the global ones.
+    if auth.uid() is not null and (select count(*) from storage.objects o
+            where o.bucket_id = 'feedback-screenshots' and o.owner = auth.uid() and o.created_at > now() - interval '1 hour') >= 10 then
+        return false;
+    end if;
+    if (select count(*) from storage.objects o where o.bucket_id = 'feedback-screenshots' and o.created_at > now() - interval '1 hour') >= 60
+       or (select count(*) from storage.objects o where o.bucket_id = 'feedback-screenshots' and o.created_at > now() - interval '1 day') >= 300 then
+        return false;
+    end if;
+    return true;
 end $$;
+create or replace function public.feedback_screenshot_deletable(object_name text)
+returns boolean language sql stable security definer set search_path = ''
+as $$ select exists (select 1 from kova_private.screenshot_tombstones t where t.name = object_name)
+         and not exists (select 1 from public.feedback f where f.screenshot_path = object_name) $$;
 create or replace function public.feedback_screenshot_referenced(object_name text)
 returns boolean language sql stable security definer set search_path = ''
 as $$ select exists (select 1 from public.feedback f where f.screenshot_path = object_name) $$;
@@ -582,21 +644,28 @@ do $$ begin
                    with check (bucket_id = 'feedback-screenshots' and public.feedback_screenshot_slot_open(name))$p$;
         execute 'drop policy if exists "Admins delete feedback screenshots" on storage.objects';
         execute $p$create policy "Admins delete feedback screenshots" on storage.objects for delete to authenticated
-                   using (bucket_id = 'feedback-screenshots' and (select public.admin_can_write()) and not public.feedback_screenshot_referenced(name))$p$;
+                   using (bucket_id = 'feedback-screenshots' and (select public.admin_can_write()) and public.feedback_screenshot_deletable(name))$p$;
     end if;
 end $$;
 
 -- Screenshots no feedback row points at, older than a day. Called daily by tower-digest (service role),
 -- which removes them through the Storage API.
+drop function if exists public.storage_orphan_screenshots(integer);
 create or replace function public.storage_orphan_screenshots(max_rows integer default 500)
-returns setof text language plpgsql stable security definer set search_path = ''
-as $$ begin
+returns setof text language plpgsql volatile security definer set search_path = ''
+as $$
+declare n text;
+begin
     if to_regclass('storage.objects') is null then return; end if;
-    return query execute
+    delete from kova_private.screenshot_tombstones where at < now() - interval '90 days';
+    for n in execute
         'select o.name::text from storage.objects o
           where o.bucket_id = ''feedback-screenshots'' and o.created_at < now() - interval ''1 day''
             and not exists (select 1 from public.feedback f where f.screenshot_path = o.name)
-          order by o.created_at limit $1' using least(greatest(max_rows, 1), 1000);
+          order by o.created_at limit $1' using least(greatest(max_rows, 1), 1000) loop
+        -- Claimed under the same lock a binding takes: from here on the name cannot be bound or re-uploaded.
+        if kova_private.tombstone_screenshot(n) then return next n; end if;
+    end loop;
 end $$;
 
 -- ===========================================================================================
@@ -724,6 +793,24 @@ create trigger tower_push after insert on auth.users for each row execute functi
 -- 7. Roles
 -- ===========================================================================================
 alter table public.admin_users alter column role set default 'viewer';
+
+-- Kova always keeps an owner: no role change, revocation or account deletion (including the cascade from
+-- auth.users) may remove the last one. Checked per statement, after the change.
+create or replace function kova_private.keep_an_owner()
+returns trigger language plpgsql security definer set search_path = ''
+as $$ begin
+    if exists (select 1 from old_rows o where o.role = 'owner')
+       and not exists (select 1 from public.admin_users a where a.role = 'owner') then
+        raise exception 'Kova needs at least one owner: make someone else an owner first' using errcode = '42501';
+    end if;
+    return null;
+end $$;
+drop trigger if exists keep_an_owner_update on public.admin_users;
+create trigger keep_an_owner_update after update on public.admin_users referencing old table as old_rows
+    for each statement execute function kova_private.keep_an_owner();
+drop trigger if exists keep_an_owner_delete on public.admin_users;
+create trigger keep_an_owner_delete after delete on public.admin_users referencing old table as old_rows
+    for each statement execute function kova_private.keep_an_owner();
 
 -- Internal: only the admin_* functions (running as owner) write the audit log.
 create or replace function public.admin_log(action text, target_type text, target_id text, details jsonb default null)
@@ -1019,11 +1106,14 @@ as $$ declare pii boolean := public.admin_can_write(); begin
         from public.app_messages m left join auth.users u on u.id = m.user_id order by m.created_at desc limit 200;
 end $$;
 
-create or replace function public.admin_digest(since timestamptz default now() - interval '24 hours')
+drop function if exists public.admin_digest(timestamptz);
+-- masked: render as a viewer would see it (the digest e-mail for viewers). The service role also gets
+-- recipient_list, each opted-in admin with whether their copy may carry personal data.
+create or replace function public.admin_digest(since timestamptz default now() - interval '24 hours', masked boolean default false)
 returns json language plpgsql stable security definer set search_path = ''
-as $$ declare pii boolean; begin
-    if auth.role() is distinct from 'service_role' and not public.is_admin() then raise exception 'Not an admin' using errcode = '42501'; end if;
-    pii := auth.role() = 'service_role' or public.admin_can_write();
+as $$ declare pii boolean; svc boolean := auth.role() is not distinct from 'service_role'; begin
+    if not svc and not public.is_admin() then raise exception 'Not an admin' using errcode = '42501'; end if;
+    pii := (svc or public.admin_can_write()) and not masked;
     return json_build_object(
         'since', since, 'until', now(),
         'signups', (select count(*) from auth.users where created_at >= since),
@@ -1035,10 +1125,12 @@ as $$ declare pii boolean; begin
         'feedback', (select count(*) from public.feedback where created_at >= since),
         'feedback_new_total', (select count(*) from public.feedback where status = 'new'),
         'feedback_list', (select coalesce(json_agg(x), '[]'::json) from (select id, kind, left(message, 280) as message,
-                              case when pii then contact when contact is null then null else kova_private.mask_email(contact) end as contact, created_at
+                              case when pii then contact when contact is null then null when contact like '%@%' then kova_private.mask_email(contact) else '•••' end as contact, created_at
                               from public.feedback where created_at >= since order by created_at desc limit 20) x),
         'admin_actions', (select count(*) from public.admin_audit_log where at >= since),
-        'recipients', (select coalesce(json_agg(kova_private.email_for(u.email::text, pii)), '[]'::json) from public.admin_users a join auth.users u on u.id = a.user_id where a.digest and u.email is not null));
+        'recipients', (select coalesce(json_agg(kova_private.email_for(u.email::text, pii)), '[]'::json) from public.admin_users a join auth.users u on u.id = a.user_id where a.digest and u.email is not null),
+        'recipient_list', case when svc and not masked then (select coalesce(json_agg(json_build_object('email', u.email, 'pii', a.role in ('owner', 'editor'))), '[]'::json)
+                                               from public.admin_users a join auth.users u on u.id = a.user_id where a.digest and u.email is not null) end);
 end $$;
 
 -- ===========================================================================================
@@ -1184,6 +1276,11 @@ create or replace function public.delete_my_account()
 returns void language plpgsql security definer set search_path = ''
 as $$ begin
     if auth.uid() is null then raise exception 'not signed in' using errcode = '42501'; end if;
+    -- An admin deleting their own account is an admin action: with two-factor required it needs an aal2
+    -- session (and the last owner cannot go at all, see keep_an_owner).
+    if exists (select 1 from public.admin_users a where a.user_id = auth.uid()) and not kova_private.mfa_ok() then
+        raise exception 'Enter your two-factor code in Tower before deleting an admin account' using errcode = '42501';
+    end if;
     delete from auth.users where id = auth.uid();
 end $$;
 
@@ -1232,7 +1329,7 @@ do $$ declare f record; begin
         execute format('grant execute on function %s to authenticated', f.sig);
     end loop;
     for f in select p.oid::regprocedure as sig from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-              where n.nspname = 'public' and p.proname in ('feedback_screenshot_slot_open', 'feedback_screenshot_referenced') loop
+              where n.nspname = 'public' and p.proname in ('feedback_screenshot_slot_open', 'feedback_screenshot_referenced', 'feedback_screenshot_deletable') loop
         execute format('grant execute on function %s to anon, authenticated', f.sig);
     end loop;
     -- Tower: every admin_* function checks the caller's role itself. admin_log is internal.

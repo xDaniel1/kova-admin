@@ -28,22 +28,19 @@ export function callbackMessage(error) {
   return 'Sign-in failed: ' + String(error.message).slice(0, 200);
 }
 
-/** What the user pasted into the "link or code" box. Returns one of:
- *  { kind: 'token_hash', tokenHash, type }  an email link (Supabase verify URL, or one built from {{ .TokenHash }})
- *  { kind: 'code', code }                    Tower's own callback URL with ?code= (same browser only)
- *  { kind: 'otp', token }                    a 6–8 digit code from the email
- *  null                                      anything else */
+/** What the user typed or pasted into the "code" box. Returns one of:
+ *  { kind: 'otp', token }   a 6–8 digit code from the email (bound to the e-mail address typed above)
+ *  { kind: 'code', code }   Tower's own callback URL with ?code= (exchanged only with this browser's PKCE verifier)
+ *  { kind: 'link' }         a Supabase verify link: refused, because redeeming its token here would skip the
+ *                           PKCE binding to the browser that asked for it (open it in that browser instead)
+ *  null                     anything else */
 export function parsePastedSignIn(input) {
   const text = String(input || '').trim();
   if (/^\d{6,8}$/.test(text)) return { kind: 'otp', token: text };
   let u;
   try { u = new URL(text); } catch { return null; }
   if (u.protocol !== 'https:' && u.protocol !== 'http:') return null;
-  const tokenHash = u.searchParams.get('token_hash') || u.searchParams.get('token');
-  if (tokenHash) {
-    const type = u.searchParams.get('type') || 'magiclink';
-    return /^(magiclink|email|signup|invite|recovery|email_change)$/.test(type) ? { kind: 'token_hash', tokenHash, type } : null;
-  }
+  if (u.searchParams.get('token_hash') || u.searchParams.get('token')) return { kind: 'link' };
   const code = u.searchParams.get('code');
   if (code) return { kind: 'code', code };
   return null;

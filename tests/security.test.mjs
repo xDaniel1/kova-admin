@@ -41,11 +41,11 @@ eq(readCallback('https://tower.kovamaps.com/#/users?q=a').touched, false, 'ordin
 ok(callbackMessage({ code: 'x', message: '<script>' }).includes('<script>') === true, 'callback messages are plain text (shown with textContent)');
 
 eq(parsePastedSignIn('https://abc.supabase.co/auth/v1/verify?token=pkce_0123abcd&type=magiclink&redirect_to=https://tower.kovamaps.com/'),
-  { kind: 'token_hash', tokenHash: 'pkce_0123abcd', type: 'magiclink' }, 'pasted PKCE email link');
-eq(parsePastedSignIn('https://tower.kovamaps.com/?token_hash=abc&type=email'), { kind: 'token_hash', tokenHash: 'abc', type: 'email' }, 'pasted token_hash link');
+  { kind: 'link' }, 'pasted email verify links are not redeemed (PKCE binding)');
+eq(parsePastedSignIn('https://tower.kovamaps.com/?token_hash=abc&type=email'), { kind: 'link' }, 'pasted token_hash links are not redeemed');
 eq(parsePastedSignIn(' 123456 '), { kind: 'otp', token: '123456' }, 'typed code');
 eq(parsePastedSignIn('https://tower.kovamaps.com/?code=xyz'), { kind: 'code', code: 'xyz' }, 'pasted Tower callback');
-eq(parsePastedSignIn('https://x.supabase.co/auth/v1/verify?token=t&type=sms'), null, 'unexpected link types are refused');
+ok(!/verifyOtp\(\{\s*token_hash/.test(readFileSync(new URL('../js/app.js', import.meta.url), 'utf8')), 'Tower never redeems a token_hash');
 eq(parsePastedSignIn('javascript:alert(1)'), null, 'non-http links are refused');
 eq(parsePastedSignIn('hello'), null, 'other text is refused');
 
@@ -68,6 +68,20 @@ eq(target('//evil.example/x'), 'https://tower.kovamaps.com/', 'protocol-relative
 eq(target('javascript:alert(1)'), 'https://tower.kovamaps.com/', 'javascript: opens Tower home');
 eq(target(undefined), 'https://tower.kovamaps.com/', 'no URL opens Tower home');
 ok(/tower-shell-v3/.test(swSrc) && /vendor\/supabase-js-2\.49\.1\/supabase\.js/.test(swSrc), 'service worker cache bumped and caches the vendored client');
+
+// ---- Framing --------------------------------------------------------------------------------------
+{
+  const boot = readFileSync(new URL('../js/theme-boot.js', import.meta.url), 'utf8');
+  const self = { location: { href: 'https://tower.kovamaps.com/' } }, top = { location: 'https://evil.example/' };
+  self.top = top; self.self = self;
+  const root = { style: {}, dataset: {} };
+  vm.runInNewContext(boot, { window: self, document: { documentElement: root }, localStorage: { getItem: () => null } });
+  ok(root.style.display === 'none' && top.location === 'https://tower.kovamaps.com/', 'framed Tower hides itself and breaks out');
+  const alone = { location: { href: 'https://tower.kovamaps.com/' } }; alone.top = alone; alone.self = alone;
+  const root2 = { style: {}, dataset: {} };
+  vm.runInNewContext(boot, { window: alone, document: { documentElement: root2 }, localStorage: { getItem: () => 'dark' } });
+  ok(root2.style.display === undefined && root2.dataset.theme === 'dark', 'unframed Tower renders normally');
+}
 
 // ---- index.html -----------------------------------------------------------------------------------
 const index = readFileSync(new URL('../index.html', import.meta.url), 'utf8');

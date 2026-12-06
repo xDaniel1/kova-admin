@@ -16,3 +16,6 @@ insert into public.feedback (id, kind, message, screenshot_path)
 values ('dddddddd-0000-0000-0000-000000000001', 'bug', 'legacy', 'Legacy-Name.JPG');
 -- A SECURITY DEFINER function written without a search_path (0027 must pin one).
 create or replace function public.legacy_definer_probe() returns integer language sql security definer as $$ select 1 $$;
+-- A report filed with a clock far in the future (the old trigger trusted the client's time).
+insert into kova_private.traffic_reports (id, user_id, kind, latitude, longitude, created_at)
+values ('dddddddd-0000-0000-0000-00000000f001', '00000000-0000-0000-0000-0000000000d2', 'Hazard', 40.7, -74.0, now() + interval '30 days');

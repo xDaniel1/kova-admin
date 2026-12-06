@@ -111,6 +111,8 @@ end $$;
 -- ---- Feedback and screenshots -------------------------------------------------------------------
 drop trigger if exists feedback_guard on public.feedback;
 drop function if exists public.feedback_guard();
+drop trigger if exists feedback_screenshot_bind on public.feedback;
+drop function if exists public.feedback_screenshot_bind();
 alter table public.feedback drop constraint if exists feedback_screenshot_path_bound;
 grant select on public.feedback to authenticated;  -- every column again, contact included ("Admins read" decides)
 do $$ begin

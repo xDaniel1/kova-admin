@@ -267,13 +267,13 @@ window.addEventListener('DOMContentLoaded', async () => {
   $('code-form').onsubmit = async e => {
     e.preventDefault(); $('verify-code').disabled = true; clearBanner();
     try {
-      // The home-screen app cannot receive the email link, so the link (or the code) is pasted here.
-      // A link carries the hashed token (?token=pkce_…&type=magiclink); a typed code is 6–8 digits.
+      // The home-screen app cannot receive the email link, so the 6-digit code from the email is typed here.
+      // Supabase verify links are not redeemed here: that would skip PKCE's binding to the requesting browser.
       const pasted = parsePastedSignIn($('code').value);
-      if (pasted?.kind === 'token_hash') api.unwrap(await db.auth.verifyOtp({ token_hash: pasted.tokenHash, type: pasted.type }));
-      else if (pasted?.kind === 'otp') api.unwrap(await db.auth.verifyOtp({ email: $('email').value.trim(), token: pasted.token, type: 'email' }));
+      if (pasted?.kind === 'link') throw new Error('Open the link in the browser you asked from, or type the 6-digit code from the email.');
+      if (pasted?.kind === 'otp') api.unwrap(await db.auth.verifyOtp({ email: $('email').value.trim(), token: pasted.token, type: 'email' }));
       else if (pasted?.kind === 'code') api.unwrap(await db.auth.exchangeCodeForSession(pasted.code));
-      else throw new Error('Paste the whole link from the email, or the 6-digit code.');
+      else throw new Error('Type the 6-digit code from the email.');
       $('code').value = '';
     }
     catch (err) { fail(err.message?.includes('expired') || err.message?.includes('invalid') ? new Error('That link or code is wrong or has expired. Request a new email.') : err); }

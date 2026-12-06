@@ -8,9 +8,23 @@ Tower uses the shared Kova version (semantic version plus a build number that on
 
 Deploy this Tower before applying database migration 0027 (see `docs/security-migration.md`).
 
+- Database migration 0027 (written and tested locally, **not applied**):
+  - Traffic reports: the server sets the id, reporter and time, and posts and flags are rate-limited per account. Three flags hide a report until an editor removes or restores it. Blocked accounts can neither post nor flag. Reads go only through the owner-run view.
+  - Rate limits and size caps on feedback, screenshot uploads, error reports (which can only name the sender), check-ins and coverage. Speed-limit and camera boxes are capped at 0.6° a side.
+  - New-feedback pushes are throttled to one a minute, with fixed text.
+  - Admin functions are closed to signed-out callers. Viewers see masked e-mail addresses and no phone numbers or synced places.
+  - Signing users out and acting on another admin are owner-only, and there is always at least one owner.
+  - The audit log is written only by the database. Two-factor can be required behind an owner switch.
+  - Every `SECURITY DEFINER` function pins its `search_path`.
+- Edge Functions:
+  - `tower-push` sends only to current admins' devices on known push services, and its test send respects two-factor.
+  - `tower-digest` sends each admin their own copy; viewers' copies are masked.
+  - Secrets come from Vault and are compared in constant time.
+
 - Fixed a stored cross-site scripting hole: table rows put a feed URL or venue short name into the page unescaped, so an editor could run script in an owner's session. Row ids are now escaped, every `raw()` takes literals only, and `scripts/lint-html.mjs` (run in CI) fails the build on unsafe markup.
 - Content-Security-Policy: scripts only from Tower itself. supabase-js 2.49.1 is self-hosted under `vendor/` with a Subresource Integrity hash, and the inline theme script and font `onload` handler are gone. Message links must be http(s), and avatars https.
-- Sign-in uses the PKCE flow. Email links and Google return a one-time `?code=`, not tokens in the address bar. Errors in the link (for example an expired link) are shown, then the address is cleaned. The home-screen app still accepts a pasted link or code.
+- Sign-in uses the PKCE flow. Email links and Google return a one-time `?code=`, not tokens in the address bar. Errors in the link (for example an expired link) are shown, then the address is cleaned. A pasted email link is no longer redeemed (that skipped PKCE's binding to the browser); the home-screen app types the 6-digit code from the email instead.
+- Tower refuses to run inside another site's frame.
 - Two-factor sign-in (TOTP). System → Security sets it up or removes it. When an owner requires it for every admin, Tower asks for a code, or asks to set one up, before opening. System → Security also shows which header the database rate limits key on.
 - Moderation:
   - three flags hide a report until an editor removes or restores it;
@@ -19,7 +33,7 @@ Deploy this Tower before applying database migration 0027 (see `docs/security-mi
   - new admins start as viewers.
 - Feedback:
   - contacts load through `admin_feedback_contacts`, masked for viewers;
-  - deleting feedback deletes the row first, then its screenshot (left-overs are cleaned daily);
+  - deleting feedback deletes the row first, then its screenshot, which can then never be re-attached (left-overs are cleaned daily);
   - error groups clear through `admin_clear_error_group` when the database has it.
 - Notifications open only Tower pages. The service worker cache is `tower-shell-v3`.
 - Tests: `npm test` runs the HTML-safety lint, the security helper tests, a jsdom smoke test that renders every page with hostile data as owner and viewer, and the Edge Function helper checks. `npm run test:db` runs the database tests. GitHub Actions runs `npm test` on every push.
