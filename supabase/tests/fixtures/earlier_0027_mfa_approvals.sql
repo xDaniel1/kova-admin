@@ -14,3 +14,7 @@ drop trigger if exists drop_mfa_approvals on public.admin_users;
 create trigger drop_mfa_approvals after delete on public.admin_users for each row execute function kova_private.drop_mfa_approvals();
 insert into auth.users (id, email) values ('00000000-0000-0000-0000-00000000e0a1', 'earlier-rev@kova.test') on conflict (id) do nothing;
 insert into kova_private.admin_mfa_approvals (factor_id, user_id) values ('00000000-0000-0000-0000-00000000e0a2', '00000000-0000-0000-0000-00000000e0a1');
+insert into kova_private.admin_mfa_approvals (factor_id, user_id) select '00000000-0000-0000-0000-00000000e0a3', user_id from public.admin_users limit 1;
+-- And two-factor already required, with an approval nobody confirmed: the re-apply switches the requirement off
+-- (with a warning) rather than lock admins out.
+insert into kova_private.settings (key, value) values ('require_admin_mfa', 'true') on conflict (key) do update set value = 'true';

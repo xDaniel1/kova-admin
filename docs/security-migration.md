@@ -71,13 +71,72 @@ select table_name, column_name, data_type from information_schema.columns
 Pre-flight checks. Each should return no rows. If one does, read the note before applying:
 
 ```sql
--- admin_* functions that never call a role check. 0027 does not grant these to authenticated (the migration
--- prints a WARNING for each); Tower then gets "permission denied" for them. Add the check, or drop the
--- function, before applying.
-select p.oid::regprocedure, p.prosecdef from pg_proc p join pg_namespace n on n.oid = p.pronamespace
- where n.nspname = 'public' and p.proname like 'admin\_%' and p.prokind = 'f' and p.prorettype <> 'trigger'::regtype
-   and p.proname not in ('admin_log', 'admin_audit_trigger', 'admin_touch_updated_at', 'admin_mfa_status')
-   and p.prosrc !~ '(is_admin|admin_can_write|admin_is_owner|admin_ok|owner_for_mfa)\s*\(';
+-- Routines in public that 0027 will NOT grant to the API roles because they are not on its reviewed list
+-- (kova_private.api_grants(), exact signatures). Any row here that Tower or an app calls must be reviewed and
+-- added to that list first; the migration also prints a WARNING for each one it leaves ungranted.
+select p.oid::regprocedure from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+ where n.nspname = 'public' and p.prokind = 'f' and p.prorettype <> 'trigger'::regtype
+   and (p.proname like 'admin\_%' or has_function_privilege('authenticated', p.oid, 'execute'))
+   and p.proname not in ('admin_log', 'admin_audit_trigger', 'admin_touch_updated_at', 'is_blocked_reporter', 'client_counted')
+   and p.oid not in (select to_regprocedure(sig) from (values
+    ('public.report_client(uuid,text,text,text,text,text,text[])'),
+    ('public.report_coverage(uuid,text,text,jsonb)'),
+    ('public.speed_limits_in_box(double precision,double precision,double precision,double precision,integer)'),
+    ('public.cameras_in_box(double precision,double precision,double precision,double precision)'),
+    ('public.disabled_regions(text)'),
+    ('public.is_admin()'),
+    ('public.delete_my_account()'),
+    ('public.admin_mfa_status()'),
+    ('public.admin_role()'),
+    ('public.admin_can_write()'),
+    ('public.admin_is_owner()'),
+    ('public.admin_activity(timestamp with time zone,integer,text[])'),
+    ('public.admin_approve_mfa_factor(uuid)'),
+    ('public.admin_block_reporter(uuid,text)'),
+    ('public.admin_cameras()'),
+    ('public.admin_clear_error_group(text,text,bigint[])'),
+    ('public.admin_client_errors(integer,text,text)'),
+    ('public.admin_config_readers()'),
+    ('public.admin_coverage(integer)'),
+    ('public.admin_delete_feedback(uuid[])'),
+    ('public.admin_delete_user(uuid)'),
+    ('public.admin_digest(timestamp with time zone,boolean)'),
+    ('public.admin_feedback_contacts(uuid[])'),
+    ('public.admin_grant(uuid,text)'),
+    ('public.admin_list()'),
+    ('public.admin_live_builds()'),
+    ('public.admin_map_data()'),
+    ('public.admin_messages()'),
+    ('public.admin_mfa_factors()'),
+    ('public.admin_moderation(integer,integer)'),
+    ('public.admin_platform_users()'),
+    ('public.admin_purge_reports(integer)'),
+    ('public.admin_reject_mfa_factor(uuid)'),
+    ('public.admin_request_ip_source()'),
+    ('public.admin_resolve_flagged_report(uuid,text)'),
+    ('public.admin_revoke(uuid)'),
+    ('public.admin_search(text)'),
+    ('public.admin_set_banned(uuid,timestamp with time zone)'),
+    ('public.admin_set_digest(boolean)'),
+    ('public.admin_set_ip_header(text)'),
+    ('public.admin_set_require_mfa(boolean,uuid[])'),
+    ('public.admin_set_role(uuid,text)'),
+    ('public.admin_sign_out_user(uuid)'),
+    ('public.admin_speed_authority()'),
+    ('public.admin_speed_limit_counties(boolean)'),
+    ('public.admin_stats()'),
+    ('public.admin_system()'),
+    ('public.admin_tile_data()'),
+    ('public.admin_unblock_reporter(uuid)'),
+    ('public.admin_user_by_email(text)'),
+    ('public.admin_user_detail(uuid)'),
+    ('public.admin_user_labels(uuid[])'),
+    ('public.admin_user_overview()'),
+    ('public.admin_user_reports(uuid,integer)'),
+    ('public.admin_users_page(text,text,boolean,integer,integer)'),
+    ('public.admin_versions()'),
+    ('public.admin_whoami()')
+   ) v(sig) where to_regprocedure(sig) is not null);
 -- Functions the apps can call today that 0027 will stop granting. Any row here that an app or the web
 -- edge function calls with the anon/user key must be added to section 9's grant list first.
 select p.oid::regprocedure from pg_proc p join pg_namespace n on n.oid = p.pronamespace
@@ -115,7 +174,7 @@ select table_schema, table_name, column_name
     ('storage', 'objects', 'owner'), ('storage', 'objects', 'owner_id'), ('storage', 'objects', 'user_metadata')
  );
 -- Which column Storage fills with the uploader. Upload one screenshot from a signed-in iOS build first.
--- 0027 reads owner, then owner_id, so either works; a signed-in row with both empty means Storage records
+-- 0027 reads owner_id (the current column), then owner, so either works; a signed-in row with both empty means Storage records
 -- no uploader and signed-in screenshots would not attach (stop and investigate).
 select name, owner, owner_id, user_metadata, created_at from storage.objects
  where bucket_id = 'feedback-screenshots' order by created_at desc limit 5;
@@ -125,7 +184,12 @@ select a.user_id, a.role from public.admin_users a
 ```
 
 **Staging rehearsal (ship blocker).** On a Supabase staging project with the same Auth and Storage
-versions as production:
+versions as production. Two scripts automate most of it: `supabase/staging/smoke.sh` (HTTP: Data API denial
+of `kova_policy`, IP-header provenance, the screenshot quota through Storage, `tower-push` refusals and its
+throttle, `tower-digest`'s JWT setting and secret, framing headers on every Tower origin; it refuses the
+production URL) and `supabase/staging/checks.sql` (read-only SQL editor assertions: effective Storage
+ownership, quota records against stored uploaders, the trigger, the IP header, grants equal to the reviewed
+list, `kova_policy` not exposed, confirmed approvals). Read both before running them.
 
 1. Apply 0027. Confirm the migration role could replace the Storage policies and create the object trigger
    (`select tgname from pg_trigger where tgrelid = 'storage.objects'::regclass;` lists `kova_screenshot_upload`).
@@ -136,7 +200,9 @@ versions as production:
 4. Hit a quota (11 uploads in an hour from one account): Storage refuses and the app files text only.
 5. Confirm the Storage commit receives the trusted IP header before counting on the per-IP screenshot limit.
 6. In Tower: approve factors, require two-factor (confirming approvals by name), sign in with a code.
-7. Run the rollback, check the apps and Tower still work, then apply 0027 again.
+7. Run `supabase/staging/smoke.sh` with the variables listed at its top, then `supabase/staging/checks.sql`.
+   Every check must pass.
+8. Run the rollback, check the apps and Tower still work, then apply 0027 again.
 
 If the rehearsal project ran an earlier revision of 0027, apply this revision over it: it re-keys
 `kova_private.admin_mfa_approvals` to `admin_users`, drops the old `drop_mfa_approvals` trigger, and removes
@@ -190,7 +256,9 @@ A `BEFORE INSERT` guard on `traffic_report_flags`:
 - Limit: 10 an hour per account, 2,000 a day in total.
 
 Flags on one report take turns: the guard locks the report row (`for no key update`) until the flag
-commits, so the third flag's trigger always counts the two before it (`0027_flag_race_test.sh`).
+commits, so the third flag's trigger always counts the two before it (`0027_flag_race_test.sh`). A single
+statement flagging several reports can deadlock (40P01) with another taking the same rows in a different
+order; the apps flag one report per request, and a retry succeeds.
 
 Three distinct flags **hide** a report (`hidden_at`, `hidden_reason = 'flags'`). Nothing is deleted
 automatically any more (`remove_heavily_flagged_report` is dropped). An editor decides in Tower with
@@ -215,15 +283,18 @@ burst of new flags could push older hidden reports out of view.
     in Tower (System → Security, `admin_set_ip_header`). `x-forwarded-for` is never used: its first hop is written by the caller.
     The salt is `kova_private.settings.rate_salt`, generated on first apply.
   - Signed out with the header absent: only the global ceiling applies, so signed-out apps never share one bucket.
-- Global ceilings are kept separately for signed-in and signed-out callers (`<scope>:global:auth` and
-  `<scope>:global:anon`, each with the daily figure below). A signed-out script can use up the signed-out
-  ceiling but never what signed-in users get.
+- Global ceilings are kept per caller class (`<scope>:global:<class>`, each with the daily figure below):
+  `anon` (signed out), `new` (accounts in their first 24 hours), `auth` (older accounts) and `service`
+  (the service role, never counted with app traffic). A signed-out script, or a batch of fresh sign-ups,
+  can use up its own class's ceiling but never what established accounts get. Per-install check-in counters
+  are kept per class too (`<scope>:install:<class>:<id>`), so signed-out calls naming an install cannot use
+  up its signed-in allowance.
 - Screenshot quotas record completed uploads in `kova_private.screenshot_uploads`. The Storage object
   trigger serializes admissions, and the quota record commits with the object. Deleting an object
   keeps its quota charge for 24 hours. Limits roll continuously: 10/hour per account or trusted
   address where Storage supplies it; signed-in uploads 60/hour and 300/24h in total; signed-out uploads
-  30/hour and 150/24h in total, counted separately. The uploader is read from `storage.objects.owner`, or
-  `owner_id` when Storage fills only that. Storage may begin receiving the file before the final admission check.
+  30/hour and 150/24h in total, counted separately. The uploader is read from `storage.objects.owner_id`
+  (Supabase's current ownership column), or the deprecated `owner` when only that is filled. Storage may begin receiving the file before the final admission check.
 - Over the limit, the call is refused with SQLSTATE `PT429`, which PostgREST returns as HTTP 429. The
   silent variants instead drop the row or skip the call.
 
@@ -234,8 +305,8 @@ burst of new flags could push older hidden reports out of view.
 | feedback | 10 / h | 1,000 | 429 |
 | screenshot uploads | 10 per rolling hour per account or available trusted IP | signed in: 60 per rolling hour and 300 per rolling 24h; signed out, separately: 30 and 150 | Storage refusal |
 | client_errors | 30 / h | 20,000 | row dropped, 201 |
-| report_client | 60 / h per caller, then 30 / h per install | 500,000 | ignored |
-| report_coverage | 60 / h per caller, then 30 / h per install | 200,000 calls and 5,000,000 submitted cells | ignored |
+| report_client | 60 / h per caller, then 30 / h per install and caller class | 500,000 | ignored |
+| report_coverage | 60 / h per caller, then 30 / h per install and caller class | 200,000 calls and 5,000,000 submitted cells | ignored |
 
 Global figures apply to signed-in and signed-out callers separately. Windows for `rate_hits` are fixed to UTC
 hours and days. Screenshot upload records use rolling windows.
@@ -267,8 +338,8 @@ user_agent, user_id)`.
   REST delete (0005's "Admins delete" policy and the `DELETE` grant) is gone, so a delete cannot skip the
   tombstone.
 - Trigger `feedback_screenshot_bind` requires a stored object with the matching name. Signed-in
-  feedback can attach only an object its account uploaded (`owner`, or `owner_id` when Storage fills only
-  that). An object with either set is never treated as a signed-out upload. A signed-out sender supplies the raw
+  feedback can attach only an object its account uploaded (`owner_id`, or the deprecated `owner` when
+  only that is filled). An object with either set is never treated as a signed-out upload. A signed-out sender supplies the raw
   one-use proof on feedback creation, and the database checks it against the object's stored hash.
   Missing, unowned and unverified objects are dropped from the attachment field while the text stays.
   Older feedback rows with legacy names remain triageable.
@@ -358,8 +429,17 @@ who has an admin's password or e-mail could enrol their own authenticator and re
   alone can enrol a factor and approve it from the `aal2` session that factor made. Turning the switch on
   refuses until every unconfirmed approval is listed in `confirmed_factors`. Tower shows each one (admin,
   authenticator name, date, approver) in the confirmation and sends exactly those ids; an approval made
-  after Tower loaded the list refuses the switch. Approvals made while two-factor is required are confirmed
-  at once. Approvals of factors that no longer exist are dropped when the switch turns on.
+  after Tower loaded the list refuses the switch; a null in the list is refused (22023). Tower's dialog
+  shows when each was approved and when the approver last signed in. Approvals made while two-factor is
+  required are confirmed at once. Approvals of factors that no longer exist are dropped when the switch
+  turns on.
+- While two-factor is required, only confirmed approvals count at sign-in (`kova_private.approval_counts`,
+  used by `mfa_factors_approved` and `session_factor_approved`). If 0027 finds two-factor already required
+  with unconfirmed approvals (an earlier revision), it switches the requirement **off** with a WARNING
+  rather than lock admins out; an owner requires it again in Tower, confirming each approval.
+- Before the code is entered, `admin_mfa_status().approved_factors` lists the caller's own approved factor
+  ids. Tower challenges one of those (not a new phone still waiting), shows a picker when the account has
+  two or more authenticators, and on the waiting screen offers "Use my other authenticator".
 - Afterwards, any new authenticator (a new admin granted while MFA is required, a new phone) waits for an
   owner: `admin_approve_mfa_factor(factor)`. Tower shows "Waiting for an owner" until then. An owner whose
   own new phone is waiting is out of Tower meanwhile, but can still approve it from a session made with an
@@ -371,7 +451,9 @@ who has an admin's password or e-mail could enrol their own authenticator and re
 - `admin_reject_mfa_factor(factor)` (owner) removes another admin's authenticator and signs them out
   everywhere: for one nobody recognises, or a lost phone. The admin then enrols a new one, which an owner
   approves. `admin_mfa_factors()` lists every admin's verified authenticators (name, date, approved, approver,
-  confirmed). Tower's Admins page shows the approver and marks unconfirmed approvals.
+  confirmed) to admins, and to an owner held out by their own waiting phone only from an `aal2` session
+  through an approved factor (a password alone lists nothing). Tower's Admins page shows the approver and
+  marks unconfirmed approvals.
 - Approvals go when admin access goes: they reference `admin_users` with `on delete cascade`, so an
   approval racing a revocation either fails or is removed with the admin row, never kept for a re-grant.
 - Break-glass for a sole owner who lost their phone: in the SQL editor,
@@ -386,10 +468,13 @@ who has an admin's password or e-mail could enrol their own authenticator and re
     `disabled_regions`, `is_admin` (the view's helper; answers only about the caller), and
     `kova_policy.feedback_screenshot_slot_open` (Storage upload policy).
   - **authenticated:** `delete_my_account`, `admin_mfa_status`, `kova_policy.feedback_screenshot_referenced`
-    and `kova_policy.feedback_screenshot_deletable` (Storage read and delete policies), and every `admin_*`
-    function except `admin_log`, `admin_audit_trigger` and `admin_touch_updated_at` whose source calls a
-    role check (`is_admin`, `admin_can_write`, `admin_is_owner`, `kova_private.admin_ok` or
-    `kova_private.owner_for_mfa`). One that does not is skipped with a WARNING (see the pre-flight query).
+    and `kova_policy.feedback_screenshot_deletable` (Storage read and delete policies), and the reviewed
+    `admin_*` functions.
+  - Grants are made by **exact signature** from `kova_private.api_grants()`, a reviewed list (each `admin_*`
+    entry refuses callers without its role before doing anything). Nothing is granted by name or by what a
+    function's source mentions: another overload of a listed name, or a function added live, stays
+    ungranted and is reported with a WARNING; `select * from kova_private.unreviewed_routines();` lists
+    them after applying. A signature missing from a database (a feature-branch function) is skipped.
   - No longer callable by clients: `admin_log`, `is_blocked_reporter`, `client_counted`,
     `storage_orphan_screenshots` and `push_test_allowed` (service role only), and trigger functions
     (triggers do not need EXECUTE).
@@ -438,9 +523,9 @@ New:
 
 | Function | Who | Returns |
 |---|---|---|
-| `admin_mfa_status()` | signed in | `{listed, role, required, aal, approved, unapproved, can_approve}` |
+| `admin_mfa_status()` | signed in | `{listed, role, required, aal, approved, unapproved, can_approve, approved_factors}` |
 | `admin_set_require_mfa(enabled boolean, confirmed_factors uuid[] default null)` | owner, aal2; to enable, every admin enrolled and approved and every approval made with two-factor optional listed | void |
-| `admin_mfa_factors()` | admins, and owners whose own new factor waits | `(user_id, factor_id, friendly_name, created_at, approved, approved_at, approved_by, confirmed)` |
+| `admin_mfa_factors()` | admins; an owner whose own new factor waits, from aal2 through an approved factor | `(user_id, factor_id, friendly_name, created_at, approved, approved_at, approved_by, confirmed)` |
 | `admin_approve_mfa_factor(factor uuid)` | owner, aal2 through an approved factor (or the factor itself, for their own) | void |
 | `admin_reject_mfa_factor(factor uuid)` | owner, not their own | void |
 | `admin_feedback_contacts(ids uuid[])` | admins (masked for viewers), ≤ 500 ids | `(id, contact)` |
@@ -579,10 +664,12 @@ its own clock.
 
 ## Trade-offs to know
 
-- The global ceilings protect cost and storage, but someone determined can use them up. Signed-in and
-  signed-out callers have separate ceilings, so a signed-out script blocks only signed-out use (until the
-  next UTC day, or for screenshots up to 24 hours as the window rolls); filling the signed-in ceilings needs
-  many accounts, each held to its own limit (reports: 3 an hour in an account's first day). The values sit far above current volume; raise them in the migration if real traffic nears them.
+- The global ceilings protect cost and storage, but someone determined can still use one up. Each caller
+  class has its own: a signed-out script blocks only signed-out use, and a batch of scripted sign-ups blocks
+  only accounts in their first day (until the next UTC day, or for screenshots up to 24 hours as the window
+  rolls; screenshot quotas split signed in from signed out, not new from established). Filling the
+  established-account ceilings takes many accounts older than a day, each held to its own limit.
+  Service-role calls are counted in their own class and never spend the apps' ceilings. The values sit far above current volume; raise them in the migration if real traffic nears them.
 - A signed-out check-in may still update the version of an install bound to an account. It needs the
   install's random UUID, and it cannot change the binding.
 - The remaining `NOT VALID` checks (report sanity, sync size caps) hold new and updated rows only; old rows
@@ -603,11 +690,13 @@ its own clock.
 3. Applies 0003–0026: this checkout's migrations, plus 0021–0026 from `origin/feat/android-sync` and
    `origin/feat/ios-b81-sync` when fetched. `--main` skips those.
 4. Seeds pre-0027 data, then applies 0027 twice (rerunnable).
-5. Runs `0027_security_test.sql`, 294 assertions made as anon, drivers, viewer, editor, owner and
+5. Runs `0027_security_test.sql`, 305 assertions made as anon, drivers, viewer, editor, owner and
    the service role.
-6. Applies the rollback and runs `0027_rollback_test.sql` (13 checks).
-7. Recreates the approvals table as an earlier 0027 revision left it (`fixtures/earlier_0027_mfa_approvals.sql`),
-   re-applies 0027 and runs the 294 assertions again.
+6. Applies the rollback and runs `0027_rollback_test.sql` (16 checks, including the effective function privileges).
+7. Recreates the approvals table as an earlier 0027 revision left it, with two-factor required and an
+   unconfirmed approval (`fixtures/earlier_0027_mfa_approvals.sql`), re-applies 0027, checks that it switched
+   two-factor off, and runs the 305 assertions again. It also runs `supabase/staging/checks.sql` once to make
+   sure it parses (its results only mean something on staging).
 8. Runs five concurrency tests (seven checks) in separate sessions: two owners leaving at once
    (`0027_owner_race_test.sh`); a report hidden while its author's delete waits, and a decision racing the
    author's account deletion (`0027_report_race_test.sh`); two uploads for the last screenshot slot
@@ -628,7 +717,11 @@ on:
 - no box-size check;
 - no sync cap or clamp;
 - full `app_config` for anon;
-- execute on non-admin functions and Supabase's default function grants;
+- execute on the legacy app RPCs by exact signature (`report_client`, `report_coverage`,
+  `speed_limits_in_box`, `cameras_in_box`, `disabled_regions`, `is_admin`, `is_blocked_reporter` for both
+  API roles; `delete_my_account` and `client_counted` for signed-in), and Supabase's default grants for new
+  functions. 0027's internal and service-role routines (`push_test_allowed`, `storage_orphan_screenshots`,
+  `admin_log`...) stay closed;
 - MFA requirement off.
 
 It keeps everything no app depends on and that would re-open a finding:

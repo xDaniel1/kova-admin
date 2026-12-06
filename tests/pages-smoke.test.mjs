@@ -150,7 +150,7 @@ for (const role of ['owner', 'viewer']) {
   const sent = api.calls.slice(before).find(c => c[0] === 'setRequireMfa');
   ok(sent && sent[1] === true && JSON.stringify(sent[2]) === '["f2"]', 'requiring two-factor confirms exactly the unconfirmed approvals (' + JSON.stringify(sent) + ')');
   const lines = asked.split('\n').filter(l => l.startsWith('•'));
-  ok(lines.length === 1 && /approved by a•••@example\.com/.test(lines[0]), 'each approval is one line in the confirmation, whatever its name holds');
+  ok(lines.length === 1 && /approved .* by a•••@example\.com \((last signed in|no sign-in recorded)/.test(lines[0]), 'each approval is one line with its time and the approver\'s last sign-in, whatever its name holds (' + lines[0] + ')');
   window.confirm = globalThis.confirm = () => false;
   api.mfaState.factors = []; api.mfaState.aal = { currentLevel: 'aal1', nextLevel: 'aal1' };
   el.remove();

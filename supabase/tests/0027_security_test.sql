@@ -165,6 +165,14 @@ end $$;
 select test.as_('postgres');
 select test.ok(exists (select 1 from kova_private.rate_hits where key = 'report:global:auth') and not exists (select 1 from kova_private.rate_hits where key = 'report:global:anon'),
                'signed-in reports spend the signed-in ceiling, not the signed-out one');
+select test.ok(exists (select 1 from kova_private.rate_hits where key = 'report:global:new'),
+               'accounts in their first day spend their own ceiling, apart from established accounts');
+update kova_private.rate_hits set hits = 5000 where key = 'report:global:new';
+select test.as_('00000000-0000-0000-0000-0000000000b2');
+insert into public.traffic_reports (kind, latitude, longitude) values ('Hazard', 30, 10);
+select test.as_('postgres');
+select test.ok(exists (select 1 from kova_private.traffic_reports where user_id = '00000000-0000-0000-0000-0000000000b2' and latitude = 30),
+               'a batch of fresh sign-ups filling their ceiling does not stop established accounts');
 
 select test.as_('postgres');
 select test.ok((select relkind = 'v' and coalesce(array_to_string(reloptions, ','), '') like '%security_barrier=true%'
@@ -750,6 +758,13 @@ select test.err($$select public.admin_set_require_mfa(true)$$, '42501', 'approva
 select test.err($$select public.admin_set_require_mfa(true, array['f0000000-0000-0000-0000-0000000000a1', 'f0000000-0000-0000-0000-0000000000a2',
                   'f0000000-0000-0000-0000-0000000000a3', 'f0000000-0000-0000-0000-0000000000d1']::uuid[])$$, '42501',
                 'an approval the owner did not confirm (the stolen-password phone) refuses the switch');
+select test.err($$select public.admin_set_require_mfa(true, array['f0000000-0000-0000-0000-0000000000a1', 'f0000000-0000-0000-0000-0000000000a2',
+                  'f0000000-0000-0000-0000-0000000000a3', 'f0000000-0000-0000-0000-0000000000d1', null]::uuid[])$$, '22023',
+                'a null in the confirmed list is refused (it would make "not listed" unknown and skip the check)');
+select test.as_('postgres');
+select test.ok((select value from kova_private.settings where key = 'require_admin_mfa') = 'false'
+               and (select count(*) from kova_private.admin_mfa_approvals where confirmed_at is null) = 5, 'and nothing was switched or confirmed');
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2');
 -- The owner removes the phone they do not recognise (System → Security, through Supabase Auth).
 select test.as_('postgres');
 delete from auth.mfa_factors where id = 'f0000000-0000-0000-0000-0000000000a7';
@@ -758,6 +773,15 @@ select public.admin_set_require_mfa(true, array['f0000000-0000-0000-0000-0000000
                   'f0000000-0000-0000-0000-0000000000a3', 'f0000000-0000-0000-0000-0000000000d1']::uuid[]);
 select public.admin_set_require_mfa(true);
 select test.ok((select bool_and(confirmed) from public.admin_mfa_factors() where approved), 'switching on confirms the listed approvals');
+-- Defence in depth: an unconfirmed approval that reaches the table while two-factor is required (written by hand,
+-- or left by an older revision) does not open Tower.
+select test.as_('postgres');
+update kova_private.admin_mfa_approvals set confirmed_at = null where factor_id = 'f0000000-0000-0000-0000-0000000000a2';
+select test.as_('00000000-0000-0000-0000-0000000000a2', 'aal2');
+select test.ok(not public.is_admin() and not (public.admin_mfa_status() ->> 'approved')::boolean, 'an unconfirmed approval does not count while two-factor is required');
+select test.as_('postgres');
+update kova_private.admin_mfa_approvals set confirmed_at = now() where factor_id = 'f0000000-0000-0000-0000-0000000000a2';
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2');
 select test.as_('postgres');
 select test.ok((select value from kova_private.settings where key = 'require_admin_mfa') = 'true', 'an owner with aal2 can require MFA once every admin''s factors are approved');
 select test.ok((select count(*) from kova_private.admin_mfa_approvals) = 4
@@ -775,6 +799,13 @@ insert into auth.mfa_factors (id, user_id, friendly_name, status) values ('f0000
 select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2', '203.0.113.9', 'f0000000-0000-0000-0000-0000000000a1');
 select test.ok(not public.is_admin(), 'a new unapproved phone holds the owner''s Tower access');
 select test.ok((public.admin_mfa_status() ->> 'can_approve')::boolean, 'admin_mfa_status tells Tower the owner can approve it from here');
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal1');
+select test.ok((public.admin_mfa_status() -> 'approved_factors')::jsonb = '["f0000000-0000-0000-0000-0000000000a1"]'::jsonb,
+               'before the code, Tower learns which of the caller''s own factors is approved (so it challenges that one)');
+select test.err($$select * from public.admin_mfa_factors()$$, '42501', 'an owner with only a password cannot list authenticators while two-factor is required');
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2', '203.0.113.9', 'f0000000-0000-0000-0000-0000000000a6');
+select test.err($$select * from public.admin_mfa_factors()$$, '42501', 'nor from a session through the waiting factor itself');
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2', '203.0.113.9', 'f0000000-0000-0000-0000-0000000000a1');
 select test.ok(exists (select 1 from public.admin_mfa_factors() where factor_id = 'f0000000-0000-0000-0000-0000000000a6' and not approved), 'the owner still sees the waiting phone');
 select public.admin_approve_mfa_factor('f0000000-0000-0000-0000-0000000000a6');
 select test.ok(public.is_admin() and exists (select 1 from public.admin_mfa_factors() where factor_id = 'f0000000-0000-0000-0000-0000000000a6' and approved and confirmed),
@@ -868,30 +899,27 @@ update kova_private.settings set value = 'false' where key = 'require_admin_mfa'
 -- =====================================================================================================
 -- 8. Grants
 -- =====================================================================================================
-select test.ok(not exists (
-    select 1 from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-     where n.nspname in ('public', 'kova_private') and has_function_privilege('anon', p.oid, 'execute')
-       and p.proname not in ('report_client', 'report_coverage', 'speed_limits_in_box', 'cameras_in_box', 'disabled_regions', 'is_admin'
-                             )),
-    'anon executes only the listed functions: ' || coalesce((select string_agg(p.proname, ', ') from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-     where n.nspname in ('public', 'kova_private') and has_function_privilege('anon', p.oid, 'execute')
-       and p.proname not in ('report_client', 'report_coverage', 'speed_limits_in_box', 'cameras_in_box', 'disabled_regions', 'is_admin'
-                             )), 'ok'));
-select test.ok(not exists (
-    select 1 from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-     where n.nspname in ('public', 'kova_private') and has_function_privilege('authenticated', p.oid, 'execute')
-       and not (p.proname like 'admin\_%' and p.proname not in ('admin_log', 'admin_audit_trigger', 'admin_touch_updated_at'))
-       and p.proname not in ('report_client', 'report_coverage', 'speed_limits_in_box', 'cameras_in_box', 'disabled_regions', 'is_admin', 'delete_my_account')),
-    'authenticated executes only the listed functions: ' || coalesce((select string_agg(p.proname, ', ') from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-     where n.nspname in ('public', 'kova_private') and has_function_privilege('authenticated', p.oid, 'execute')
-       and not (p.proname like 'admin\_%' and p.proname not in ('admin_log', 'admin_audit_trigger', 'admin_touch_updated_at'))
-       and p.proname not in ('report_client', 'report_coverage', 'speed_limits_in_box', 'cameras_in_box', 'disabled_regions', 'is_admin', 'delete_my_account')), 'ok'));
+-- Effective privileges, per role, equal the reviewed list exactly (and no overload of a listed name sneaks in).
+create temp table granted as
+    select r.role, p.oid::regprocedure::text as routine from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+     cross join (values ('anon'), ('authenticated')) r(role)
+     where n.nspname in ('public', 'kova_private', 'kova_policy') and has_function_privilege(r.role, p.oid, 'execute');
+create temp table expected as
+    select r.role, to_regprocedure(g.sig)::text as routine from kova_private.api_grants() g
+     cross join (values ('anon'), ('authenticated')) r(role)
+     where to_regprocedure(g.sig) is not null and r.role = any(string_to_array(replace(g.grantees, ' ', ''), ','));
+select test.ok(not exists ((select * from granted except select * from expected) union all (select * from expected except select * from granted)),
+    'API roles execute exactly the reviewed signatures: ' || coalesce((select string_agg(role || ' ' || routine, ', ')
+      from ((select *, '+' from granted except select *, '+' from expected) union all (select *, '-' from expected except select *, '-' from granted)) d), 'ok'));
 select test.ok(not has_function_privilege('authenticated', 'public.admin_log(text, text, text, jsonb)', 'execute'), 'admin_log is internal');
 select test.ok(not has_function_privilege('authenticated', 'public.admin_ungated_probe()', 'execute'), 'an admin_* function without a role check is not granted');
-select test.ok(not exists (select 1 from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-                            where n.nspname = 'public' and p.proname like 'admin\_%' and has_function_privilege('authenticated', p.oid, 'execute')
-                              and p.proname <> 'admin_mfa_status' and p.prosrc !~ kova_private.admin_gate_pattern()),
-               'every admin_* function granted to authenticated checks the caller''s role');
+select test.ok(not has_function_privilege('authenticated', 'public.admin_comment_probe()', 'execute'),
+               'an admin_* function whose role check is only in a comment is not granted');
+select test.ok(not has_function_privilege('authenticated', 'public.admin_list(integer)', 'execute'),
+               'an unreviewed overload of a granted name is not granted');
+select test.ok((select array_agg(routine order by routine) from kova_private.unreviewed_routines())
+               @> array['public.admin_comment_probe()', 'public.admin_list(integer)', 'public.admin_ungated_probe()'],
+               'unreviewed routines are reported for manual review');
 select test.ok(to_regprocedure('public.feedback_screenshot_slot_open(text)') is null and to_regprocedure('public.feedback_screenshot_referenced(text)') is null
                and to_regprocedure('public.feedback_screenshot_deletable(text)') is null, 'Storage policy helpers are not in the API schema');
 select test.ok(has_function_privilege('anon', 'kova_policy.feedback_screenshot_slot_open(text)', 'execute')
@@ -978,7 +1006,7 @@ do $$ declare i integer; begin for i in 1..25 loop perform public.report_coverag
 select test.as_('postgres');
 select test.ok((select count(*) from kova_private.rate_hits) = (select n from counters_before), 'rejected coverage calls add no per-install counters either');
 select test.ok(not exists (select 1 from kova_private.rate_hits where key ~ '^(client|coverage):install:'
-                             and regexp_replace(key, '^(client|coverage):install:', '')::uuid not in (select install_id from public.app_clients)),
+                             and regexp_replace(key, '^(client|coverage):install:[a-z]+:', '')::uuid not in (select install_id from public.app_clients)),
                'per-install counters exist only for known installs');
 -- When the shared ceiling is full, even new caller keys leave no accounting rows.
 update kova_private.rate_hits set hits = 500000 where key = 'client:global:anon';
@@ -993,6 +1021,18 @@ select public.report_client('cccccccc-9999-9999-9999-999999999999', 'ios', '1.0.
 select test.as_('postgres');
 select test.ok(exists (select 1 from public.app_clients where install_id = 'cccccccc-9999-9999-9999-999999999999'),
                'a full signed-out ceiling leaves signed-in check-ins counted');
+-- The install that signed-out calls used up above (30 an hour) still takes signed-in check-ins.
+select test.as_('00000000-0000-0000-0000-0000000000b3');
+select public.report_client('aaaaaaaa-9999-9999-9999-999999999999', 'web', '7.7.7', '90', 'x');
+select test.as_('postgres');
+select test.ok((select app_version from public.app_clients where install_id = 'aaaaaaaa-9999-9999-9999-999999999999') = '7.7.7',
+               'signed-out calls cannot use up an install''s signed-in allowance');
+-- The service role has its own class: its calls never spend the signed-out ceiling.
+select test.as_('service');
+select kova_private.enforce('svcprobe', 100, interval '1 hour', 1000);
+select test.as_('postgres');
+select test.ok(exists (select 1 from kova_private.rate_hits where key = 'svcprobe:global:service')
+               and not exists (select 1 from kova_private.rate_hits where key = 'svcprobe:global:anon'), 'service-role calls are counted apart from signed-out apps');
 
 
 select test.as_('anon', 'aal1', '192.0.2.51');

@@ -259,14 +259,25 @@ drop trigger if exists sync_snapshots_touch on public.sync_snapshots;
 drop function if exists public.sync_snapshots_touch();
 
 -- ---- Grants --------------------------------------------------------------------------------------
--- Every non-admin, non-trigger function in public is callable by the apps again (as before 0027), except
--- the service-role orphan listing. admin_* keep their 0027 grants (authenticated; admin_log internal).
-do $$ declare f record; begin
-    for f in select p.oid::regprocedure as sig from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-              where n.nspname = 'public' and p.prokind = 'f' and p.prorettype <> 'trigger'::regtype
-                and p.proname not like 'admin\_%' and p.proname <> 'storage_orphan_screenshots'
-                and not exists (select 1 from pg_depend d where d.classid = 'pg_proc'::regclass and d.objid = p.oid and d.deptype = 'e') loop
-        execute format('grant execute on function %s to anon, authenticated', f.sig);
+-- The app RPCs the apps called before 0027, by exact signature, callable again as before (signed-out ones for
+-- anon too). Nothing else in public is granted back: 0027's internal and service-role routines
+-- (storage_orphan_screenshots, push_test_allowed, push_recipient_now, digest_recipient_now, admin_log...) stay
+-- service-role only, and admin_* keep their 0027 grants (authenticated).
+do $$ declare g record; begin
+    for g in select * from (values
+        ('public.report_client(uuid,text,text,text,text,text,text[])', 'anon, authenticated'),
+        ('public.report_client(uuid,text,text,text,text)', 'anon, authenticated'),
+        ('public.report_coverage(uuid,text,text,jsonb)', 'anon, authenticated'),
+        ('public.speed_limits_in_box(double precision,double precision,double precision,double precision,integer)', 'anon, authenticated'),
+        ('public.cameras_in_box(double precision,double precision,double precision,double precision)', 'anon, authenticated'),
+        ('public.disabled_regions(text)', 'anon, authenticated'),
+        ('public.is_admin()', 'anon, authenticated'),
+        ('public.delete_my_account()', 'authenticated'),
+        ('public.is_blocked_reporter()', 'anon, authenticated'),  -- pre-0027 default grant; answers only about the caller
+        ('public.client_counted(text,text,text,text)', 'authenticated')) v(sig, grantees) loop
+        if to_regprocedure(g.sig) is not null then
+            execute format('grant execute on function %s to %s', to_regprocedure(g.sig), g.grantees);
+        end if;
     end loop;
 end $$;
 alter default privileges grant execute on functions to public;

@@ -18,6 +18,13 @@ values ('dddddddd-0000-0000-0000-000000000001', 'bug', 'legacy', 'Legacy-Name.JP
 create or replace function public.legacy_definer_probe() returns integer language sql security definer as $$ select 1 $$;
 -- An admin_* function added live that never checks the caller's role (0027 must not grant it to authenticated).
 create or replace function public.admin_ungated_probe() returns integer language sql security definer as $$ select 1 $$;
+-- One whose only role check is in a comment, and an extra overload of a reviewed name: neither is granted.
+create or replace function public.admin_comment_probe() returns integer language plpgsql security definer as $$
+begin
+    -- if not public.is_admin() then raise exception 'Not an admin'; end if;
+    return 1;
+end $$;
+create or replace function public.admin_list(extra integer) returns integer language sql security definer as $$ select extra $$;
 -- A report filed with a clock far in the future (the old trigger trusted the client's time).
 insert into kova_private.traffic_reports (id, user_id, kind, latitude, longitude, created_at)
 values ('dddddddd-0000-0000-0000-00000000f001', '00000000-0000-0000-0000-0000000000d2', 'Hazard', 40.7, -74.0, now() + interval '30 days');

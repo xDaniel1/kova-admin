@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { html, raw, table, extLink, safeURL, safeImageURL, isRaw, upgradeCard } from '../js/util.js';
 import { icon } from '../js/icons.js';
 import { readCallback, callbackMessage, parsePastedSignIn } from '../js/auth-url.js';
-import { gateFor, wipeEnrolment, mustReaccept } from '../js/mfa.js';
+import { gateFor, wipeEnrolment, mustReaccept, pickChallengeFactor } from '../js/mfa.js';
 
 let failed = 0, passed = 0;
 const ok = (c, m) => { if (c) passed++; else { failed++; console.log('FAIL ' + m); } };
@@ -55,6 +55,17 @@ eq(gateFor({ listed: true, required: false, aal: 'aal1' }, { currentLevel: 'aal1
 eq(gateFor({ listed: true, required: true, aal: 'aal1' }, { currentLevel: 'aal1', nextLevel: 'aal1' }), 'enrol', 'required, no factor: set one up');
 eq(gateFor({ listed: true, required: true, aal: 'aal2' }, { currentLevel: 'aal2', nextLevel: 'aal2' }), 'none', 'aal2 session passes');
 eq(gateFor(null, null), 'none', 'database without 0027 and no MFA info: no gate');
+// A sole owner who added a second phone: the waiting phone is listed first, the approved one second.
+eq(pickChallengeFactor([{ id: 'new-phone' }, { id: 'old-phone' }], ['old-phone']), 'old-phone', 'the challenge prefers an approved factor even when a waiting one is listed first');
+eq(pickChallengeFactor([{ id: 'only' }], []), 'only', 'with nothing approved yet the first verified factor is challenged');
+eq(pickChallengeFactor([{ id: 'a' }, { id: 'b' }], undefined), 'a', 'a database without approved_factors falls back to the first factor');
+eq(pickChallengeFactor([], ['x']), null, 'no verified factor: nothing to challenge');
+{
+  const app = readFileSync(new URL('../js/app.js', import.meta.url), 'utf8');
+  ok(/factorId = mfa\.pickChallengeFactor\(verified, status\?\.approved_factors\)/.test(app) && !/verified\[0\]\?\.id/.test(app), 'the sign-in challenge uses the approved-first choice');
+  ok(/verified\.length > 1/.test(app) && /mfa-factor/.test(app), 'two or more authenticators get a picker');
+  ok(/else await offerOtherFactor\(db, status, epoch\)/.test(app), 'the waiting screen offers the other, approved authenticator');
+}
 eq(gateFor({ listed: true, required: true, aal: 'aal2', approved: false }, { currentLevel: 'aal2', nextLevel: 'aal2' }), 'approval',
   'required, aal2 with an authenticator no owner approved: wait for an owner');
 eq(gateFor({ listed: true, required: true, aal: 'aal1', approved: false }, { currentLevel: 'aal1', nextLevel: 'aal2' }), 'challenge', 'the code is asked before approval is checked');

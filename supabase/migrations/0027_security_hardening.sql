@@ -101,14 +101,32 @@ drop function if exists kova_private.drop_mfa_approvals();
 -- when a password alone could enrol a factor and approve it from the aal2 session that factor made. Such an
 -- approval counts only after an owner confirms it by name when switching two-factor on (admin_set_require_mfa).
 alter table kova_private.admin_mfa_approvals add column if not exists confirmed_at timestamptz;
+-- A database already requiring two-factor with unconfirmed approvals (an earlier revision of 0027): those would
+-- stop counting below and lock admins out. Switch the requirement off instead, loudly; an owner switches it
+-- back on in Tower, confirming each approval by name (docs/security-migration.md, "MFA").
+do $$ begin
+    if exists (select 1 from kova_private.settings s where s.key = 'require_admin_mfa' and s.value = 'true')
+       and exists (select 1 from kova_private.admin_mfa_approvals a where a.confirmed_at is null) then
+        update kova_private.settings set value = 'false' where key = 'require_admin_mfa';
+        raise warning 'Two-factor was required with authenticator approvals nobody has confirmed: it is now OPTIONAL. Require it again in Tower (System -> Security), confirming each approval.';
+    end if;
+end $$;
 revoke all on kova_private.admin_mfa_approvals from public, anon, authenticated;
+
+-- While two-factor is required only confirmed approvals count (see confirmed_at above). While it is optional
+-- every approval counts, so an owner can switch it on from a session through a not yet confirmed factor (the
+-- switch confirms it in the same call).
+create or replace function kova_private.approval_counts(confirmed_at timestamptz)
+returns boolean language sql stable security definer set search_path = ''
+as $$ select confirmed_at is not null or not kova_private.mfa_required() $$;
 
 create or replace function kova_private.mfa_factors_approved(uid uuid)
 returns boolean language sql stable security definer set search_path = ''
 as $$ select exists (select 1 from auth.mfa_factors f where f.user_id = uid and f.status::text = 'verified')
          and not exists (select 1 from auth.mfa_factors f
                           where f.user_id = uid and f.status::text = 'verified'
-                            and not exists (select 1 from kova_private.admin_mfa_approvals a where a.factor_id = f.id and a.user_id = uid)) $$;
+                            and not exists (select 1 from kova_private.admin_mfa_approvals a where a.factor_id = f.id and a.user_id = uid
+                                              and kova_private.approval_counts(a.confirmed_at))) $$;
 
 -- The session behind the token is itself aal2, through a factor that is still verified and approved.
 -- Supabase records that factor on the session (auth.sessions.factor_id) and drops the session to aal1 when the
@@ -124,6 +142,7 @@ begin
     return exists (select 1 from auth.sessions s
                      join auth.mfa_factors f on f.id = s.factor_id and f.user_id = s.user_id and f.status::text = 'verified'
                      join kova_private.admin_mfa_approvals a on a.factor_id = f.id and a.user_id = f.user_id
+                                                              and kova_private.approval_counts(a.confirmed_at)
                     where s.id = sid and s.user_id = auth.uid() and s.aal::text = 'aal2');
 end $$;
 
@@ -192,7 +211,13 @@ as $$ select json_build_object(
     -- An owner held out by their own new authenticator who can approve it from this session (Tower then offers
     -- the approval on its waiting screen instead of sending them to the Admins page they cannot open).
     'can_approve', kova_private.owner_for_mfa() and coalesce(kova_private.jwt_claim('aal'), 'aal1') = 'aal2'
-                   and kova_private.session_factor_approved()) $$;
+                   and kova_private.session_factor_approved(),
+    -- The caller's own approved (and, while required, confirmed) factors, so Tower challenges one that counts
+    -- rather than a new phone still waiting. Only the caller's own ids; nothing about other accounts.
+    'approved_factors', coalesce((select json_agg(f.id order by f.created_at) from auth.mfa_factors f
+                                    join kova_private.admin_mfa_approvals a on a.factor_id = f.id and a.user_id = f.user_id
+                                   where f.user_id = auth.uid() and f.status::text = 'verified'
+                                     and kova_private.approval_counts(a.confirmed_at)), '[]'::json)) $$;
 
 -- Owners only. Turning it on needs an aal2 session through an approved factor (so the owner who flips it
 -- cannot lock themselves out) and every admin's verified authenticators approved one by one beforehand
@@ -224,8 +249,12 @@ begin
         -- Approvals of factors that have since been removed no longer matter.
         delete from kova_private.admin_mfa_approvals ap
          where not exists (select 1 from auth.mfa_factors f where f.id = ap.factor_id and f.user_id = ap.user_id);
+        if array_position(confirmed_factors, null) is not null then
+            raise exception 'Confirmed authenticators cannot include an empty id' using errcode = '22023';
+        end if;
+        -- Null-safe: an approval counts as confirmed here only if its id is listed.
         select count(*) into unconfirmed from kova_private.admin_mfa_approvals ap
-         where ap.confirmed_at is null and not (ap.factor_id = any(coalesce(confirmed_factors, '{}')));
+         where ap.confirmed_at is null and not coalesce(ap.factor_id = any(coalesce(confirmed_factors, '{}')), false);
         if unconfirmed > 0 then
             raise exception '% authenticator approval(s) were made while two-factor was optional: confirm each one by name first', unconfirmed
                 using errcode = '42501';
@@ -243,14 +272,20 @@ end $$;
 -- Every admin's verified authenticators, with whether an owner approved them (Admins page). Names and dates
 -- only, never secrets.
 -- approved_by is the owner who vouched; confirmed is false for an approval made while two-factor was optional.
--- Owners also see them while their own new factor waits (owner_for_mfa), so they can approve it.
+-- Owners also see them while their own new factor waits, from an aal2 session through an approved factor, so
+-- they can approve it.
 drop function if exists public.admin_mfa_factors();
 create or replace function public.admin_mfa_factors()
 returns table (user_id uuid, factor_id uuid, friendly_name text, created_at timestamptz, approved boolean, approved_at timestamptz,
                approved_by uuid, confirmed boolean)
 language plpgsql stable security definer set search_path = ''
 as $$ begin
-    if not (public.is_admin() or kova_private.owner_for_mfa()) then raise exception 'Not an admin' using errcode = '42501'; end if;
+    -- The owner branch needs the same session as can_approve (aal2 through an approved factor): a password alone
+    -- never lists anyone's authenticators.
+    if not (public.is_admin() or (kova_private.owner_for_mfa() and coalesce(kova_private.jwt_claim('aal'), 'aal1') = 'aal2'
+                                  and kova_private.session_factor_approved())) then
+        raise exception 'Not an admin' using errcode = '42501';
+    end if;
     return query select f.user_id, f.id, left(f.friendly_name, 80)::text, f.created_at, ap.factor_id is not null, ap.approved_at,
                         ap.approved_by, ap.confirmed_at is not null
         from auth.mfa_factors f join public.admin_users a on a.user_id = f.user_id
@@ -419,12 +454,20 @@ create or replace function kova_private.take(p_key text, p_limit integer, p_wind
 returns boolean language sql volatile security definer set search_path = ''
 as $$ select kova_private.take_n(p_key, 1, p_limit, p_window) $$;
 
--- The global ceiling's key for a scope. Signed-in and signed-out callers have separate ceilings, so one
--- anonymous script (with no trusted IP header to tell callers apart) cannot use up the allowance signed-in
--- users rely on.
+-- The global ceiling's key for a scope. Each caller class has its own ceiling, so one anonymous script (with
+-- no trusted IP header to tell callers apart), or a batch of fresh sign-ups, cannot use up the allowance
+-- established accounts rely on.
+-- Classes: 'service' (the service role, never counted with app traffic), 'anon' (signed out), 'new' (accounts
+-- in their first day, which scripted sign-ups can mint in bulk) and 'auth' (established accounts).
+create or replace function kova_private.caller_class()
+returns text language sql stable security definer set search_path = ''
+as $$ select case when coalesce(kova_private.jwt_claim('role'), '') = 'service_role' then 'service'
+                  when auth.uid() is null then 'anon'
+                  when coalesce((select u.created_at from auth.users u where u.id = auth.uid()), now()) > now() - interval '24 hours' then 'new'
+                  else 'auth' end $$;
 create or replace function kova_private.global_key(p_scope text)
 returns text language sql stable set search_path = ''
-as $$ select p_scope || ':global:' || case when auth.uid() is null then 'anon' else 'auth' end $$;
+as $$ select p_scope || ':global:' || kova_private.caller_class() $$;
 
 -- Per-caller limit, then a global daily ceiling for the scope. silent: return false instead of raising.
 -- Raises SQLSTATE PT429, which PostgREST turns into HTTP 429.
@@ -648,7 +691,9 @@ begin
         raise exception 'New accounts can flag reports after their first day' using errcode = '42501';
     end if;
     -- Flags on one report take turns (row lock until commit), so the hide trigger of the third flag always
-    -- counts the two before it, however close together they arrive.
+    -- counts the two before it, however close together they arrive. A client inserting flags on several
+    -- reports in one statement can deadlock (40P01) with another doing the same in a different order; the apps
+    -- flag one report per request, and a retry succeeds.
     select r.user_id, r.created_at, r.hidden_at into reporter, made, hidden from kova_private.traffic_reports r where r.id = new.report_id
        for no key update;
     if not found then raise exception 'Report not found' using errcode = '23503'; end if;
@@ -823,12 +868,12 @@ as $$ begin
 end $$;
 revoke all on function kova_private.lock_screenshot(text), kova_private.tombstone_screenshot(text) from public, anon, authenticated;
 
--- The account that uploaded a Storage object. Storage has written it to owner (uuid, deprecated) and owner_id
--- (text); newer Storage versions may fill only owner_id. Read through jsonb so this works whichever columns
+-- The account that uploaded a Storage object: owner_id (text, the current column), else owner (uuid,
+-- deprecated; older Storage versions fill only that). See supabase.com/docs/guides/storage/security/ownership. Read through jsonb so this works whichever columns
 -- the live table has.
 create or replace function kova_private.storage_owner(o jsonb)
 returns text language sql immutable set search_path = ''
-as $$ select nullif(coalesce(o ->> 'owner', o ->> 'owner_id'), '') $$;
+as $$ select coalesce(nullif(o ->> 'owner_id', ''), nullif(o ->> 'owner', '')) $$;
 revoke all on function kova_private.storage_owner(jsonb) from public, anon, authenticated;
 
 create or replace function public.feedback_screenshot_bind()
@@ -1591,7 +1636,8 @@ as $$
 declare caller text := kova_private.client_key();
 begin
     if (caller is not null and not kova_private.take(scope || ':' || caller, 60, interval '1 hour'))
-       or (install is not null and not kova_private.take(scope || ':install:' || install::text, 30, interval '1 hour'))
+       -- Per install and caller class: signed-out calls naming an install cannot use up its signed-in allowance.
+       or (install is not null and not kova_private.take(scope || ':install:' || kova_private.caller_class() || ':' || install::text, 30, interval '1 hour'))
        or not kova_private.take(kova_private.global_key(scope), daily_limit, interval '1 day')
        or not kova_private.take_n(kova_private.global_key(scope || ':cells'), cells, 5000000, interval '1 day') then
         raise exception 'Analytics allowance reached' using errcode = 'PT429';
@@ -1772,11 +1818,99 @@ drop trigger if exists sync_snapshots_touch on public.sync_snapshots;
 create trigger sync_snapshots_touch before insert or update on public.sync_snapshots for each row execute function public.sync_snapshots_touch();
 revoke all on public.sync_snapshots from anon;
 
--- The role checks an admin_* function must call before it is granted to authenticated (section 9, and the
--- "Before applying" query in docs/security-migration.md).
-create or replace function kova_private.admin_gate_pattern()
-returns text language sql immutable set search_path = ''
-as $$ select '(is_admin|admin_can_write|admin_is_owner|admin_ok|owner_for_mfa)\s*\(' $$;
+-- Every routine the API roles may execute, by exact signature, and who gets it. Section 9 grants these and
+-- nothing else. Each admin_* entry was reviewed: its body refuses callers without the named role before doing
+-- anything (or, for admin_mfa_status / admin_role / admin_can_write / admin_is_owner, answers only about the
+-- caller). A routine missing from a database (one that came from a feature branch) is skipped. Anything else
+-- an API role could call is reported by section 9 for manual review and stays ungranted.
+create or replace function kova_private.api_grants()
+returns table (sig text, grantees text)
+language sql immutable set search_path = ''
+as $$ values
+    -- Apps, signed in or not. is_admin is the traffic_reports view's helper and answers only about the caller.
+    ('public.report_client(uuid,text,text,text,text,text,text[])', 'anon, authenticated'),
+    ('public.report_coverage(uuid,text,text,jsonb)', 'anon, authenticated'),
+    ('public.speed_limits_in_box(double precision,double precision,double precision,double precision,integer)', 'anon, authenticated'),
+    ('public.cameras_in_box(double precision,double precision,double precision,double precision)', 'anon, authenticated'),
+    ('public.disabled_regions(text)', 'anon, authenticated'),
+    ('public.is_admin()', 'anon, authenticated'),
+    -- Storage policies run as the caller: upload for both, read and delete for authenticated.
+    ('kova_policy.feedback_screenshot_slot_open(text)', 'anon, authenticated'),
+    ('kova_policy.feedback_screenshot_referenced(text)', 'authenticated'),
+    ('kova_policy.feedback_screenshot_deletable(text)', 'authenticated'),
+    -- Apps, signed in.
+    ('public.delete_my_account()', 'authenticated'),
+    -- Tower.
+    ('public.admin_mfa_status()', 'authenticated'),
+    ('public.admin_role()', 'authenticated'),
+    ('public.admin_can_write()', 'authenticated'),
+    ('public.admin_is_owner()', 'authenticated'),
+    ('public.admin_activity(timestamp with time zone,integer,text[])', 'authenticated'),
+    ('public.admin_approve_mfa_factor(uuid)', 'authenticated'),
+    ('public.admin_block_reporter(uuid,text)', 'authenticated'),
+    ('public.admin_cameras()', 'authenticated'),
+    ('public.admin_clear_error_group(text,text,bigint[])', 'authenticated'),
+    ('public.admin_client_errors(integer,text,text)', 'authenticated'),
+    ('public.admin_config_readers()', 'authenticated'),
+    ('public.admin_coverage(integer)', 'authenticated'),
+    ('public.admin_delete_feedback(uuid[])', 'authenticated'),
+    ('public.admin_delete_user(uuid)', 'authenticated'),
+    ('public.admin_digest(timestamp with time zone,boolean)', 'authenticated'),
+    ('public.admin_feedback_contacts(uuid[])', 'authenticated'),
+    ('public.admin_grant(uuid,text)', 'authenticated'),
+    ('public.admin_list()', 'authenticated'),
+    ('public.admin_live_builds()', 'authenticated'),
+    ('public.admin_map_data()', 'authenticated'),
+    ('public.admin_messages()', 'authenticated'),
+    ('public.admin_mfa_factors()', 'authenticated'),
+    ('public.admin_moderation(integer,integer)', 'authenticated'),
+    ('public.admin_platform_users()', 'authenticated'),
+    ('public.admin_purge_reports(integer)', 'authenticated'),
+    ('public.admin_reject_mfa_factor(uuid)', 'authenticated'),
+    ('public.admin_request_ip_source()', 'authenticated'),
+    ('public.admin_resolve_flagged_report(uuid,text)', 'authenticated'),
+    ('public.admin_revoke(uuid)', 'authenticated'),
+    ('public.admin_search(text)', 'authenticated'),
+    ('public.admin_set_banned(uuid,timestamp with time zone)', 'authenticated'),
+    ('public.admin_set_digest(boolean)', 'authenticated'),
+    ('public.admin_set_ip_header(text)', 'authenticated'),
+    ('public.admin_set_require_mfa(boolean,uuid[])', 'authenticated'),
+    ('public.admin_set_role(uuid,text)', 'authenticated'),
+    ('public.admin_sign_out_user(uuid)', 'authenticated'),
+    ('public.admin_speed_authority()', 'authenticated'),
+    ('public.admin_speed_limit_counties(boolean)', 'authenticated'),
+    ('public.admin_stats()', 'authenticated'),
+    ('public.admin_system()', 'authenticated'),
+    ('public.admin_tile_data()', 'authenticated'),
+    ('public.admin_unblock_reporter(uuid)', 'authenticated'),
+    ('public.admin_user_by_email(text)', 'authenticated'),
+    ('public.admin_user_detail(uuid)', 'authenticated'),
+    ('public.admin_user_labels(uuid[])', 'authenticated'),
+    ('public.admin_user_overview()', 'authenticated'),
+    ('public.admin_user_reports(uuid,integer)', 'authenticated'),
+    ('public.admin_users_page(text,text,boolean,integer,integer)', 'authenticated'),
+    ('public.admin_versions()', 'authenticated'),
+    ('public.admin_whoami()', 'authenticated')
+$$;
+revoke all on function kova_private.api_grants() from public, anon, authenticated;
+
+-- Routines in the API schemas that are not on the reviewed list, for the owner to review (the migration
+-- reports them and grants them to nobody but the service role). Triggers and extension members excluded.
+create or replace function kova_private.unreviewed_routines()
+returns table (routine text)
+language sql stable set search_path = ''
+as $$ select p.oid::regprocedure::text from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+       where n.nspname in ('public', 'kova_policy') and p.prokind in ('f', 'p')
+         and p.prorettype <> 'trigger'::regtype
+         and not exists (select 1 from pg_depend d where d.classid = 'pg_proc'::regclass and d.objid = p.oid and d.deptype = 'e')
+         and not exists (select 1 from kova_private.api_grants() g where to_regprocedure(g.sig) = p.oid)
+         and (p.proname like 'admin\_%' or p.proname not in (
+              -- Reviewed: internal or service-role only, never granted to the API roles.
+              'admin_log', 'is_blocked_reporter', 'client_counted', 'storage_orphan_screenshots', 'push_test_allowed',
+              'push_recipient_now', 'digest_recipient_now', 'sync_snapshots_touch'))
+         and p.proname not in ('admin_log', 'admin_audit_trigger', 'admin_touch_updated_at')
+       order by 1 $$;
+revoke all on function kova_private.unreviewed_routines() from public, anon, authenticated;
 
 -- tower-push's test path (a signed-in admin sending to their own devices): at most 5 an hour per admin.
 -- Called by the Edge Function with the service role, so the API roles never get it.
@@ -1799,34 +1933,16 @@ do $$ declare f record; begin
     end loop;
 end $$;
 
-do $$ declare f record; begin
-    -- Apps, signed in or not. is_admin is the traffic_reports view's helper and answers only about the caller.
-    for f in select p.oid::regprocedure as sig from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-              where n.nspname = 'public' and p.proname in ('report_client', 'report_coverage', 'speed_limits_in_box', 'cameras_in_box', 'disabled_regions', 'is_admin') loop
-        execute format('grant execute on function %s to anon, authenticated', f.sig);
-    end loop;
-    -- Apps, signed in. Storage policy helpers run inside the storage API as the caller.
-    for f in select p.oid::regprocedure as sig from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-              where n.nspname = 'public' and p.proname in ('delete_my_account', 'admin_mfa_status') loop
-        execute format('grant execute on function %s to authenticated', f.sig);
-    end loop;
-    -- Storage policy helpers: the upload policy runs for anon and authenticated, the read and delete
-    -- policies for authenticated only.
-    grant execute on function kova_policy.feedback_screenshot_slot_open(text) to anon, authenticated;
-    grant execute on function kova_policy.feedback_screenshot_referenced(text), kova_policy.feedback_screenshot_deletable(text) to authenticated;
-    -- Tower: every admin_* function checks the caller's role itself. admin_log is internal. A function whose
-    -- source calls none of the role checks (for example one added live, outside these migrations) is not
-    -- granted: Tower then gets "permission denied" for it instead of the function running for any account.
-    -- admin_mfa_status answers only about the caller and is granted above.
-    for f in select p.oid::regprocedure as sig, p.prosrc from pg_proc p join pg_namespace n on n.oid = p.pronamespace
-              where n.nspname = 'public' and p.proname like 'admin\_%' and p.prokind = 'f'
-                and p.prorettype <> 'trigger'::regtype
-                and p.proname not in ('admin_log', 'admin_audit_trigger', 'admin_touch_updated_at', 'admin_mfa_status') loop
-        if f.prosrc !~ kova_private.admin_gate_pattern() then
-            raise warning 'Not granting % to authenticated: it does not check the caller''s admin role', f.sig;
+do $$ declare g record; r text; begin
+    for g in select * from kova_private.api_grants() loop
+        if to_regprocedure(g.sig) is null then
+            raise notice 'Not in this database, not granted: %', g.sig;
             continue;
         end if;
-        execute format('grant execute on function %s to authenticated', f.sig);
+        execute format('grant execute on function %s to %s', to_regprocedure(g.sig), g.grantees);
+    end loop;
+    for r in select * from kova_private.unreviewed_routines() loop
+        raise warning 'Not granted to the API roles, review it by hand: %', r;
     end loop;
 end $$;
 

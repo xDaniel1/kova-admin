@@ -174,7 +174,11 @@ function showLogin(show) {
   if (show) { $('nav').innerHTML = ''; $('tabbar').innerHTML = ''; setTitle('Kova Tower'); }
 }
 // The two-factor screen's enrolment seed (QR code and key) must not outlive the session that made it.
-const wipeMfaPanel = () => { mfa.wipeEnrolment({ qr: $('mfa-qr'), secret: $('mfa-secret'), code: $('mfa-code'), form: $('mfa-form'), box: $('mfa-enrol') }); const a = $('mfa-approve'); if (a) { a.replaceChildren(); a.hidden = true; } };
+const wipeMfaPanel = () => {
+  mfa.wipeEnrolment({ qr: $('mfa-qr'), secret: $('mfa-secret'), code: $('mfa-code'), form: $('mfa-form'), box: $('mfa-enrol') });
+  const a = $('mfa-approve'); if (a) { a.replaceChildren(); a.hidden = true; }
+  const l = $('mfa-factor-label'); if (l) { l.hidden = true; $('mfa-factor').replaceChildren(); $('mfa-factor').onchange = null; }
+};
 function clearPrivate() {
   state.authorized = false; state.user = null; state.stats = null; state.role = 'viewer'; state.epoch++; mfaPending = false; api.clearCaches();
   wipeMfaPanel();
@@ -230,6 +234,20 @@ async function doAccept(session) {
   } catch (e) { if (epoch === state.epoch) { clearPrivate(); fail(e); } }
 }
 
+// Signed in through an authenticator still waiting for approval while another one is approved: offer to use
+// that one instead (a new challenge moves the session onto it).
+async function offerOtherFactor(db, status, epoch) {
+  const approved = status?.approved_factors || [];
+  if (!approved.length) return;
+  const box = $('mfa-approve');
+  const b = document.createElement('button'); b.type = 'button'; b.className = 'sm'; b.dataset.otherFactor = '1';
+  b.textContent = 'Use my other authenticator';
+  b.onclick = () => { if (epoch === state.epoch) showMfa('challenge', epoch, status); };
+  const p = document.createElement('p'); p.className = 'muted small';
+  p.textContent = 'You signed in with an authenticator that is still waiting for approval. Enter a code from your approved one instead.';
+  box.replaceChildren(p, b); box.hidden = false;
+}
+
 async function offerOwnApproval(epoch) {
   const box = $('mfa-approve'), me = (await api.client().auth.getUser()).data?.user?.id;
   const waiting = (await api.mfaFactors()).filter(f => f.user_id === me && !f.approved);
@@ -264,13 +282,27 @@ async function showMfa(mode, epoch, status) {
     // An owner who signed in with an approved authenticator can approve their own new one here (the Admins page
     // stays closed until they do). The database checks the session again on approval.
     if (status?.can_approve) await offerOwnApproval(epoch);
+    else await offerOtherFactor(db, status, epoch);
     return;
   }
   if (mode === 'challenge') {
-    factorId = (await mfa.factors(db)).verified[0]?.id || null;
+    const { verified } = await mfa.factors(db);
+    if (epoch !== state.epoch || !mfaPending) return;
+    factorId = mfa.pickChallengeFactor(verified, status?.approved_factors);
     $('mfa-title').textContent = 'Enter your two-factor code';
     $('mfa-text').textContent = 'Open your authenticator app and type the 6-digit code for Kova Tower.';
     $('mfa-enrol').hidden = true;
+    // With two or more authenticators, let the admin choose (approved ones first, the waiting ones marked).
+    if (verified.length > 1) {
+      const ok = new Set(status?.approved_factors || []), sel = $('mfa-factor');
+      sel.replaceChildren(...[...verified].sort((a, b) => ok.has(b.id) - ok.has(a.id)).map(f => {
+        const o = document.createElement('option'); o.value = f.id;
+        o.textContent = (f.friendly_name || 'Authenticator') + (ok.has(f.id) ? '' : ' (waiting for approval)');
+        o.selected = f.id === factorId; return o;
+      }));
+      sel.onchange = () => { factorId = sel.value; };
+      $('mfa-factor-label').hidden = false;
+    }
   } else {
     $('mfa-title').textContent = 'Set up two-factor sign-in';
     $('mfa-text').textContent = 'Tower requires a second step for admins. Scan this code with an authenticator app (1Password, Google Authenticator, Authy…), then type the 6-digit code it shows.';

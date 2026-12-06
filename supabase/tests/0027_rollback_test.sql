@@ -35,6 +35,21 @@ select rbtest.ok((select value from kova_private.settings where key = 'require_a
 select rbtest.ok(not exists (select 1 from pg_trigger where tgrelid = 'storage.objects'::regclass and tgname = 'kova_screenshot_upload'),
                  'rollback removes the Storage quota trigger');
 select rbtest.ok(to_regnamespace('kova_policy') is null, 'rollback removes the Storage policy helpers with their schema');
+-- Effective privileges after the rollback: the legacy app RPCs and the admin_* functions, nothing else.
+select rbtest.ok(not exists (select 1 from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+                              where n.nspname in ('public', 'kova_private') and has_function_privilege('anon', p.oid, 'execute')
+                                and p.oid::regprocedure::text not in ('report_client(uuid,text,text,text,text,text,text[])', 'report_coverage(uuid,text,text,jsonb)',
+                                    'speed_limits_in_box(double precision,double precision,double precision,double precision,integer)',
+                                    'cameras_in_box(double precision,double precision,double precision,double precision)', 'disabled_regions(text)', 'is_admin()', 'is_blocked_reporter()')),
+                 'after rollback anon executes only the legacy app RPCs: ' || coalesce((select string_agg(p.oid::regprocedure::text, ', ') from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+                              where n.nspname in ('public', 'kova_private') and has_function_privilege('anon', p.oid, 'execute')
+                                and p.proname not in ('report_client', 'report_coverage', 'speed_limits_in_box', 'cameras_in_box', 'disabled_regions', 'is_admin', 'is_blocked_reporter')), 'ok'));
+select rbtest.ok(not has_function_privilege('authenticated', 'public.push_test_allowed(uuid)', 'execute') and not has_function_privilege('anon', 'public.push_test_allowed(uuid)', 'execute')
+                 and not has_function_privilege('authenticated', 'public.storage_orphan_screenshots(integer)', 'execute')
+                 and not has_function_privilege('authenticated', 'public.admin_log(text,text,text,jsonb)', 'execute'),
+                 'service-role and internal routines stay closed after rollback');
+select rbtest.ok(has_function_privilege('authenticated', 'public.delete_my_account()', 'execute') and has_function_privilege('authenticated', 'public.is_blocked_reporter()', 'execute')
+                 and has_function_privilege('authenticated', 'public.admin_whoami()', 'execute'), 'the apps and Tower keep what they call');
 
 -- Reports as before: twelve in a row, client time and id accepted.
 select rbtest.as_('00000000-0000-0000-0000-0000000000c1');
@@ -61,7 +76,7 @@ insert into storage.objects (bucket_id, name) values ('feedback-screenshots', 'a
 select rbtest.ok(true, 'feedback, error reports and screenshot uploads accept what they did before');
 select rbtest.ok((select count(*) from public.app_config where description is not null or description is null) > 0, 'anon reads every app_config column again');
 select rbtest.ok(public.speed_limits_in_box(20, -90, 30, -80) is not null, 'large speed-limit boxes work again');
-select rbtest.ok(public.is_blocked_reporter() is not null, 'non-admin functions are callable again');
+select rbtest.ok(public.is_blocked_reporter() is not null, 'the legacy app RPCs are callable again');
 select rbtest.as_('postgres');
 select rbtest.ok(has_table_privilege('authenticated', 'public.feedback', 'select') and has_column_privilege('authenticated', 'public.feedback', 'contact', 'select'),
                  'authenticated may select every feedback column again (policy decides)');

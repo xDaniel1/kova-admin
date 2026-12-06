@@ -10,6 +10,14 @@ export async function factors(db) {
   return { verified: totp.filter(f => f.status === 'verified'), pending: totp.filter(f => f.status !== 'verified') };
 }
 
+/** The factor to challenge first: one the database counts as approved (admin_mfa_status.approved_factors),
+ *  else the first verified one. A new phone still waiting for approval is never the default when another
+ *  factor would open Tower. */
+export function pickChallengeFactor(verified, approvedIds) {
+  const ok = new Set(Array.isArray(approvedIds) ? approvedIds : []);
+  return (verified.find(f => ok.has(f.id)) || verified[0])?.id || null;
+}
+
 /** Current and next assurance level, e.g. { currentLevel: 'aal1', nextLevel: 'aal2' } once a factor is verified. */
 export async function assurance(db) { return unwrap(await db.auth.mfa.getAuthenticatorAssuranceLevel()); }
 

@@ -57,8 +57,15 @@ if [ -f "$repo/supabase/rollback/0027_security_hardening_rollback.sql" ]; then
     run_quiet_notices "rollback checks" "$here/0027_rollback_test.sql"
     run "approvals as an earlier 0027 revision left them" "$here/fixtures/earlier_0027_mfa_approvals.sql"
     run_quiet_notices "0027 (after rollback)" "$repo/supabase/migrations/0027_security_hardening.sql"
+    [ "$(psql -X -q -t -A -c "select value from kova_private.settings where key = 'require_admin_mfa'")" = false ] \
+        || { echo "FAIL: re-applying over unconfirmed approvals left two-factor required"; exit 1; }
+    echo "ok - re-applying over unconfirmed approvals switches two-factor off instead of locking admins out"
+    psql -X -q -c "delete from kova_private.admin_mfa_approvals where confirmed_at is null and factor_id = '00000000-0000-0000-0000-00000000e0a3'" >/dev/null
     run_quiet_notices "0027 tests (after rollback and re-apply)" "$here/0027_security_test.sql"
 fi
+echo "== staging checks parse (results only meaningful on staging)"
+psql -X -q -v ON_ERROR_STOP=1 -f "$repo/supabase/staging/checks.sql" >/dev/null
+bash -n "$repo/supabase/staging/smoke.sh"
 echo "== owner race (two sessions)"
 bash "$here/0027_owner_race_test.sh"
 echo "== report hidden during its author's delete (two sessions)"

@@ -120,7 +120,13 @@ async function renderSecurity(ctx) {
         const plain = v => String(v ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ').trim().slice(0, 80);
         const email = id => plain(people.find(p => p.user_id === id)?.email || id);
         pending = factors.filter(x => x.approved && x.confirmed === false)
-          .map(x => ({ id: x.factor_id, line: `• ${email(x.user_id)}: ${plain(x.friendly_name) || 'Authenticator'}, added ${fmtDate(x.created_at)}, approved by ${x.approved_by ? email(x.approved_by) : 'unknown'}` }));
+          .map(x => {
+            // When it was approved next to when the approver last really signed in: an approval at a time the
+            // approver was not around stands out.
+            const by = people.find(p => p.user_id === x.approved_by);
+            const seen = by?.last_sign_in_at ? `last signed in ${fmtDate(by.last_sign_in_at)}` : 'no sign-in recorded';
+            return { id: x.factor_id, line: `• ${email(x.user_id)}: ${plain(x.friendly_name) || 'Authenticator'}, added ${fmtDate(x.created_at)}, approved ${x.approved_at ? fmtDate(x.approved_at) : '(time unknown)'} by ${x.approved_by ? `${email(x.approved_by)} (${seen})` : 'unknown'}` };
+          });
       } catch (err) { ctx.fail(err); return; }
       if (!ctx.alive()) return;
     }
