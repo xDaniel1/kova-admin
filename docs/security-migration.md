@@ -302,9 +302,9 @@ who has an admin's password or e-mail could enrol their own authenticator and re
 
 - `admin_mfa_status()` tells Tower whether the caller is listed, their role, whether MFA is required, the
   session's `aal`, whether the account's authenticators are `approved`, and how many are `unapproved`.
-- `admin_set_require_mfa(enabled)` is owner-only. Turning it on needs an `aal2` session (so the owner
-  cannot lock themselves out) and refuses while any admin has no verified authenticator. At that moment
-  every admin's verified authenticators are approved.
+- `admin_set_require_mfa(enabled)` is owner-only. Turning it on requires a live `aal2` session
+  associated with an approved factor. Each admin must have at least one verified factor, and owners
+  must explicitly approve all verified factors before enabling the switch.
 - Afterwards, any new authenticator (a new admin granted while MFA is required, a new phone) waits for an
   owner: `admin_approve_mfa_factor(factor)`. Tower shows "Waiting for an owner" until then.
 - `admin_reject_mfa_factor(factor)` (owner) removes another admin's authenticator and signs them out
@@ -313,7 +313,7 @@ who has an admin's password or e-mail could enrol their own authenticator and re
 - Approvals go when admin access goes (`admin_users` delete).
 - Break-glass for a sole owner who lost their phone: in the SQL editor,
   `update kova_private.settings set value = 'false' where key = 'require_admin_mfa';`, then sign in, set up
-  a new authenticator and require two-factor again.
+  a new authenticator and approve it. Remove the lost factor before requiring two-factor again.
 
 ### 9. Grants
 
@@ -321,7 +321,8 @@ who has an admin's password or e-mail could enrol their own authenticator and re
   and `authenticated`, and granted to `service_role`. Then only these are granted back:
   - **anon + authenticated:** `report_client`, `report_coverage`, `speed_limits_in_box`, `cameras_in_box`,
     `disabled_regions`, `is_admin` (the view's helper; answers only about the caller),
-    `feedback_screenshot_slot_open` and `feedback_screenshot_referenced` (Storage policy helpers).
+    `feedback_screenshot_slot_open`, `feedback_screenshot_referenced` and
+    `feedback_screenshot_deletable` (Storage policy helpers).
   - **authenticated:** `delete_my_account`, `admin_mfa_status`, and every `admin_*` function except
     `admin_log`, `admin_audit_trigger` and `admin_touch_updated_at`. Each `admin_*` function checks the
     caller's role itself.

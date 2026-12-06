@@ -108,7 +108,7 @@ async function renderSecurity(ctx) {
   if (requireBtn) requireBtn.onclick = async () => {
     const on = requireBtn.dataset.mfaRequire === 'on';
     if (on && (!enrolled || level !== 'aal2')) { ctx.fail(new Error('Set up two-factor and sign in with a code first, so you are not locked out.')); return; }
-    if (!confirm(on ? 'Require two-factor for every admin? Admins without it will be asked to set it up when they next open Tower.' : 'Stop requiring two-factor for admins?')) return;
+    if (!confirm(on ? 'Require two-factor for every admin? Each admin must have an authenticator, and every verified authenticator must be approved first.' : 'Stop requiring two-factor for admins?')) return;
     requireBtn.disabled = true;
     try { await api.setRequireMfa(on); ctx.notice(on ? 'Two-factor is now required.' : 'Two-factor is now optional.'); again(); } catch (err) { ctx.fail(err); requireBtn.disabled = false; }
   };
