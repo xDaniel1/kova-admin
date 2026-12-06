@@ -25,6 +25,6 @@ export default async function errors(ctx) {
   qsa('[data-clear]', ctx.el).forEach(b => b.onclick = async () => {
     const g = groups[+b.dataset.clear]; if (!confirm(`Delete ${g.n} reports of "${(g.message || '').slice(0, 80)}"?`)) return;
     b.disabled = true;
-    try { await api.clearErrors(g.ids); ctx.notice('Cleared.'); if (ctx.alive()) await errors(ctx); } catch (e) { ctx.fail(e); b.disabled = false; }
+    try { await api.clearErrors(g); ctx.notice('Cleared.'); if (ctx.alive()) await errors(ctx); } catch (e) { ctx.fail(e); b.disabled = false; }
   });
 }

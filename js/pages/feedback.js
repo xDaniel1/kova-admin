@@ -63,7 +63,7 @@ export async function feedbackDetail(ctx) {
         <p class="message">${r.message}</p>
         <dl class="kv" style="margin-top:14px">
           <dt>From</dt><dd>${r.user_id ? html`<a href="${href('/users/' + r.user_id)}">${userLabel?.display_name || userLabel?.email || r.user_id}</a>` : 'Anonymous (not signed in)'}</dd>
-          <dt>Contact</dt><dd>${r.contact ? (isEmail(r.contact) ? html`<a href="mailto:${encodeURIComponent(r.contact)}?subject=${encodeURIComponent('Re: your Kova Maps feedback')}">${r.contact}</a>` : r.contact) : 'Not provided'}</dd>
+          <dt>Contact</dt><dd>${r.contact ? (isEmail(r.contact) && !r.contact.includes('•') ? html`<a href="mailto:${encodeURIComponent(r.contact)}?subject=${encodeURIComponent('Re: your Kova Maps feedback')}">${r.contact}</a>` : r.contact) : 'Not provided'}</dd>
           <dt>Screenshot</dt><dd>${r.screenshot_path ? html`<button type="button" class="sm" data-shot>Open screenshot (5-minute link)</button>` : 'None'}</dd>
           <dt>ID</dt><dd class="mono">${r.id}</dd>
         </dl>

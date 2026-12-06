@@ -56,8 +56,8 @@ export async function userProfile(ctx) {
   if (!u) { ctx.el.innerHTML = '<section class="card"><h2>User not found</h2><p class="muted">This account may have been deleted. <a href="#/users">Back to users</a>.</p></section>'; return; }
   ctx.title(u.display_name || u.email || 'User');
   const self = u.user_id === ctx.user.id, banned = isBanned(u);
-  const tabs = [['overview', 'Overview'], ['places', 'Saved places'], ['reports', `Reports (${fmtNum(u.reports_count)})`], ['feedback', `Feedback (${fmtNum(u.feedback_count)})`], ['notes', 'Notes & tags'], ['history', 'Admin history']];
-  const tab = ctx.query.tab || 'overview';
+  const tabs = [['overview', 'Overview'], ...(u.pii === false ? [] : [['places', 'Saved places']]), ['reports', `Reports (${fmtNum(u.reports_count)})`], ['feedback', `Feedback (${fmtNum(u.feedback_count)})`], ['notes', 'Notes & tags'], ['history', 'Admin history']];
+  const tab = tabs.some(([k]) => k === ctx.query.tab) ? ctx.query.tab : 'overview';
   ctx.el.innerHTML = html`
     <p class="breadcrumb"><a href="#/users">Users</a> / ${u.email || u.user_id}</p>
     <section class="card">
@@ -67,10 +67,10 @@ export async function userProfile(ctx) {
           <div class="chips" style="margin-top:6px">${u.is_admin ? badge('Admin', 'accent') : ''}${banned ? badge('Disabled until ' + fmtDate(u.banned_until), 'danger') : badge('Active', 'ok')}${self ? badge('This is you') : ''}${u.email_confirmed_at ? '' : badge('Email unconfirmed', 'tone-seen')}</div></div>
         <div class="actions row">
           ${banned ? html`<button type="button" data-act="enable" ${raw(self ? 'disabled' : '')}>Enable account</button>` : html`<button type="button" data-act="disable" ${raw(self ? 'disabled' : '')}>Disable account</button>`}
-          ${u.is_admin ? html`<button type="button" data-act="revoke" ${raw(self ? 'disabled' : '')}>Revoke admin</button>` : html`<button type="button" data-act="grant">Make admin</button>`}
+          ${u.is_admin ? html`<button type="button" class="owner-only" data-act="revoke" ${raw(self ? 'disabled' : '')}>Revoke admin</button>` : html`<button type="button" class="owner-only" data-act="grant">Make admin</button>`}
           <a class="btn" href="${href('/messages', { to: u.user_id })}">Send message</a>
-          <button type="button" data-act="signout" ${raw(self ? 'disabled' : '')} title="Revoke every session on every device">Sign out everywhere</button>
-          <button type="button" class="danger" data-act="delete" ${raw(self ? 'disabled' : '')}>Delete account</button>
+          <button type="button" class="owner-only" data-act="signout" ${raw(self ? 'disabled' : '')} title="Revoke every session on every device (owners only)">Sign out everywhere</button>
+          <button type="button" class="danger owner-only" data-act="delete" ${raw(self ? 'disabled' : '')}>Delete account</button>
         </div>
       </div>
       <div class="tiles" style="margin-top:16px">
@@ -131,7 +131,7 @@ export async function userProfile(ctx) {
         await api.setBanned(id, until); ctx.notice('Account disabled.');
       } else if (kind === 'enable') { await api.setBanned(id, null); ctx.notice('Account enabled.'); }
       else if (kind === 'signout') { if (!confirm(`Sign ${who} out on every device? They will need to sign in again.`)) return; const n = await api.signOutUser(id); ctx.notice(`${n} session${n === 1 ? '' : 's'} revoked.`); }
-      else if (kind === 'grant') { if (!confirm(`Give ${who} full admin access to Tower?`)) return; await api.grantAdmin(id); ctx.notice('Admin access granted.'); }
+      else if (kind === 'grant') { if (!confirm(`Give ${who} read-only (viewer) access to Tower? Change the role on the Admins page.`)) return; await api.grantAdmin(id, 'viewer'); ctx.notice('Viewer access granted.'); }
       else if (kind === 'revoke') { if (!confirm(`Remove admin access from ${who}?`)) return; await api.revokeAdmin(id); ctx.notice('Admin access revoked.'); }
       else if (kind === 'delete') {
         const typed = prompt(`Permanently delete ${who}?\n\nThis removes the account, its sync snapshot and its traffic reports. Feedback they sent is kept anonymously. This cannot be undone.\n\nType the email address (or user ID if there is no email) to confirm:`);
