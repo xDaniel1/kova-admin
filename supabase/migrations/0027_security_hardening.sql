@@ -70,9 +70,8 @@ as $$ select coalesce((select s.value from kova_private.settings s where s.key =
 -- factor, so on its own "aal2" only proves the session used SOME factor on the account, possibly one that
 -- whoever stole the password just enrolled. With two-factor required, an admin's session therefore counts
 -- only when every verified factor on the account is approved here (and there is at least one). Factors are
--- approved in bulk when an owner first requires two-factor (admin_set_require_mfa, which refuses while any
--- admin has none), and one at a time by an owner afterwards (admin_approve_mfa_factor): new admins, new
--- phones, recovery after a lost one (an owner removes the old factor with admin_reject_mfa_factor).
+-- individually approved by an owner (admin_approve_mfa_factor). The switch never approves factors.
+-- Owners also approve new phones and recoveries after removing a lost factor (admin_reject_mfa_factor).
 -- No foreign key to auth.mfa_factors (owned by Supabase Auth); factor ids are random and never reused.
 create table if not exists kova_private.admin_mfa_approvals (
     factor_id uuid primary key,
@@ -89,26 +88,47 @@ as $$ select exists (select 1 from auth.mfa_factors f where f.user_id = uid and 
                           where f.user_id = uid and f.status::text = 'verified'
                             and not exists (select 1 from kova_private.admin_mfa_approvals a where a.factor_id = f.id and a.user_id = uid)) $$;
 
--- True unless MFA is required and the session is not aal2 with only owner-approved factors on the account.
-create or replace function kova_private.mfa_ok()
-returns boolean language sql stable security definer set search_path = ''
-as $$ select not kova_private.mfa_required()
-          or (coalesce(kova_private.jwt_claim('aal'), 'aal1') = 'aal2' and kova_private.mfa_factors_approved(auth.uid())) $$;
-
--- The access token's session still exists. Signing someone out (admin_sign_out_user, or their own sign-out)
--- deletes it, so an already-issued token stops working for admin actions at once, not when it expires.
-create or replace function kova_private.session_live()
+-- The session behind the token is itself aal2, through a factor that is still verified and approved.
+-- Supabase records that factor on the session (auth.sessions.factor_id) and drops the session to aal1 when the
+-- factor is removed, so an older aal2 token stops counting once the factor that made it is gone, even while
+-- the account has another approved factor.
+create or replace function kova_private.session_factor_approved()
 returns boolean language plpgsql stable security definer set search_path = ''
 as $$
 declare sid uuid;
 begin
     begin sid := nullif(kova_private.jwt_claim('session_id'), '')::uuid; exception when others then return false; end;
     if sid is null then return false; end if;
-    return exists (select 1 from auth.sessions s where s.id = sid and s.user_id = auth.uid());
+    return exists (select 1 from auth.sessions s
+                     join auth.mfa_factors f on f.id = s.factor_id and f.user_id = s.user_id and f.status::text = 'verified'
+                     join kova_private.admin_mfa_approvals a on a.factor_id = f.id and a.user_id = f.user_id
+                    where s.id = sid and s.user_id = auth.uid() and s.aal::text = 'aal2');
 end $$;
+
+-- True unless MFA is required and the session is not aal2 through an approved factor, with only owner-approved
+-- factors on the account.
+create or replace function kova_private.mfa_ok()
+returns boolean language sql stable security definer set search_path = ''
+as $$ select not kova_private.mfa_required()
+          or (coalesce(kova_private.jwt_claim('aal'), 'aal1') = 'aal2' and kova_private.mfa_factors_approved(auth.uid())
+              and kova_private.session_factor_approved()) $$;
+
+-- The access token's session still exists. Signing someone out (admin_sign_out_user, or their own sign-out)
+-- deletes it, so an already-issued token stops working for admin actions at once, not when it expires.
+create or replace function kova_private.jwt_session_id()
+returns uuid language plpgsql stable set search_path = ''
+as $$ begin
+    return nullif(kova_private.jwt_claim('session_id'), '')::uuid;
+exception when others then return null;
+end $$;
+create or replace function kova_private.session_live()
+returns boolean language sql stable security definer set search_path = ''
+as $$ select exists (select 1 from auth.sessions s where s.id = kova_private.jwt_session_id() and s.user_id = auth.uid()) $$;
+-- Admin access also ends the moment an account is disabled (admin_set_banned also signs it out).
 create or replace function kova_private.admin_ok()
 returns boolean language sql stable security definer set search_path = ''
-as $$ select kova_private.mfa_ok() and kova_private.session_live() $$;
+as $$ select kova_private.mfa_ok() and kova_private.session_live()
+          and not exists (select 1 from auth.users u where u.id = auth.uid() and u.banned_until > now()) $$;
 
 create or replace function public.is_admin()
 returns boolean language sql stable security definer set search_path = ''
@@ -133,43 +153,39 @@ as $$ select json_build_object(
     'role', (select role from public.admin_users where user_id = auth.uid()),
     'required', kova_private.mfa_required(),
     'aal', coalesce(kova_private.jwt_claim('aal'), 'aal1'),
-    'approved', kova_private.mfa_factors_approved(auth.uid()),
+    'approved', kova_private.mfa_factors_approved(auth.uid())
+                and (coalesce(kova_private.jwt_claim('aal'), 'aal1') <> 'aal2' or kova_private.session_factor_approved()),
     'unapproved', (select count(*) from auth.mfa_factors f where f.user_id = auth.uid() and f.status::text = 'verified'
                      and not exists (select 1 from kova_private.admin_mfa_approvals a where a.factor_id = f.id))) $$;
 
--- Owners only. Turning it on needs an aal2 session (so the owner who flips it cannot lock themselves out) and
--- every admin to have set up two-factor already: an admin who enrolled only after the switch would be doing it
--- from a first-factor session, which is exactly what someone holding a stolen password can do. The factors
--- that exist at that moment are approved; later ones wait for an owner (admin_approve_mfa_factor).
+-- Owners only. Turning it on needs an aal2 session through an approved factor (so the owner who flips it
+-- cannot lock themselves out) and every admin's verified authenticators approved one by one beforehand
+-- (admin_approve_mfa_factor, after checking each with its admin). Nothing is approved here: a factor added
+-- after the owner's review stays unapproved, and switching it on again changes nothing. An admin who would
+-- only enrol after the switch would do it from a first-factor session, which is exactly what someone holding
+-- a stolen password can do, so the switch also refuses while any admin has no approved factor.
 create or replace function public.admin_set_require_mfa(enabled boolean)
 returns void language plpgsql security definer set search_path = ''
 as $$
-declare missing integer; approved integer;
+declare missing integer;
 begin
+    perform pg_advisory_xact_lock(hashtextextended('kova-admin-mfa', 0));
+    if enabled is null then raise exception 'Choose whether two-factor is required' using errcode = '22023'; end if;
     if not public.admin_is_owner() then raise exception 'Owners only' using errcode = '42501'; end if;
     if enabled then
-        if coalesce(kova_private.jwt_claim('aal'), 'aal1') <> 'aal2' then
-            raise exception 'Set up two-factor authentication and sign in with it before requiring it' using errcode = '42501';
+        if coalesce(kova_private.jwt_claim('aal'), 'aal1') <> 'aal2' or not kova_private.session_factor_approved() then
+            raise exception 'Sign in with an approved authenticator before requiring two-factor' using errcode = '42501';
         end if;
-        -- One switch at a time, and no grant or factor change slips in between the check and the approvals.
-        perform pg_advisory_xact_lock(hashtextextended('kova-admin-mfa', 0));
-        select count(*) into missing from public.admin_users a
-         where not exists (select 1 from auth.mfa_factors f where f.user_id = a.user_id and f.status::text = 'verified');
+        select count(*) into missing from public.admin_users a where not kova_private.mfa_factors_approved(a.user_id);
         if missing > 0 then
-            raise exception '% admin(s) have not set up two-factor yet: ask them to (System → Security) or remove their access first', missing
+            raise exception '% admin(s) have no authenticator yet, or one an owner has not approved: approve or remove them on the Admins page first', missing
                 using errcode = '42501';
         end if;
-        insert into kova_private.admin_mfa_approvals (factor_id, user_id, approved_by)
-        select f.id, f.user_id, auth.uid() from auth.mfa_factors f join public.admin_users a on a.user_id = f.user_id
-         where f.status::text = 'verified'
-        on conflict (factor_id) do nothing;
-        get diagnostics approved = row_count;
     end if;
     insert into kova_private.settings (key, value) values ('require_admin_mfa', case when enabled then 'true' else 'false' end)
     on conflict (key) do update set value = excluded.value;
     insert into public.admin_audit_log (actor, action, target_type, target_id, details)
-    values (auth.uid(), 'admin_mfa_' || case when enabled then 'required' else 'optional' end, 'config', 'require_admin_mfa',
-            case when enabled then jsonb_build_object('factors_approved', approved) end);
+    values (auth.uid(), 'admin_mfa_' || case when enabled then 'required' else 'optional' end, 'config', 'require_admin_mfa', null);
 end $$;
 
 -- Every admin's verified authenticators, with whether an owner approved them (Admins page). Names and dates
@@ -189,11 +205,19 @@ end $$;
 create or replace function public.admin_approve_mfa_factor(factor uuid)
 returns void language plpgsql security definer set search_path = ''
 as $$ declare owner_of uuid; begin
-    if not public.admin_is_owner() then raise exception 'Owners only' using errcode = '42501'; end if;
     perform pg_advisory_xact_lock(hashtextextended('kova-admin-mfa', 0));
+    if not public.admin_is_owner() then raise exception 'Owners only' using errcode = '42501'; end if;
     select f.user_id into owner_of from auth.mfa_factors f
      where f.id = factor and f.status::text = 'verified' and exists (select 1 from public.admin_users a where a.user_id = f.user_id);
     if owner_of is null then raise exception 'No such verified authenticator on an admin account' using errcode = 'P0002'; end if;
+    -- An owner approving their own authenticator proves they hold it: this session must have used a code from
+    -- that authenticator (or from one already approved). A stolen password alone cannot approve a factor.
+    if coalesce(kova_private.jwt_claim('aal'), 'aal1') <> 'aal2' or not (
+        kova_private.session_factor_approved() or (owner_of = auth.uid() and exists (
+            select 1 from auth.sessions s where s.id = kova_private.jwt_session_id()
+              and s.user_id = owner_of and s.factor_id = factor and s.aal::text = 'aal2'
+        ))
+    ) then raise exception 'Sign in with an approved authenticator first (or use the one you are approving for yourself)' using errcode = '42501'; end if;
     insert into kova_private.admin_mfa_approvals (factor_id, user_id, approved_by) values (factor, owner_of, auth.uid())
     on conflict (factor_id) do nothing;
     perform public.admin_log('admin_mfa_factor_approved', 'user', owner_of::text, jsonb_build_object('factor', factor));
@@ -204,6 +228,7 @@ end $$;
 create or replace function public.admin_reject_mfa_factor(factor uuid)
 returns void language plpgsql security definer set search_path = ''
 as $$ declare owner_of uuid; n integer; begin
+    perform pg_advisory_xact_lock(hashtextextended('kova-admin-mfa', 0));
     if not public.admin_is_owner() then raise exception 'Owners only' using errcode = '42501'; end if;
     select f.user_id into owner_of from auth.mfa_factors f
      where f.id = factor and exists (select 1 from public.admin_users a where a.user_id = f.user_id);
@@ -226,11 +251,12 @@ as $$ begin
               from public.admin_users a where a.user_id = auth.uid());
 end $$;
 
--- E-mail addresses for viewers: first letter and domain only.
+-- E-mail addresses for viewers: first letter and domain only, and only when the whole value is one address.
+-- Anything else (free-text contacts such as "me@x.com or 555-0100") is fully redacted.
 create or replace function kova_private.mask_email(e text)
 returns text language sql immutable set search_path = ''
 as $$ select case when e is null then null
-                  when position('@' in e) > 1 then left(e, 1) || '•••@' || split_part(e, '@', 2)
+                  when e ~ '^[^@[:space:]]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*$' then left(e, 1) || '•••@' || split_part(e, '@', 2)
                   else '•••' end $$;
 create or replace function kova_private.email_for(e text, pii boolean)
 returns text language sql immutable set search_path = ''
@@ -254,8 +280,8 @@ returns text language sql stable set search_path = ''
 as $$ select nullif(trim(nullif(current_setting('request.headers', true), '')::json ->> name), '') $$;
 
 -- Where the caller's IP comes from: exactly one header, set by the edge in front of the API, which a caller
--- cannot supply. kova_private.settings 'ip_header' names it (default cf-connecting-ip; also allowed:
--- x-real-ip, or 'none' for global ceilings only). No fallback to x-forwarded-for, whose first hop the caller
+-- cannot supply. kova_private.settings 'ip_header' names it (cf-connecting-ip, x-real-ip,
+-- or 'none', the default for global ceilings only). No fallback to x-forwarded-for, whose first hop the caller
 -- writes. Null when the configured header is absent. Off ('none') until the owner has checked, from outside,
 -- that the edge overwrites the header (docs/security-migration.md, "IP header"): until then signed-out
 -- callers are held only by the global ceilings.
@@ -313,18 +339,24 @@ as $$ begin
     perform public.admin_log('ip_header_set', 'setting', 'ip_header', jsonb_build_object('header', header));
 end $$;
 
--- Counts one hit for key in the current window. True while the count is within limit.
-create or replace function kova_private.take(p_key text, p_limit integer, p_window interval)
+-- Counts p_n hits for key in the current window. True while the count is within limit.
+create or replace function kova_private.take_n(p_key text, p_n integer, p_limit integer, p_window interval)
 returns boolean language plpgsql volatile security definer set search_path = ''
 as $$
-declare w timestamptz := date_bin(p_window, now(), timestamptz '2000-01-01 00:00:00+00'); n integer;
+declare w timestamptz := date_bin(p_window, now(), timestamptz '2000-01-01 00:00:00+00'); taken boolean;
 begin
-    insert into kova_private.rate_hits as r (key, window_start, hits) values (left(p_key, 200), w, 1)
-    on conflict (key, window_start) do update set hits = r.hits + 1
-    returning r.hits into n;
-    if random() < 0.005 then delete from kova_private.rate_hits where window_start < now() - interval '2 days'; end if;
-    return n <= p_limit;
+    if p_n <= 0 then return true; end if;
+    if p_n > p_limit then return false; end if;
+    insert into kova_private.rate_hits as r (key, window_start, hits) values (left(p_key, 200), w, p_n)
+    on conflict (key, window_start) do update set hits = r.hits + p_n
+      where r.hits <= p_limit - p_n;
+    taken := found;
+    if taken and random() < 0.005 then delete from kova_private.rate_hits where window_start < now() - interval '2 days'; end if;
+    return taken;
 end $$;
+create or replace function kova_private.take(p_key text, p_limit integer, p_window interval)
+returns boolean language sql volatile security definer set search_path = ''
+as $$ select kova_private.take_n(p_key, 1, p_limit, p_window) $$;
 
 -- Per-caller limit, then a global daily ceiling for the scope. silent: return false instead of raising.
 -- Raises SQLSTATE PT429, which PostgREST turns into HTTP 429.
@@ -335,10 +367,12 @@ declare k text := kova_private.client_key();
 begin
     if (k is not null and not kova_private.take(p_scope || ':' || k, p_limit, p_window))
        or not kova_private.take(p_scope || ':global', p_daily_global, interval '1 day') then
-        if p_silent then return false; end if;
         raise exception 'Too many requests, try again later' using errcode = 'PT429';
     end if;
     return true;
+exception when sqlstate 'PT429' then
+    if p_silent then return false; end if;
+    raise;
 end $$;
 
 -- True for calls made through the API with the anon or authenticated key (not the SQL editor or service role).
@@ -600,14 +634,15 @@ declare r record; h record; n integer;
 begin
     if not public.admin_can_write() then raise exception 'Editors only' using errcode = '42501'; end if;
     if decision not in ('remove', 'restore') then raise exception 'Decision is remove or restore' using errcode = '22023'; end if;
-    select * into r from kova_private.traffic_reports t where t.id = report;
+    -- Locked first: an author's account deletion that races this decision either finishes before (the report
+    -- is then found held, below) or waits until the decision is made.
+    select * into r from kova_private.traffic_reports t where t.id = report for update;
     if not found then
-        select * into h from kova_private.held_reports k where k.report_id = report;
+        delete from kova_private.held_reports k where k.report_id = report returning k.* into h;
         if not found then raise exception 'Report not found' using errcode = 'P0002'; end if;
         if decision <> 'remove' then
             raise exception 'This report was deleted before review and cannot be shown again; it can only be closed' using errcode = '22023';
         end if;
-        delete from kova_private.held_reports k where k.report_id = report;
         insert into public.admin_audit_log (actor, action, target_type, target_id, details)
         values (auth.uid(), 'report_flags_confirmed', 'report', report::text, jsonb_build_object('kind', h.kind, 'flags', h.flags, 'held', true));
         return;
@@ -724,14 +759,17 @@ as $$ begin
     perform kova_private.lock_screenshot(new.screenshot_path);
     -- Deleted or cleaned up meanwhile: keep the feedback, drop the dangling screenshot reference.
     if exists (select 1 from kova_private.screenshot_tombstones t where t.name = new.screenshot_path) then new.screenshot_path := null; return new; end if;
-    -- Only a screenshot that is actually stored, and only by the account that uploaded it (or, for a signed-out
-    -- upload, a signed-out sender), so nobody can claim someone else's pending upload by reusing its id, and no
-    -- row can point at a name that is not there (and so reserve it). Two signed-out senders both have a null
-    -- owner: binding an anonymous upload to the device that made it needs an upload credential the apps do not
-    -- send yet (docs/security-migration.md, "Screenshots").
-    if to_regclass('storage.objects') is not null and not exists (
-           select 1 from storage.objects o where o.bucket_id = 'feedback-screenshots' and o.name = new.screenshot_path
-              and o.owner is not distinct from new.user_id) then
+    -- Storage supplies the owner. A signed-out upload instead carries a digest of a one-use
+    -- secret, submitted separately with the feedback. The secret is never stored in either row.
+    if to_regclass('storage.objects') is null or not exists (
+        select 1 from storage.objects o where o.bucket_id = 'feedback-screenshots' and o.name = new.screenshot_path
+          and case when new.user_id is not null then o.owner = new.user_id
+                   else o.owner is null
+                    and kova_private.request_header('x-kova-screenshot-proof') ~ '^[0-9a-f]{32}$'
+                    and o.user_metadata->>'kova_feedback_proof' =
+                        encode(sha256(convert_to(kova_private.request_header('x-kova-screenshot-proof'), 'UTF8')), 'hex')
+              end
+    ) then
         new.screenshot_path := null;
     end if;
     return new;
@@ -813,18 +851,6 @@ begin
         return false;
     end if;
     if exists (select 1 from kova_private.screenshot_tombstones t where t.name = object_name) then return false; end if;
-    -- Quotas count objects already stored, not hits written here: Supabase Storage checks this policy in a
-    -- transaction it rolls back, so anything written now would not persist. Per account 10 an hour; for
-    -- everyone together 60 an hour and 300 a day (orphans are removed after a day). Signed-out uploads have
-    -- no per-caller quota here (see docs/security-migration.md); they are bounded by the global ones.
-    if auth.uid() is not null and (select count(*) from storage.objects o
-            where o.bucket_id = 'feedback-screenshots' and o.owner = auth.uid() and o.created_at > now() - interval '1 hour') >= 10 then
-        return false;
-    end if;
-    if (select count(*) from storage.objects o where o.bucket_id = 'feedback-screenshots' and o.created_at > now() - interval '1 hour') >= 60
-       or (select count(*) from storage.objects o where o.bucket_id = 'feedback-screenshots' and o.created_at > now() - interval '1 day') >= 300 then
-        return false;
-    end if;
     return true;
 end $$;
 create or replace function public.feedback_screenshot_deletable(object_name text)
@@ -835,12 +861,65 @@ create or replace function public.feedback_screenshot_referenced(object_name tex
 returns boolean language sql stable security definer set search_path = ''
 as $$ select exists (select 1 from public.feedback f where f.screenshot_path = object_name) $$;
 
+-- The Storage API probes RLS in a rolled-back transaction and writes the actual object later.
+-- Enforce at the object write too, where the quota record commits with the object. Keep the hit
+-- for a full day even if the screenshot is deleted before then.
+create table if not exists kova_private.screenshot_uploads (
+    object_id uuid primary key,
+    uploaded_at timestamptz not null,
+    owner_id uuid,
+    caller_key text
+);
+revoke all on kova_private.screenshot_uploads from public, anon, authenticated;
+create or replace function kova_private.guard_screenshot_upload()
+returns trigger language plpgsql volatile security definer set search_path = ''
+as $$
+declare uploaded timestamptz; caller text; hourly integer; daily integer; anonymous_hourly integer; personal integer;
+begin
+    perform kova_private.lock_screenshot(new.name);
+    if not public.feedback_screenshot_slot_open(new.name) then
+        raise exception 'Screenshot upload is closed' using errcode = '42501';
+    end if;
+    perform pg_advisory_xact_lock(hashtextextended('kova-screenshot-uploads', 0));
+    uploaded := clock_timestamp();
+    caller := case when new.owner is not null then 'u:' || new.owner::text
+                   when auth.uid() is null then kova_private.client_key() end;
+    delete from kova_private.screenshot_uploads u where u.uploaded_at <= uploaded - interval '1 day';
+    select count(*),
+           count(*) filter (where u.uploaded_at > uploaded - interval '1 hour'),
+           count(*) filter (where u.uploaded_at > uploaded - interval '1 hour' and u.owner_id is null),
+           count(*) filter (where u.uploaded_at > uploaded - interval '1 hour' and u.caller_key = caller)
+      into daily, hourly, anonymous_hourly, personal
+      from kova_private.screenshot_uploads u;
+    if daily >= 300 or hourly >= 60 or (new.owner is null and anonymous_hourly >= 30) or personal >= 10 then
+        raise exception 'Screenshot upload limit reached' using errcode = '42501';
+    end if;
+    insert into kova_private.screenshot_uploads (object_id, uploaded_at, owner_id, caller_key)
+    values (new.id, uploaded, new.owner, caller);
+    return new;
+end $$;
+
 do $$ begin
     if to_regclass('storage.buckets') is not null then
         update storage.buckets set public = false, file_size_limit = 5242880, allowed_mime_types = array['image/jpeg']
          where id = 'feedback-screenshots';
     end if;
     if to_regclass('storage.objects') is not null then
+        -- Count recent legacy uploads once. The object id makes reapplying safe.
+        insert into kova_private.screenshot_uploads (object_id, uploaded_at, owner_id, caller_key)
+        select o.id, o.created_at, o.owner, 'u:' || o.owner::text from storage.objects o
+         where o.bucket_id = 'feedback-screenshots' and o.created_at > clock_timestamp() - interval '1 day'
+        on conflict (object_id) do nothing;
+        execute 'drop trigger if exists kova_screenshot_upload on storage.objects';
+        execute $t$create trigger kova_screenshot_upload after insert on storage.objects
+                   for each row when (new.bucket_id = 'feedback-screenshots')
+                   execute function kova_private.guard_screenshot_upload()$t$;
+        -- Existing admin reads stay available for attached screenshots and for completed cleanup.
+        -- Pending object names and metadata are private even from Tower.
+        execute 'drop policy if exists "Kova screenshot visibility" on storage.objects';
+        execute $p$create policy "Kova screenshot visibility" on storage.objects as restrictive for select to authenticated
+                   using (bucket_id <> 'feedback-screenshots' or public.feedback_screenshot_referenced(name)
+                          or ((select public.admin_can_write()) and public.feedback_screenshot_deletable(name)))$p$;
         execute 'drop policy if exists "Anyone can upload feedback screenshots" on storage.objects';
         execute $p$create policy "Anyone can upload feedback screenshots" on storage.objects for insert to anon, authenticated
                    with check (bucket_id = 'feedback-screenshots' and public.feedback_screenshot_slot_open(name))$p$;
@@ -911,6 +990,18 @@ do $$ begin
         alter table public.push_subscriptions add constraint push_subscriptions_endpoint_host
             check (endpoint ~ '^https://(fcm\.googleapis\.com|([a-z0-9-]+\.)+push\.apple\.com|updates\.push\.services\.mozilla\.com|([a-z0-9-]+\.)+notify\.windows\.com)(:443)?/');
     end if;
+end $$;
+
+-- The service checks the current subscription, admin membership, ban and topic before each send.
+create or replace function public.push_recipient_now(subscription uuid, topic text default null)
+returns json language plpgsql stable security definer set search_path = ''
+as $$ begin
+    if auth.role() is distinct from 'service_role' then raise exception 'Service role only' using errcode = '42501'; end if;
+    return (select json_build_object('id', s.id, 'endpoint', s.endpoint, 'p256dh', s.p256dh, 'auth', s.auth)
+              from public.push_subscriptions s join public.admin_users a on a.user_id = s.user_id
+              join auth.users u on u.id = a.user_id
+             where s.id = subscription and (topic is null or topic = any(s.topics))
+               and (u.banned_until is null or u.banned_until <= now()));
 end $$;
 
 create table if not exists kova_private.push_throttle (
@@ -1056,6 +1147,13 @@ as $$ begin
         raise exception 'Only owners can act on another admin' using errcode = '42501'; end if;
     update auth.users set banned_until = until_at, updated_at = now() where id = target;
     if not found then raise exception 'User not found' using errcode = 'P0002'; end if;
+    -- Disabling signs the account out everywhere in the same transaction (admin access checks the ban too).
+    if until_at is not null and until_at > now() then
+        delete from auth.sessions s where s.user_id = target;
+        if to_regclass('public.push_subscriptions') is not null then
+            delete from public.push_subscriptions s where s.user_id = target;
+        end if;
+    end if;
     perform public.admin_log(case when until_at is null then 'user_enabled' else 'user_disabled' end, 'user', target::text,
         case when until_at is null then null else jsonb_build_object('until', until_at) end);
 end $$;
@@ -1082,6 +1180,7 @@ drop function if exists public.admin_grant(uuid);
 create or replace function public.admin_grant(target uuid, new_role text default 'viewer')
 returns void language plpgsql security definer set search_path = ''
 as $$ begin
+    perform pg_advisory_xact_lock(hashtextextended('kova-admin-mfa', 0));
     if not public.admin_is_owner() then raise exception 'Owners only' using errcode = '42501'; end if;
     if new_role not in ('owner', 'editor', 'viewer') then raise exception 'Unknown role' using errcode = '22023'; end if;
     if not exists (select 1 from auth.users where id = target) then raise exception 'User not found' using errcode = 'P0002'; end if;
@@ -1322,8 +1421,8 @@ as $$ declare pii boolean := public.admin_can_write(); begin
 end $$;
 
 drop function if exists public.admin_digest(timestamptz);
--- masked: render as a viewer would see it (the digest e-mail for viewers). The service role also gets
--- recipient_list, each opted-in admin with whether their copy may carry personal data.
+-- The mailer uses the masked service-role call: just aggregate statistics and recipient IDs.
+-- Only Tower's authenticated views return report details, with the caller's role checked there.
 create or replace function public.admin_digest(since timestamptz default now() - interval '24 hours', masked boolean default false)
 returns json language plpgsql stable security definer set search_path = ''
 as $$ declare pii boolean; svc boolean := auth.role() is not distinct from 'service_role'; begin
@@ -1332,25 +1431,84 @@ as $$ declare pii boolean; svc boolean := auth.role() is not distinct from 'serv
     return json_build_object(
         'since', since, 'until', now(),
         'signups', (select count(*) from auth.users where created_at >= since),
-        'signups_list', (select coalesce(json_agg(x), '[]'::json) from (select kova_private.email_for(email::text, pii) as email, created_at, raw_app_meta_data->>'provider' as provider from auth.users where created_at >= since order by created_at desc limit 20) x),
+        'signups_list', case when not svc then (select coalesce(json_agg(x), '[]'::json) from (select kova_private.email_for(email::text, pii) as email, created_at, raw_app_meta_data->>'provider' as provider from auth.users where created_at >= since order by created_at desc limit 20) x) end,
         'active_users', (select count(*) from auth.users where last_sign_in_at >= since),
         'total_users', (select count(*) from auth.users),
         'reports', (select count(*) from kova_private.traffic_reports where created_at >= since),
         'reports_by_kind', (select coalesce(json_object_agg(kind, n), '{}'::json) from (select kind, count(*) n from kova_private.traffic_reports where created_at >= since group by kind) x),
         'feedback', (select count(*) from public.feedback where created_at >= since),
         'feedback_new_total', (select count(*) from public.feedback where status = 'new'),
-        'feedback_list', (select coalesce(json_agg(x), '[]'::json) from (select id, kind, left(message, 280) as message,
+        'feedback_list', case when not svc then (select coalesce(json_agg(x), '[]'::json) from (select id, kind, left(message, 280) as message,
                               case when pii then contact when contact is null then null when contact like '%@%' then kova_private.mask_email(contact) else '•••' end as contact, created_at
-                              from public.feedback where created_at >= since order by created_at desc limit 20) x),
+                              from public.feedback where created_at >= since order by created_at desc limit 20) x) end,
         'admin_actions', (select count(*) from public.admin_audit_log where at >= since),
-        'recipients', (select coalesce(json_agg(kova_private.email_for(u.email::text, pii)), '[]'::json) from public.admin_users a join auth.users u on u.id = a.user_id where a.digest and u.email is not null),
-        'recipient_list', case when svc and not masked then (select coalesce(json_agg(json_build_object('user_id', a.user_id, 'email', u.email, 'pii', a.role in ('owner', 'editor'))), '[]'::json)
-                                               from public.admin_users a join auth.users u on u.id = a.user_id where a.digest and u.email is not null) end);
+        'recipients', case when not svc then (select coalesce(json_agg(kova_private.email_for(u.email::text, pii)), '[]'::json)
+                         from public.admin_users a join auth.users u on u.id = a.user_id where a.digest and u.email is not null) end,
+        'recipient_list', case when svc then (select coalesce(json_agg(json_build_object('user_id', a.user_id)), '[]'::json)
+                              from public.admin_users a join auth.users u on u.id = a.user_id
+                             where a.digest and u.email is not null and u.email_confirmed_at is not null
+                               and (u.banned_until is null or u.banned_until <= now())) end);
+end $$;
+
+-- Resolve the current confirmed address of a still-eligible recipient immediately before mail dispatch.
+create or replace function public.digest_recipient_now(target uuid)
+returns json language plpgsql stable security definer set search_path = ''
+as $$ begin
+    if auth.role() is distinct from 'service_role' then raise exception 'Service role only' using errcode = '42501'; end if;
+    return (select json_build_object('email', u.email)
+              from public.admin_users a join auth.users u on u.id = a.user_id
+             where a.user_id = target and a.digest and u.email is not null and u.email_confirmed_at is not null
+               and (u.banned_until is null or u.banned_until <= now()));
+end $$;
+
+-- Clearing an error group goes through an audited, editors-only function (0023's, by the exact report ids
+-- Tower showed). Databases without 0022/0023 get the same function here, so Tower never needs a direct delete
+-- on client_errors (which section 9 revokes).
+do $$ begin
+    if to_regclass('public.client_errors') is not null and to_regprocedure('public.admin_clear_error_group(text, text, bigint[])') is null then
+        execute $fn$
+        create function public.admin_clear_error_group(app text, message text, ids bigint[])
+        returns integer language plpgsql security definer set search_path = ''
+        as $body$
+        declare n integer;
+        begin
+            if not public.admin_can_write() then raise exception 'Editors only' using errcode = '42501'; end if;
+            if ids is null or cardinality(ids) = 0 then return 0; end if;
+            if cardinality(ids) > 20000 then raise exception 'Too many reports in one clear (%); narrow the window', cardinality(ids) using errcode = '22023'; end if;
+            delete from public.client_errors e
+             where e.id = any(admin_clear_error_group.ids)
+               and e.app is not distinct from admin_clear_error_group.app
+               and left(e.message, 300) is not distinct from admin_clear_error_group.message;
+            get diagnostics n = row_count;
+            insert into public.admin_audit_log (actor, action, target_type, target_id, details)
+            values (auth.uid(), 'client_errors_cleared', 'client_error', left(coalesce(admin_clear_error_group.app, '?') || ':' || coalesce(admin_clear_error_group.message, ''), 200),
+                    jsonb_build_object('count', n, 'requested', cardinality(admin_clear_error_group.ids)));
+            return n;
+        end $body$
+        $fn$;
+    end if;
 end $$;
 
 -- ===========================================================================================
 -- 8. App-facing functions: bounded inputs, rate limits, pinned search_path
 -- ===========================================================================================
+-- All of an analytics request's counters commit together. A rejected request cannot allocate
+-- rate rows, including new per-caller keys after the shared allowance has been exhausted.
+create or replace function kova_private.admit_analytics(scope text, install uuid, daily_limit integer, cells integer default 0)
+returns boolean language plpgsql volatile security definer set search_path = ''
+as $$
+declare caller text := kova_private.client_key();
+begin
+    if (caller is not null and not kova_private.take(scope || ':' || caller, 60, interval '1 hour'))
+       or (install is not null and not kova_private.take(scope || ':install:' || install::text, 30, interval '1 hour'))
+       or not kova_private.take(scope || ':global', daily_limit, interval '1 day')
+       or not kova_private.take_n(scope || ':cells:global', cells, 5000000, interval '1 day') then
+        raise exception 'Analytics allowance reached' using errcode = 'PT429';
+    end if;
+    return true;
+exception when sqlstate 'PT429' then return false;
+end $$;
+
 -- Check-ins. Never moves an install that belongs to one account onto another; rate limited (silently).
 create or replace function public.report_client(install_id uuid, platform text, app_version text, build text default null,
                                                 os_version text default null, channel text default null, config_keys text[] default null)
@@ -1358,17 +1516,14 @@ returns void language plpgsql security definer set search_path = ''
 as $$
 #variable_conflict use_column
 declare ch text := case when lower(report_client.channel) in ('production', 'beta', 'test', 'dev') then lower(report_client.channel) else 'production' end;
-        keys text[]; uid uuid := auth.uid(); bound uuid;
+        keys text[]; uid uuid := auth.uid(); bound uuid; known uuid;
 begin
     if report_client.install_id is null then raise exception 'install_id is required' using errcode = '22023'; end if;
     if report_client.platform is null or report_client.platform not in ('ios', 'android', 'web') then raise exception 'Unknown platform' using errcode = '22023'; end if;
     if report_client.app_version is null or char_length(trim(report_client.app_version)) = 0 then raise exception 'app_version is required' using errcode = '22023'; end if;
-    -- The caller's own limit and the global ceiling first: only an admitted call may add a per-install counter,
-    -- so rejected calls with made-up install ids write nothing new.
-    if not kova_private.enforce('client', 60, interval '1 hour', 500000, true) then return; end if;
-    if not kova_private.take('client:install:' || report_client.install_id::text, 30, interval '1 hour') then return; end if;
-    select c.user_id into bound from public.app_clients c where c.install_id = report_client.install_id;
+    select c.install_id, c.user_id into known, bound from public.app_clients c where c.install_id = report_client.install_id;
     if bound is not null and uid is not null and bound <> uid then return; end if;
+    if not kova_private.admit_analytics('client', known, 500000) then return; end if;
     if report_client.config_keys is not null then
         select array_agg(distinct left(k, 64)) into keys from (select unnest(report_client.config_keys[1:64]) k) x where k ~ '^[a-z0-9_.]+$';
         keys := coalesce(keys, '{}');
@@ -1382,7 +1537,9 @@ begin
                            when public.app_clients.platform = excluded.platform and public.app_clients.app_version is not distinct from excluded.app_version
                                 and public.app_clients.build is not distinct from excluded.build then public.app_clients.config_keys
                            else null end,
-        user_id = coalesce(public.app_clients.user_id, excluded.user_id), last_seen = now();
+        user_id = coalesce(public.app_clients.user_id, excluded.user_id), last_seen = now()
+      where public.app_clients.user_id is null or uid is null or public.app_clients.user_id = uid;
+    if not found then return; end if;
     if public.client_counted(report_client.platform, left(report_client.app_version, 32), left(report_client.build, 32), ch) then
         insert into public.app_client_days (day, platform, install_id, user_id)
         values ((now() at time zone 'utc')::date, report_client.platform, report_client.install_id, uid)
@@ -1397,13 +1554,13 @@ create or replace function public.report_coverage(install_id uuid, platform text
 returns void language plpgsql security definer set search_path = ''
 as $$
 #variable_conflict use_column
-declare c jsonb; m real; lat numeric; lon numeric; budget real := 1000; today date := (now() at time zone 'utc')::date; held integer; reg text;
+declare c jsonb; m real; lat numeric; lon numeric; budget real := 1000; today date := (now() at time zone 'utc')::date; held integer; reg text; known uuid;
 begin
     if report_coverage.install_id is null then raise exception 'install_id is required' using errcode = '22023'; end if;
     if report_coverage.platform is null or report_coverage.platform not in ('ios', 'android', 'web') then raise exception 'Unknown platform' using errcode = '22023'; end if;
     if cells is null or jsonb_typeof(cells) <> 'array' or jsonb_array_length(cells) > 100 then raise exception 'cells must be an array of at most 100' using errcode = '22023'; end if;
-    if not kova_private.enforce('coverage', 60, interval '1 hour', 200000, true) then return; end if;
-    if not kova_private.take('coverage:install:' || report_coverage.install_id::text, 30, interval '1 hour') then return; end if;
+    select x.install_id into known from public.app_clients x where x.install_id = report_coverage.install_id;
+    if not kova_private.admit_analytics('coverage', known, 200000, jsonb_array_length(cells)) then return; end if;
     select count(*) into held from public.coverage_cells t
      where t.day = today and t.platform = report_coverage.platform and t.install_id = report_coverage.install_id;
     for c in select * from jsonb_array_elements(cells) loop

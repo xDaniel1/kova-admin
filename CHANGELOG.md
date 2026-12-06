@@ -17,10 +17,12 @@ Deploy this Tower before applying database migration 0027 (see `docs/security-mi
   - Per-address limits for signed-out apps start off; the owner turns them on in System → Security after checking the header.
   - The audit log is written only by the database. Two-factor can be required behind an owner switch.
   - Every `SECURITY DEFINER` function pins its `search_path`.
+  - Requiring two-factor checks explicit owner approvals and the factor recorded on each live session. Disabling an admin revokes their sessions and push subscriptions. Rejected analytics requests leave their counters unchanged, and coverage has a shared cell budget.
+  - Screenshot uploads enforce rolling quotas at commit, including a separate signed-out budget. Pending uploads are private. Signed-out feedback uses a one-use proof to attach its screenshot. The iOS fallback keeps feedback text when Storage refuses the upload.
   - Review round 3: deleting an account needs a session that still exists. With two-factor required, an authenticator counts only once an owner approves it; requiring two-factor is refused until every admin has enrolled, and owners approve or remove authenticators on the Admins page. Check-ins and coverage over their caller limit no longer write rate counters. A report hidden while its author deletes it stays hidden (checked in the delete itself, with a two-session test). A hidden report whose author deletes their account leaves an anonymous record for review. The moderation queue lists everything waiting, oldest first, paged. Purging old reports skips hidden ones. A screenshot is attached only if it is stored.
 - Edge Functions:
-  - `tower-push` sends only to current admins' devices on known push services, and its test send respects two-factor.
-  - `tower-digest` sends each admin their own copy; viewers' copies are masked.
+  - `tower-push` sends only to current admins' devices on known push services, uses zero TTL, and re-checks the subscription before sending. Test sends respect two-factor.
+  - `tower-digest` sends aggregate activity counts to each currently eligible admin's confirmed email. Feedback and sign-up details stay in Tower.
   - Secrets come from Vault and are compared in constant time.
 
 - Fixed a stored cross-site scripting hole: table rows put a feed URL or venue short name into the page unescaped, so an editor could run script in an owner's session. Row ids are now escaped, every `raw()` takes literals only, and `scripts/lint-html.mjs` (run in CI) fails the build on unsafe markup.

@@ -116,6 +116,8 @@ for (const role of ['owner', 'viewer']) {
 }
 // Admins: owners approve or remove other admins' authenticators; viewers see the state only.
 {
+  const realUser = state.user;
+  state.user = { ...realUser, id: 'someone-else' };
   const { el } = await render('admins', 'default', [], 'owner');
   ok(el.querySelector('[data-approve="f1"]') && el.querySelector('[data-reject="f1"]'), 'owners can approve or remove an unapproved authenticator');
   ok(/Waiting for approval/.test(el.textContent), 'an unapproved authenticator is marked');
@@ -123,6 +125,11 @@ for (const role of ['owner', 'viewer']) {
   const v = await render('admins', 'default', [], 'viewer');
   ok(!v.el.querySelector('[data-approve]') && !v.el.querySelector('[data-reject]'), 'viewers get no authenticator controls');
   v.el.remove();
+  state.user = { ...realUser, id: '00000000-0000-0000-0000-0000000000b1' };
+  const own = await render('admins', 'default', [], 'owner');
+  ok(own.el.querySelector('[data-approve="f1"][data-mine="1"]') && !own.el.querySelector('[data-reject="f1"]'), 'an owner can approve their own authenticator but removes it in System, not here');
+  own.el.remove();
+  state.user = realUser;
 }
 // Profile actions that are owner-only carry the owner-only class (hidden by CSS for everyone else).
 {

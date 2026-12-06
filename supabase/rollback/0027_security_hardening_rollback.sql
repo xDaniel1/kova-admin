@@ -122,6 +122,8 @@ alter table public.feedback drop constraint if exists feedback_screenshot_path_b
 grant select on public.feedback to authenticated;  -- every column again, contact included ("Admins read" decides)
 do $$ begin
     if to_regclass('storage.objects') is not null then
+        execute 'drop trigger if exists kova_screenshot_upload on storage.objects';
+        execute 'drop policy if exists "Kova screenshot visibility" on storage.objects';
         execute 'drop policy if exists "Anyone can upload feedback screenshots" on storage.objects';
         execute $p$create policy "Anyone can upload feedback screenshots" on storage.objects for insert to anon, authenticated
                    with check (bucket_id = 'feedback-screenshots')$p$;

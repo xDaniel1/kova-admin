@@ -74,7 +74,7 @@ async function renderSecurity(ctx) {
       ${enrolled ? html`<button type="button" class="sm ghost" data-mfa-remove>Remove two-factor</button>` : html`<button type="button" class="sm" data-mfa-enrol>Set up two-factor</button>`}
       ${known ? html`<button type="button" class="sm owner-only" data-mfa-require="${required ? 'off' : 'on'}">${required ? 'Stop requiring two-factor' : 'Require two-factor for every admin'}</button>` : ''}
     </div>
-    <p class="muted small owner-only" style="margin:10px 0 0">Every admin must set up two-factor before it can be required. Then each admin enters a code before Tower opens, and any authenticator added later (a new admin, a new phone) waits for an owner to approve it on the Admins page. Turn it on from a session where you entered your own code.</p>`;
+    <p class="muted small owner-only" style="margin:10px 0 0">Before two-factor can be required, every admin sets it up and an owner approves each authenticator on the Admins page (your own one from a session where you entered a code from it). Turning it on approves nothing by itself. Then each admin enters a code before Tower opens, and any authenticator added later (a new admin, a new phone) waits for an owner's approval.</p>`;
   const again = () => { if (ctx.alive()) renderSecurity(ctx); };
   const ipForm = body.querySelector('[data-ip-form]');
   if (ipForm) ipForm.onsubmit = async ev => {

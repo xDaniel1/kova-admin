@@ -21,14 +21,10 @@ to undo it.
 4. Deploy the `tower-push` and `tower-digest` Edge Functions from this branch.
 5. Do the owner steps in "After applying".
 
-The apps need no release for the rules themselves: every rule below matches what current builds already
-send, and current iOS builds already follow the screenshot name rule. **One rollout dependency:** the new
-screenshot upload quotas (10 an hour per account, 60 in any rolling hour and 300 in any rolling 24 hours
-overall) make Storage refuse uploads that used to succeed. Current iOS builds stop before filing the
-feedback when an upload is refused, retry it, and drop the whole report after eight failures (see
-"Trade-offs"). Ship the iOS build that files the text without the screenshot on a Storage 403 before 0027
-reaches production, or accept that a quota flood can cost whole feedback reports from older builds until
-then. Android and web do not upload screenshots.
+Release the iOS build with text-only fallback before applying 0027. Older iOS builds can drop the whole
+feedback report after eight retries when Storage refuses the screenshot. Updated iOS also sends proof
+of ownership for signed-out attachments. Older clients with a successful signed-out upload can still
+submit feedback text. Android and web do not upload screenshots.
 
 ## Before applying: what to dump from live
 
@@ -82,14 +78,21 @@ select id, user_id, split_part(endpoint, '/', 3) as host from public.push_subscr
     or not exists (select 1 from public.admin_users a where a.user_id = s.user_id);
 ```
 
-Two more checks. The first returns one row; the second lists admins (no rows is fine):
+Check the Auth and Storage schema permissions before applying. The last query lists admins who still need to enrol:
 
 ```sql
 -- The two-factor approval functions read and delete Supabase Auth's factors and sessions as postgres.
--- All three must be true; if not, stop and ask Supabase support before applying.
+-- These privileges are required for the functions and the Storage trigger.
 select has_table_privilege('postgres', 'auth.mfa_factors', 'select') as factors_read,
        has_table_privilege('postgres', 'auth.mfa_factors', 'delete') as factors_delete,
-       has_table_privilege('postgres', 'auth.sessions', 'delete') as sessions_delete;
+       has_table_privilege('postgres', 'auth.sessions', 'select,delete') as sessions_access,
+       has_table_privilege('postgres', 'storage.objects', 'select,trigger') as storage_access;
+select table_schema, table_name, column_name
+  from information_schema.columns
+ where (table_schema, table_name, column_name) in (
+    ('auth', 'sessions', 'factor_id'), ('auth', 'sessions', 'aal'),
+    ('storage', 'objects', 'owner'), ('storage', 'objects', 'user_metadata')
+ );
 -- Admins without a verified authenticator: each must enrol before two-factor can be required.
 select a.user_id, a.role from public.admin_users a
  where not exists (select 1 from auth.mfa_factors f where f.user_id = a.user_id and f.status = 'verified');
@@ -165,11 +168,11 @@ burst of new flags could push older hidden reports out of view.
     in Tower (System → Security, `admin_set_ip_header`). `x-forwarded-for` is never used: its first hop is written by the caller.
     The salt is `kova_private.settings.rate_salt`, generated on first apply.
   - Signed out with the header absent: only the global ceiling applies, so signed-out apps never share one bucket.
-- Screenshot quotas are not hits in `rate_hits`: Supabase Storage checks the upload policy in a
-  transaction it rolls back, so anything the policy wrote would vanish. They count objects already in the
-  bucket instead (`storage.objects.owner` per account, everything for the global ones). Signed-out uploads
-  have no per-IP quota for that reason; a signed upload URL issued by an Edge Function would add one, but
-  needs an app release.
+- Screenshot quotas record completed uploads in `kova_private.screenshot_uploads`. The Storage object
+  trigger serializes admissions, and the quota record commits with the object. Deleting an object
+  keeps its quota charge for 24 hours. Limits roll continuously: 10/hour per account or trusted
+  address where Storage supplies it, 30/hour shared across signed-out uploads, and 60/hour and
+  300/24h across everyone. Storage may begin receiving the file before the final admission check.
 - Over the limit, the call is refused with SQLSTATE `PT429`, which PostgREST returns as HTTP 429. The
   silent variants instead drop the row or skip the call.
 
@@ -211,14 +214,12 @@ user_agent, user_id)`.
 - `feedback.contact` cannot be selected directly. Tower reads it through `admin_feedback_contacts(ids)`:
   full for editors and owners, masked for viewers.
 - Tower can update only `status` and `admin_note` on a feedback row (column grant).
-- Trigger `feedback_screenshot_bind`: only a stored object can be attached, and only by the account that
-  uploaded it (`storage.objects.owner`), or for a signed-out upload by a signed-out sender; any other row
-  keeps its text and gets `screenshot_path = null`. Two signed-out senders cannot be told apart (both have a
-  null owner), so someone who learns a pending anonymous upload's UUID could attach it to their own
-  feedback. Closing that needs an upload credential tied to the submission (an Edge Function that issues a
-  signed upload URL together with a submission token), which needs an app release. When a row is filed, or its `id` or `screenshot_path` changes,
-  `screenshot_path` must be null or `lower(id) || '.jpg'` (23514). Older rows with other names can still be
-  triaged. (Round 1 used a `NOT VALID` check, which Postgres re-checks on every update; it is dropped.)
+- Trigger `feedback_screenshot_bind` requires a stored object with the matching name. Signed-in
+  feedback can attach only an object its account uploaded. A signed-out sender supplies the raw
+  one-use proof on feedback creation, and the database checks it against the object's stored hash.
+  Missing, unowned and unverified objects are dropped from the attachment field while the text stays.
+  Older feedback rows with legacy names remain triageable.
+- Tower can read only attachments already linked to feedback, plus tombstoned objects during cleanup.
 - Tombstones (`kova_private.screenshot_tombstones`): `admin_delete_feedback` and the orphan listing record the
   names they let go. A tombstoned name cannot be uploaded again, and binding one sets `screenshot_path` to
   null (the feedback is kept). Binding and tombstoning take the same per-name advisory lock, so a late retry
@@ -243,16 +244,14 @@ user_agent, user_id)`.
 - `endpoint` must be `https://` on `fcm.googleapis.com`, `*.push.apple.com`,
   `updates.push.services.mozilla.com` or `*.notify.windows.com` (optional `:443`). Other rows are deleted
   first. `tower-push` enforces the same list before sending.
-- At most one push per event type per minute. Events inside the minute are counted into the next push
-  ("3 new since the last notification").
-- The text is generic: "New feedback" / "New Kova account" and "Open Tower to review.". No message
-  content or e-mail domain goes to a push service. `tower-push` builds the text itself.
+- At most one push per event type per minute. The device sees a generic Tower reminder. Event
+  details stay behind Tower sign-in.
 - The shared secret is read from Vault (`tower_push_secret`), falling back to `kova_private.settings.push_secret`.
 - `tower-push` and `tower-digest` compare secrets in constant time.
-- `tower-push` sends only to devices whose owner is still in `admin_users` (inner join), and re-reads each
-  device right before sending, so access revoked meanwhile (which deletes the device) stops the send.
-- A test push from Tower is authorised by calling `is_admin()` with the caller's own token, so the
-  two-factor rule applies.
+- At dispatch, `tower-push` re-reads the endpoint, keys, subscription topic and admin eligibility.
+  TTL 0 asks the provider to drop alerts for offline devices. Test pushes re-check the caller's
+  current Tower access, including MFA. Dead-subscription cleanup matches the endpoint and keys so
+  a newer subscription is kept.
 
 ### 7. Roles
 
@@ -269,10 +268,9 @@ user_agent, user_id)`.
 - `delete_my_account()` needs a live session (the token's `session_id` still in `auth.sessions`), for every
   account: a token from a session that was signed out cannot delete the account before it expires. By a
   listed admin it also needs the two-factor rule (section 8).
-- The digest e-mail goes to each recipient separately, and each recipient's role and opt-in are read again
-  just before their message is sent. Owners and editors get the full digest; viewers get
-  `admin_digest(masked => true)`, with masked addresses and contacts. Only the service role gets
-  `recipient_list`.
+- The digest e-mails aggregate counts to each opted-in admin separately. The job resolves the
+  recipient's current confirmed email and checks their eligibility immediately before dispatch.
+  Feedback text, contact details and individual sign-ups remain in Tower.
 - `admin_speed_limit_counties(true)` (forced recompute) needs editor; reading the cache stays open to all admins.
 - `admin_purge_reports` needs editor.
 - Viewers:
@@ -396,7 +394,7 @@ Removed: `remove_heavily_flagged_report()`.
 
 ## Client contract
 
-For iOS, Android and web. Current builds already comply.
+For iOS, Android and web. See the rollout order for screenshot support.
 
 **Traffic reports.**
 - Insert while signed in, with `user_id` = the user (or omitted). `id` and `created_at` are server-made;
@@ -424,10 +422,13 @@ For iOS, Android and web. Current builds already comply.
   iOS uses `"\(report.id.uuidString.lowercased()).jpg"`.
 - Content must be JPEG, ≤ 5 MB.
 - Upload *before* inserting the feedback row, with the same id.
-- A 409 duplicate means the object is already there; treat it as uploaded.
-- A 403 means the name is not allowed, the slot is closed, or the caller is over the upload limit.
-  Send the feedback without the screenshot rather than retrying.
-- Set `screenshot_path` to exactly that name, or leave it null.
+- A duplicate returns 409 or Storage's 400 “already exists” response. Treat it as an upload retry.
+- On a policy, size or quota refusal, file the text without a screenshot. Retry transient network
+  or service failures normally.
+- For a signed-out upload, generate 32 lowercase hex characters from a random UUID and keep them
+  across retries. Set Storage user metadata `kova_feedback_proof` to the lowercase SHA-256 hex digest
+  of that string, and set `X-Kova-Screenshot-Proof` on the feedback POST to the original string.
+  Supply `screenshot_path` only after upload or duplicate success.
 
 **client_errors.**
 - Columns `(app, message, stack, url, user_agent, user_id)` only, within the limits above.
@@ -474,10 +475,11 @@ its own clock.
 4. **MFA.**
    - Turn on TOTP in Supabase (Authentication → Multi-Factor). It is on by default on current projects.
    - Each admin enrols in Tower (System → Security). Revoke admins who will not.
-   - On the Admins page, check every admin's authenticators (name and date) with them, outside Tower.
-     Remove any nobody recognises: requiring two-factor approves every authenticator that exists then.
-   - Then an owner, signed in with a code, turns on "Require two-factor for every admin". The SQL
-     equivalent is `admin_set_require_mfa(true)`; it refuses while any admin has not enrolled.
+   - An owner signs in with their authenticator and approves that factor on the Admins page. Verify each
+     admin's authenticators (name and date) with them out of band, approve each verified factor
+     individually, and remove factors they do not recognise.
+   - An owner using an approved factor turns on "Require two-factor for every admin". The switch
+     checks existing approvals and refuses if any admin lacks an approved factor or has unapproved factors.
    - From then on, approve new authenticators on the Admins page only after the admin confirms them to you
      out of band.
 5. **Magic links.**
@@ -487,9 +489,10 @@ its own clock.
      iPhone home-screen app signs in with Google, or with the 6-digit code: make sure the Magic Link e-mail
      template shows `{{ .Token }}` (Authentication → Emails → Magic Link).
    - Keep `https://tower.kovamaps.com/**` in the redirect allow list.
-6. **Framing.** Tower breaks out of frames in script (GitHub Pages cannot send headers, and a meta CSP
-   ignores `frame-ancestors`). If Tower is ever served through Cloudflare or another proxy, add the header
-   `Content-Security-Policy: frame-ancestors 'none'` there.
+6. **Framing.** Configure the Tower hostname's reverse proxy or hosting service to send
+   `Content-Security-Policy: frame-ancestors 'none'` as a response header. Test that it is present on
+   the production hostname and on every origin that can serve the Tower app. GitHub Pages supports
+   only the script fallback, so use a header-capable host if the Pages origin stays reachable.
 7. **Edge Functions.** Deploy `tower-push` and `tower-digest` from this branch. The first digest run
    removes orphaned screenshots older than a day.
 
@@ -502,16 +505,10 @@ its own clock.
   install's random UUID, and it cannot change the binding.
 - The remaining `NOT VALID` checks (report sanity, sync size caps) hold new and updated rows only; old rows
   are left as they are.
-- Screenshot quotas are checked against objects already stored. Uploads running at the same moment can
-  each pass the same count, so a burst can overshoot a quota by the number of parallel uploads, and
-  signed-out uploads share the global quota (60 an hour, 300 a day). A flood can therefore block screenshots
-  for everyone for up to a day. The real fix is an Edge Function that reserves quota and hands out a signed
-  upload URL; that needs an app release on iOS, Android and web.
-- When a screenshot upload is refused (quota, a reused name), current iOS builds stop before inserting the
-  feedback and retry it; after eight failures the report is dropped. The fix is an iOS change (send the text
-  without the screenshot on a 403 from Storage), and it is a rollout dependency: see "Order of deployment".
-- Push and digest re-check access just before each send. Access revoked in the milliseconds between that
-  check and the outbound request can still let one notification or e-mail through.
+- The commit trigger limits stored uploads. An in-flight request can still use ingress bandwidth,
+  and signed-out uploads with no trusted address share their hourly pool.
+- Push and digest re-check access just before dispatch. A provider request already in flight can
+  complete after revocation. Push is a generic reminder and digest contains aggregate counts.
 - Tower's frame protection is a script (GitHub Pages cannot send `frame-ancestors`). See owner step 6.
 
 ## Tests

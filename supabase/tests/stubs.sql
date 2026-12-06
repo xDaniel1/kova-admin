@@ -28,7 +28,9 @@ create table auth.users (
     last_sign_in_at timestamptz, banned_until timestamptz, email_confirmed_at timestamptz,
     raw_user_meta_data jsonb default '{}', raw_app_meta_data jsonb default '{}'
 );
-create table auth.sessions (id uuid primary key default gen_random_uuid(), user_id uuid references auth.users (id) on delete cascade);
+-- aal and factor_id as Supabase Auth keeps them (aal is the enum auth.aal_level there; text compares the same).
+create table auth.sessions (id uuid primary key default gen_random_uuid(), user_id uuid references auth.users (id) on delete cascade,
+                            aal text default 'aal1', factor_id uuid);
 -- Real Supabase types factor_type/status as enums (auth.factor_type, auth.factor_status); text compares the same.
 create table auth.mfa_factors (id uuid primary key default gen_random_uuid(), user_id uuid not null references auth.users (id) on delete cascade,
                                friendly_name text, factor_type text not null default 'totp', status text not null default 'unverified',
@@ -39,7 +41,7 @@ create table auth.identities (id uuid primary key default gen_random_uuid(), use
 create table storage.buckets (id text primary key, name text, public boolean default false, file_size_limit bigint, allowed_mime_types text[]);
 create table storage.objects (
     id uuid primary key default gen_random_uuid(), bucket_id text references storage.buckets (id), name text,
-    owner uuid, created_at timestamptz default now(), metadata jsonb, unique (bucket_id, name)
+    owner uuid, created_at timestamptz default now(), metadata jsonb, user_metadata jsonb, unique (bucket_id, name)
 );
 alter table storage.objects enable row level security;
 grant select, insert, update, delete on storage.objects to anon, authenticated, service_role;

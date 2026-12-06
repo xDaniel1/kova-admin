@@ -44,12 +44,27 @@ try {
                      'https://user:pw@fcm.googleapis.com/x', 'https://169.254.169.254/latest', 'not a url', '']) {
     await check(`refused endpoint ${JSON.stringify(bad)}`, async () => assert.equal(pushEndpointAllowed(bad), false));
   }
-  await check('push text is fixed', async () => assert.deepEqual(eventMessage('feedback', 'Secret: my password is hunter2', 'https://evil.example/'),
-    { title: 'New feedback', body: 'Open Tower to review.', url: '/' }));
-  await check('push keeps the count and a Tower path', async () => assert.deepEqual(eventMessage('signups', '3 new since the last notification. Open Tower to review.', '/#/users'),
-    { title: 'New Kova account', body: '3 new since the last notification. Open Tower to review.', url: '/#/users' }));
-  await check('push refuses script-ish paths', async () => assert.equal(eventMessage('feedback', null, '/#/x"><script>').url, '/'));
-  await check('push refuses protocol-relative paths', async () => assert.equal(eventMessage('feedback', null, '//evil.example/#/').url, '/'));
+  await check('push notification carries no event data', async () => assert.deepEqual(eventMessage(),
+    { title: 'Kova Tower', body: 'Open Tower to review.', url: '/' }));
+  const { PUSH_TTL } = await load('tower-push', ['PUSH_TTL']);
+  await check('push messages are not held for offline devices (TTL 0)', async () => assert.equal(PUSH_TTL, 0));
+  const pushSrc = readFileSync(join(root, 'supabase/functions/tower-push/index.ts'), 'utf8');
+  await check('push sends to the endpoint and keys re-read at dispatch', async () => assert.match(pushSrc, /sendNotification\(\{ endpoint: now\.endpoint, keys: \{ p256dh: now\.p256dh, auth: now\.auth \} \}/));
+  const { recipientEmail, render } = await load('tower-digest', ['recipientEmail', 'render']);
+  await check('digest: no longer a recipient, nothing sent', async () => assert.equal(recipientEmail(null), null));
+  await check('digest: use the address read at dispatch', async () => assert.equal(recipientEmail({ email: 'new@kova.test' }), 'new@kova.test'));
+  await check('digest: malformed addresses are skipped', async () => assert.equal(recipientEmail({ email: 'a@b.com, c@d.com' }), null));
+  await check('digest renders only aggregates, even if service data includes private fields', async () => {
+    const message = render({
+      signups: 1, feedback: 2, reports: 3, total_users: 4, active_users: 5, feedback_new_total: 2,
+      admin_actions: 6, reports_by_kind: { Hazard: 3 }, signups_list: [{ email: 'private@kova.test' }],
+      feedback_list: [{ message: 'private feedback', contact: 'private contact' }],
+    });
+    assert.doesNotMatch(JSON.stringify(message), /private/);
+    assert.match(message.html, /1 sign-up|New sign-ups/);
+  });
+  const digestSrc = readFileSync(join(root, 'supabase/functions/tower-digest/index.ts'), 'utf8');
+  await check('digest sends to the current address', async () => assert.match(digestSrc, /to: \[to\]/));
   console.log(`\n${passed} edge helper checks passed`);
 } finally {
   rmSync(dir, { recursive: true, force: true });
