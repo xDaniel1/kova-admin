@@ -8,7 +8,7 @@
 //          address that owns the Resend account until kovamaps.com is verified there).
 // Schedule: supabase/digest-cron.sql (the job reads DIGEST_SECRET from Vault, secret name digest_secret).
 // Each run also removes feedback screenshots no feedback row points at (storage_orphan_screenshots, 0027).
-import { createClient } from "jsr:@supabase/supabase-js@2";
+import { createClient } from "jsr:@supabase/supabase-js@2.49.1";
 
 type Digest = {
   since: string; until: string; signups: number; active_users: number; total_users: number;

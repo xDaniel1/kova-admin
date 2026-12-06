@@ -17,7 +17,8 @@
 --   the push throttle and generic push text, push_subscriptions tied to admin_users, the digest job reading
 --   its secret from Vault, admin_delete_feedback / admin_feedback_contacts / admin_resolve_flagged_report,
 --   the rate_hits table, the hidden_at columns, held_reports, the authenticator approvals (unused while
---   two-factor is not required), and revoked TRUNCATE/unused write grants.
+--   two-factor is not required), feedback deletes only through admin_delete_feedback (no REST delete),
+--   push_test_allowed, and revoked TRUNCATE/unused write grants.
 -- Rerunnable. Re-apply 0027 afterwards with supabase/migrations/0027_security_hardening.sql.
 begin;
 
@@ -134,6 +135,8 @@ do $$ begin
                    using (bucket_id = 'feedback-screenshots' and (select public.is_admin()))$p$;
     end if;
 end $$;
+-- No policy or trigger uses the Storage policy helpers any more.
+drop schema if exists kova_policy cascade;
 
 -- ---- client_errors (kova-web's policy) -----------------------------------------------------------
 do $$ begin

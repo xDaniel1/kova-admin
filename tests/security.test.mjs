@@ -80,6 +80,15 @@ eq(mustReaccept('viewer', null, { code: '42501', message: 'Not an admin' }), tru
 eq(mustReaccept('owner', null, { message: 'Failed to fetch' }), false, 'network trouble keeps the current state');
 
 // ---- Service worker notification target -----------------------------------------------------------
+for (const fn of ['tower-push', 'tower-digest']) {
+  const src = readFileSync(new URL(`../supabase/functions/${fn}/index.ts`, import.meta.url), 'utf8');
+  const specs = [...src.matchAll(/from\s+['"]((?:npm|jsr):[^'"]+)['"]/g)].map(m => m[1]);
+  ok(specs.length > 0 && specs.every(s => /@\d+\.\d+\.\d+$/.test(s)), `${fn} pins exact package versions (${specs.join(', ')})`);
+}
+{
+  const push = readFileSync(new URL('../supabase/functions/tower-push/index.ts', import.meta.url), 'utf8');
+  ok(/rpc\('push_test_allowed'/.test(push) && /429/.test(push), 'tower-push rate limits test sends per admin');
+}
 const swSrc = readFileSync(new URL('../sw.js', import.meta.url), 'utf8');
 const sandbox = { self: { registration: { scope: 'https://tower.kovamaps.com/' }, location: new URL('https://tower.kovamaps.com/sw.js'), addEventListener() {} }, URL };
 vm.createContext(sandbox);

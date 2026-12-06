@@ -131,6 +131,30 @@ for (const role of ['owner', 'viewer']) {
   own.el.remove();
   state.user = realUser;
 }
+// Admins: approvals made while two-factor was optional show their approver and are marked unconfirmed.
+{
+  const { el } = await render('admins', 'default', [], 'owner');
+  ok(/Unconfirmed/.test(el.textContent) && /by a•••@example\.com/.test(el.textContent), 'an approval made with two-factor optional shows its approver and is unconfirmed');
+  el.remove();
+}
+// System: requiring two-factor lists those approvals by name (one line each) and sends exactly their ids.
+{
+  api.mfaState.factors = [{ id: 'mine', status: 'verified', factor_type: 'totp' }];
+  api.mfaState.aal = { currentLevel: 'aal2', nextLevel: 'aal2' };
+  let asked = '';
+  window.confirm = globalThis.confirm = m => { asked = m; return true; };
+  const { el } = await render('system', 'default', [], 'owner');
+  const before = api.calls.length;
+  el.querySelector('[data-mfa-require="on"]').click();
+  await new Promise(r => setTimeout(r, 20));
+  const sent = api.calls.slice(before).find(c => c[0] === 'setRequireMfa');
+  ok(sent && sent[1] === true && JSON.stringify(sent[2]) === '["f2"]', 'requiring two-factor confirms exactly the unconfirmed approvals (' + JSON.stringify(sent) + ')');
+  const lines = asked.split('\n').filter(l => l.startsWith('•'));
+  ok(lines.length === 1 && /approved by a•••@example\.com/.test(lines[0]), 'each approval is one line in the confirmation, whatever its name holds');
+  window.confirm = globalThis.confirm = () => false;
+  api.mfaState.factors = []; api.mfaState.aal = { currentLevel: 'aal1', nextLevel: 'aal1' };
+  el.remove();
+}
 // Profile actions that are owner-only carry the owner-only class (hidden by CSS for everyone else).
 {
   const { el } = await render('users', 'userProfile', [U], 'owner');

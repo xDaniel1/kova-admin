@@ -41,7 +41,7 @@ create table auth.identities (id uuid primary key default gen_random_uuid(), use
 create table storage.buckets (id text primary key, name text, public boolean default false, file_size_limit bigint, allowed_mime_types text[]);
 create table storage.objects (
     id uuid primary key default gen_random_uuid(), bucket_id text references storage.buckets (id), name text,
-    owner uuid, created_at timestamptz default now(), metadata jsonb, user_metadata jsonb, unique (bucket_id, name)
+    owner uuid, owner_id text, created_at timestamptz default now(), metadata jsonb, user_metadata jsonb, unique (bucket_id, name)
 );
 alter table storage.objects enable row level security;
 grant select, insert, update, delete on storage.objects to anon, authenticated, service_role;

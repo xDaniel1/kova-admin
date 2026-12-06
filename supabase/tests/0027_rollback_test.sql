@@ -34,6 +34,7 @@ select rbtest.ok((select coalesce(array_to_string(reloptions, ','), '') like '%s
 select rbtest.ok((select value from kova_private.settings where key = 'require_admin_mfa') = 'false', 'admin MFA is off');
 select rbtest.ok(not exists (select 1 from pg_trigger where tgrelid = 'storage.objects'::regclass and tgname = 'kova_screenshot_upload'),
                  'rollback removes the Storage quota trigger');
+select rbtest.ok(to_regnamespace('kova_policy') is null, 'rollback removes the Storage policy helpers with their schema');
 
 -- Reports as before: twelve in a row, client time and id accepted.
 select rbtest.as_('00000000-0000-0000-0000-0000000000c1');

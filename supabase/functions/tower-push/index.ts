@@ -79,6 +79,10 @@ Deno.serve(async (req) => {
       return !error && data === true;
     };
     if (!await recheck()) return json(403, { error: 'admins only' });
+    // At most 5 test sends an hour per admin (a counter in the database, shared by every function instance).
+    const { data: allowed, error: limitError } = await admin.rpc('push_test_allowed', { who: who.user.id });
+    if (limitError) return json(500, { error: 'rate limit unavailable' });
+    if (allowed !== true) return json(429, { error: 'too many test notifications, try again later' });
     payload = { event: 'test', title: 'Tower notifications are on', body: 'You will get new feedback and sign-ups here.', url: '/#/system' };
     query = query.eq('user_id', who.user.id);
   }

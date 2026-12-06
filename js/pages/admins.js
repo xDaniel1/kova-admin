@@ -28,11 +28,13 @@ export default async function admins(ctx) {
     if (!ctx.alive()) return;
     // Authenticators: with two-factor required, one an owner has not approved keeps that admin out of Tower.
     const byUser = (factors || []).reduce((m, f) => ((m[f.user_id] ||= []).push(f), m), {});
+    const emailOf = id => rows.find(r => r.user_id === id)?.email || 'a former admin';
     const mfaCell = a => {
       const fs = byUser[a.user_id] || [];
       if (!fs.length) return html`<span class="muted small">None</span>`;
       const mine = a.user_id === ctx.user.id;
-      return html`${fs.map(f => html`<div class="small">${f.friendly_name || 'Authenticator'} <span class="muted">added ${fmtDate(f.created_at)}</span> ${f.approved ? badge('Approved', 'ok') : badge('Waiting for approval', 'danger')}${owner && !f.approved ? html` <button type="button" class="sm" data-approve="${f.factor_id}" data-email="${a.email || a.user_id}" data-mine="${mine ? '1' : ''}">Approve</button>` : ''}${owner && !mine ? html` <button type="button" class="sm ghost" data-reject="${f.factor_id}" data-email="${a.email || a.user_id}">Remove</button>` : ''}</div>`)}`;
+      const approver = f => f.approved_by ? html` <span class="muted">by ${emailOf(f.approved_by)}</span>` : '';
+      return html`${fs.map(f => html`<div class="small">${f.friendly_name || 'Authenticator'} <span class="muted">added ${fmtDate(f.created_at)}</span> ${f.approved ? html`${badge('Approved', 'ok')}${approver(f)}${f.confirmed === false ? html` ${badge('Unconfirmed', 'tone-seen')}` : ''}` : badge('Waiting for approval', 'danger')}${owner && !f.approved ? html` <button type="button" class="sm" data-approve="${f.factor_id}" data-email="${a.email || a.user_id}" data-mine="${mine ? '1' : ''}">Approve</button>` : ''}${owner && !mine ? html` <button type="button" class="sm ghost" data-reject="${f.factor_id}" data-email="${a.email || a.user_id}">Remove</button>` : ''}</div>`)}`;
     };
     const me = rows.find(a => a.user_id === ctx.user.id);
     const dg = qs('[data-digest]', ctx.el); if (me && 'digest' in me) dg.checked = !!me.digest; else dg.disabled = true;

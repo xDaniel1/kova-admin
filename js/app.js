@@ -174,7 +174,7 @@ function showLogin(show) {
   if (show) { $('nav').innerHTML = ''; $('tabbar').innerHTML = ''; setTitle('Kova Tower'); }
 }
 // The two-factor screen's enrolment seed (QR code and key) must not outlive the session that made it.
-const wipeMfaPanel = () => mfa.wipeEnrolment({ qr: $('mfa-qr'), secret: $('mfa-secret'), code: $('mfa-code'), form: $('mfa-form'), box: $('mfa-enrol') });
+const wipeMfaPanel = () => { mfa.wipeEnrolment({ qr: $('mfa-qr'), secret: $('mfa-secret'), code: $('mfa-code'), form: $('mfa-form'), box: $('mfa-enrol') }); const a = $('mfa-approve'); if (a) { a.replaceChildren(); a.hidden = true; } };
 function clearPrivate() {
   state.authorized = false; state.user = null; state.stats = null; state.role = 'viewer'; state.epoch++; mfaPending = false; api.clearCaches();
   wipeMfaPanel();
@@ -212,7 +212,7 @@ async function doAccept(session) {
     if (epoch !== state.epoch) return;
     if (status && !status.listed) { await notAdmin(); return; }
     const gate = mfa.gateFor(status, aal);
-    if (gate !== 'none') { await showMfa(gate, epoch); return; }
+    if (gate !== 'none') { await showMfa(gate, epoch, status); return; }
     const [admin, who] = await Promise.all([api.isAdmin(), api.whoami().catch(() => null)]);
     if (epoch !== state.epoch) return;
     if (!admin) { await notAdmin(); return; }
@@ -230,8 +230,28 @@ async function doAccept(session) {
   } catch (e) { if (epoch === state.epoch) { clearPrivate(); fail(e); } }
 }
 
+async function offerOwnApproval(epoch) {
+  const box = $('mfa-approve'), me = (await api.client().auth.getUser()).data?.user?.id;
+  const waiting = (await api.mfaFactors()).filter(f => f.user_id === me && !f.approved);
+  if (epoch !== state.epoch || !mfaPending || !waiting.length) return;
+  $('mfa-text').textContent = 'Two-factor is required, and a new authenticator on your account is waiting for approval. Approve it only if you added it yourself. If you did not, remove it in your authenticator settings and tell another owner.';
+  box.replaceChildren(...waiting.map(f => {
+    const row = document.createElement('div'); row.className = 'row';
+    const label = document.createElement('span'); label.textContent = `${f.friendly_name || 'Authenticator'} · added ${new Date(f.created_at).toLocaleString()}`;
+    const b = document.createElement('button'); b.type = 'button'; b.className = 'sm'; b.textContent = 'Approve'; b.dataset.approveOwn = f.factor_id;
+    b.onclick = async () => {
+      if (!confirm('Approve this authenticator? Only if you added it yourself.')) return;
+      b.disabled = true;
+      try { await api.approveMfaFactor(f.factor_id); notice('Authenticator approved.'); const s = await api.client().auth.getSession(); if (s.data?.session) await acceptSession(s.data.session); }
+      catch (e) { fail(e); b.disabled = false; }
+    };
+    row.append(label, b); return row;
+  }));
+  box.hidden = false;
+}
+
 // The two-factor screen: 'challenge' asks for a code from an enrolled app; 'enrol' sets one up first.
-async function showMfa(mode, epoch) {
+async function showMfa(mode, epoch, status) {
   const db = api.client();
   mfaPending = true;
   showLogin(true); $('login').hidden = true; $('mfa').hidden = false;
@@ -241,6 +261,9 @@ async function showMfa(mode, epoch) {
     $('mfa-title').textContent = 'Waiting for an owner';
     $('mfa-text').textContent = 'Two-factor is required, and an authenticator on this account has not been approved yet. Ask a Tower owner to approve it (Admins page). If you did not add a new authenticator, tell an owner now. Once approved, reload this page.';
     $('mfa-form').hidden = true;
+    // An owner who signed in with an approved authenticator can approve their own new one here (the Admins page
+    // stays closed until they do). The database checks the session again on approval.
+    if (status?.can_approve) await offerOwnApproval(epoch);
     return;
   }
   if (mode === 'challenge') {

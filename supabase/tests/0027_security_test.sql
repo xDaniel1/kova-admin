@@ -151,6 +151,20 @@ do $$ declare i integer; got text := null; begin
     end loop;
     perform test.ok(got = '11:PT429', 'eleventh report in an hour is refused with PT429 (got ' || coalesce(got, 'none') || ')');
 end $$;
+-- An account in its first day files at most three an hour.
+select test.as_('00000000-0000-0000-0000-0000000000b5');
+do $$ declare i integer; got text := null; begin
+    for i in 1..4 loop
+        begin
+            insert into public.traffic_reports (kind, latitude, longitude) values ('Hazard', 20 + i * 0.01, 10);
+        exception when others then got := i || ':' || sqlstate; exit;
+        end;
+    end loop;
+    perform test.ok(got = '4:PT429', 'a day-old account''s fourth report in an hour is refused (got ' || coalesce(got, 'none') || ')');
+end $$;
+select test.as_('postgres');
+select test.ok(exists (select 1 from kova_private.rate_hits where key = 'report:global:auth') and not exists (select 1 from kova_private.rate_hits where key = 'report:global:anon'),
+               'signed-in reports spend the signed-in ceiling, not the signed-out one');
 
 select test.as_('postgres');
 select test.ok((select relkind = 'v' and coalesce(array_to_string(reloptions, ','), '') like '%security_barrier=true%'
@@ -415,6 +429,11 @@ select test.ok(exists (select 1 from storage.objects where name = '77777777-7777
 select test.as_('00000000-0000-0000-0000-0000000000a3');
 select test.err($$select public.admin_delete_feedback(array['77777777-7777-7777-7777-777777777777']::uuid[])$$, '42501', 'viewers cannot delete feedback');
 select test.as_('00000000-0000-0000-0000-0000000000a2');
+select test.err($$delete from public.feedback where id = '77777777-7777-7777-7777-777777777777'$$, '42501', 'editors cannot delete feedback through REST (only admin_delete_feedback tombstones)');
+select test.as_('postgres');
+select test.ok(not exists (select 1 from pg_policies where schemaname = 'public' and tablename = 'feedback' and cmd = 'DELETE'), 'feedback has no delete policy');
+select test.as_('00000000-0000-0000-0000-0000000000a3');
+select test.as_('00000000-0000-0000-0000-0000000000a2');
 select test.ok(public.admin_delete_feedback(array['77777777-7777-7777-7777-777777777777']::uuid[]) = array['77777777-7777-7777-7777-777777777777.jpg'], 'admin_delete_feedback returns the bound screenshot');
 delete from storage.objects where name = '77777777-7777-7777-7777-777777777777.jpg';
 select test.as_('postgres');
@@ -439,6 +458,22 @@ select test.as_('00000000-0000-0000-0000-0000000000b2');
 insert into public.feedback (id, kind, message, user_id, screenshot_path) values ('a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0', 'bug', 'own shot', '00000000-0000-0000-0000-0000000000b2', 'a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0.jpg');
 select test.as_('postgres');
 select test.ok((select screenshot_path = 'a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0.jpg' from public.feedback where id = 'a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0'), 'the uploader attaches their own screenshot');
+-- Newer Storage may record the uploader only in owner_id (text).
+insert into storage.objects (bucket_id, name, owner_id, user_metadata) values ('feedback-screenshots', 'a2a2a2a2-a2a2-a2a2-a2a2-a2a2a2a2a2a2.jpg', '00000000-0000-0000-0000-0000000000b2',
+        jsonb_build_object('kova_feedback_proof', encode(sha256('1234567890abcdef1234567890abcdef'::bytea), 'hex')));
+select test.as_('anon', 'aal1', '198.51.100.9');
+select set_config('request.headers', '{"x-kova-screenshot-proof":"1234567890abcdef1234567890abcdef"}', true);
+insert into public.feedback (id, kind, message, screenshot_path) values ('a2a2a2a2-a2a2-a2a2-a2a2-a2a2a2a2a2a2', 'bug', 'claim by owner_id', 'a2a2a2a2-a2a2-a2a2-a2a2-a2a2a2a2a2a2.jpg');
+select test.as_('postgres');
+select test.ok((select screenshot_path is null from public.feedback where id = 'a2a2a2a2-a2a2-a2a2-a2a2-a2a2a2a2a2a2'), 'an object owned only through owner_id is not anonymous');
+delete from public.feedback where id = 'a2a2a2a2-a2a2-a2a2-a2a2-a2a2a2a2a2a2';
+select test.as_('00000000-0000-0000-0000-0000000000b2');
+insert into public.feedback (id, kind, message, user_id, screenshot_path) values ('a2a2a2a2-a2a2-a2a2-a2a2-a2a2a2a2a2a2', 'bug', 'owner_id shot', '00000000-0000-0000-0000-0000000000b2', 'a2a2a2a2-a2a2-a2a2-a2a2-a2a2a2a2a2a2.jpg');
+select test.as_('postgres');
+select test.ok((select screenshot_path = 'a2a2a2a2-a2a2-a2a2-a2a2-a2a2a2a2a2a2.jpg' from public.feedback where id = 'a2a2a2a2-a2a2-a2a2-a2a2-a2a2a2a2a2a2'), 'the uploader recorded only in owner_id attaches their screenshot');
+select test.ok((select u.owner_id = '00000000-0000-0000-0000-0000000000b2' and u.caller_key = 'u:00000000-0000-0000-0000-0000000000b2'
+                  from kova_private.screenshot_uploads u join storage.objects o on o.id = u.object_id where o.name = 'a2a2a2a2-a2a2-a2a2-a2a2-a2a2a2a2a2a2.jpg'),
+               'an owner_id-only upload is charged to that account');
 select test.as_('00000000-0000-0000-0000-0000000000b2');
 insert into public.feedback (id, kind, message, user_id, screenshot_path) values ('a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1', 'bug', 'no file', '00000000-0000-0000-0000-0000000000b2', 'a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1.jpg');
 select test.as_('postgres');
@@ -483,13 +518,22 @@ insert into kova_private.screenshot_uploads (object_id, uploaded_at, owner_id)
 select gen_random_uuid(), now(), null from generate_series(1, 20);
 select test.err($$insert into storage.objects (bucket_id, name) values ('feedback-screenshots', 'adadadad-adad-adad-adad-adadadadadad.jpg')$$, '42501', 'anonymous pool stops at 30 an hour');
 insert into storage.objects (bucket_id, name, owner) values ('feedback-screenshots', 'acacacac-acac-acac-acac-acacacacacac.jpg', '00000000-0000-0000-0000-0000000000b4');
+select test.ok(exists (select 1 from storage.objects where name = 'acacacac-acac-acac-acac-acacacacacac.jpg'), 'a full signed-out pool leaves signed-in uploads open');
 insert into kova_private.screenshot_uploads (object_id, uploaded_at, owner_id)
-select gen_random_uuid(), now(), gen_random_uuid() from generate_series(1, 19);
-select test.err($$insert into storage.objects (bucket_id, name, owner) values ('feedback-screenshots', 'adadadad-adad-adad-adad-adadadadadad.jpg', '00000000-0000-0000-0000-0000000000b4')$$, '42501', 'combined uploads stop at 60 an hour');
+select gen_random_uuid(), now(), gen_random_uuid() from generate_series(1, 60 - (select count(*) from kova_private.screenshot_uploads where owner_id is not null));
+select test.err($$insert into storage.objects (bucket_id, name, owner) values ('feedback-screenshots', 'adadadad-adad-adad-adad-adadadadadad.jpg', '00000000-0000-0000-0000-0000000000b4')$$, '42501', 'signed-in uploads stop at 60 an hour');
 update kova_private.screenshot_uploads set uploaded_at = now() - interval '2 hours';
 insert into kova_private.screenshot_uploads (object_id, uploaded_at, owner_id)
 select gen_random_uuid(), now() - interval '2 hours', gen_random_uuid() from generate_series(1, 240);
-select test.err($$insert into storage.objects (bucket_id, name, owner) values ('feedback-screenshots', 'adadadad-adad-adad-adad-adadadadadad.jpg', '00000000-0000-0000-0000-0000000000b4')$$, '42501', 'combined uploads stop at 300 per rolling day');
+select test.err($$insert into storage.objects (bucket_id, name, owner) values ('feedback-screenshots', 'adadadad-adad-adad-adad-adadadadadad.jpg', '00000000-0000-0000-0000-0000000000b4')$$, '42501', 'signed-in uploads stop at 300 per rolling day');
+truncate kova_private.screenshot_uploads;
+insert into kova_private.screenshot_uploads (object_id, uploaded_at, owner_id)
+select gen_random_uuid(), now() - interval '2 hours', null from generate_series(1, 150);
+select test.as_('anon', 'aal1', '198.51.100.10');
+select test.err($$insert into storage.objects (bucket_id, name) values ('feedback-screenshots', 'adadadad-adad-adad-adad-adadadadadad.jpg')$$, '42501', 'signed-out uploads stop at 150 per rolling day');
+select test.as_('postgres');
+insert into storage.objects (bucket_id, name, owner) values ('feedback-screenshots', 'a5a5a5a5-a5a5-a5a5-a5a5-a5a5a5a5a5a5.jpg', '00000000-0000-0000-0000-0000000000b4');
+select test.ok(exists (select 1 from storage.objects where name = 'a5a5a5a5-a5a5-a5a5-a5a5-a5a5a5a5a5a5.jpg'), 'and that does not hold back signed-in uploads');
 truncate kova_private.screenshot_uploads;
 delete from storage.objects where bucket_id = 'feedback-screenshots' and created_at > now() - interval '1 minute';
 insert into storage.objects (bucket_id, name, created_at) values ('feedback-screenshots', '88888888-8888-8888-8888-888888888888.jpg', now() - interval '2 days');
@@ -692,8 +736,28 @@ insert into auth.mfa_factors (id, user_id, friendly_name, status) values ('f0000
 select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2');
 select test.err($$select public.admin_set_require_mfa(true)$$, '42501', 'a factor added after the review blocks the switch instead of being approved by it');
 select public.admin_reject_mfa_factor('f0000000-0000-0000-0000-0000000000a9');
+-- Someone with a1's password, while two-factor is optional, enrols their own phone and approves it from the aal2
+-- session it made. That approval does not count until an owner confirms it by name.
+select test.as_('postgres');
+insert into auth.mfa_factors (id, user_id, friendly_name, status) values ('f0000000-0000-0000-0000-0000000000a7', '00000000-0000-0000-0000-0000000000a1', 'stolen-password phone', 'verified');
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2', '203.0.113.9', 'f0000000-0000-0000-0000-0000000000a7');
+select public.admin_approve_mfa_factor('f0000000-0000-0000-0000-0000000000a7');
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2');
+select test.ok((select count(*) from public.admin_mfa_factors() where approved and not confirmed) = 5
+               and (select approved_by from public.admin_mfa_factors() where factor_id = 'f0000000-0000-0000-0000-0000000000a7') = '00000000-0000-0000-0000-0000000000a1',
+               'Tower sees who approved each authenticator, and that approvals made with two-factor optional are unconfirmed');
+select test.err($$select public.admin_set_require_mfa(true)$$, '42501', 'approvals made while two-factor was optional must be confirmed by name');
+select test.err($$select public.admin_set_require_mfa(true, array['f0000000-0000-0000-0000-0000000000a1', 'f0000000-0000-0000-0000-0000000000a2',
+                  'f0000000-0000-0000-0000-0000000000a3', 'f0000000-0000-0000-0000-0000000000d1']::uuid[])$$, '42501',
+                'an approval the owner did not confirm (the stolen-password phone) refuses the switch');
+-- The owner removes the phone they do not recognise (System → Security, through Supabase Auth).
+select test.as_('postgres');
+delete from auth.mfa_factors where id = 'f0000000-0000-0000-0000-0000000000a7';
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2');
+select public.admin_set_require_mfa(true, array['f0000000-0000-0000-0000-0000000000a1', 'f0000000-0000-0000-0000-0000000000a2',
+                  'f0000000-0000-0000-0000-0000000000a3', 'f0000000-0000-0000-0000-0000000000d1']::uuid[]);
 select public.admin_set_require_mfa(true);
-select public.admin_set_require_mfa(true);
+select test.ok((select bool_and(confirmed) from public.admin_mfa_factors() where approved), 'switching on confirms the listed approvals');
 select test.as_('postgres');
 select test.ok((select value from kova_private.settings where key = 'require_admin_mfa') = 'true', 'an owner with aal2 can require MFA once every admin''s factors are approved');
 select test.ok((select count(*) from kova_private.admin_mfa_approvals) = 4
@@ -704,6 +768,31 @@ select test.ok(not public.is_admin() and not public.admin_can_write() and not pu
 select test.ok((public.admin_mfa_status() ->> 'listed')::boolean and (public.admin_mfa_status() ->> 'required')::boolean, 'admin_mfa_status tells Tower to ask for a code');
 select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2');
 select test.ok(public.is_admin() and public.admin_is_owner() and (public.admin_mfa_status() ->> 'approved')::boolean, 'an aal2 session with an approved factor is an admin');
+-- An owner adding a second phone under required two-factor is out of Tower until it is approved, but can approve
+-- it from a session through their approved phone (otherwise a sole owner would be locked out).
+select test.as_('postgres');
+insert into auth.mfa_factors (id, user_id, friendly_name, status) values ('f0000000-0000-0000-0000-0000000000a6', '00000000-0000-0000-0000-0000000000a1', 'a1 second phone', 'verified');
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2', '203.0.113.9', 'f0000000-0000-0000-0000-0000000000a1');
+select test.ok(not public.is_admin(), 'a new unapproved phone holds the owner''s Tower access');
+select test.ok((public.admin_mfa_status() ->> 'can_approve')::boolean, 'admin_mfa_status tells Tower the owner can approve it from here');
+select test.ok(exists (select 1 from public.admin_mfa_factors() where factor_id = 'f0000000-0000-0000-0000-0000000000a6' and not approved), 'the owner still sees the waiting phone');
+select public.admin_approve_mfa_factor('f0000000-0000-0000-0000-0000000000a6');
+select test.ok(public.is_admin() and exists (select 1 from public.admin_mfa_factors() where factor_id = 'f0000000-0000-0000-0000-0000000000a6' and approved and confirmed),
+               'and approves it from the approved phone''s session (confirmed, since two-factor is required)');
+select test.as_('00000000-0000-0000-0000-0000000000a2', 'aal2');
+select test.err($$select public.admin_approve_mfa_factor('f0000000-0000-0000-0000-0000000000a6')$$, '42501', 'that path is for owners only');
+-- An owner granted while two-factor is required, with no factor yet: someone with their password enrols one and
+-- reaches aal2 with it, but cannot approve it themselves.
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2');
+select public.admin_grant('00000000-0000-0000-0000-0000000000b3', 'owner');
+select test.as_('postgres');
+insert into auth.mfa_factors (id, user_id, friendly_name, status) values ('f0000000-0000-0000-0000-0000000000b3', '00000000-0000-0000-0000-0000000000b3', 'b3 phone', 'verified');
+select test.as_('00000000-0000-0000-0000-0000000000b3', 'aal2', '203.0.113.9', 'f0000000-0000-0000-0000-0000000000b3');
+select test.ok(not (public.admin_mfa_status() ->> 'can_approve')::boolean, 'a new owner with no approved factor is not offered self-approval');
+select test.err($$select public.admin_approve_mfa_factor('f0000000-0000-0000-0000-0000000000b3')$$, '42501', 'nor can they approve their first factor themselves while two-factor is required');
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2');
+select public.admin_revoke('00000000-0000-0000-0000-0000000000b3');
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2');
 select test.as_('00000000-0000-0000-0000-0000000000a3', 'aal1');
 select test.err($$select public.delete_my_account()$$, '42501', 'with MFA required an aal1 admin session cannot delete the account');
 -- Someone with a3's password enrols their own authenticator (Supabase allows that from aal1 once a3 has none,
@@ -782,24 +871,41 @@ update kova_private.settings set value = 'false' where key = 'require_admin_mfa'
 select test.ok(not exists (
     select 1 from pg_proc p join pg_namespace n on n.oid = p.pronamespace
      where n.nspname in ('public', 'kova_private') and has_function_privilege('anon', p.oid, 'execute')
-       and p.proname not in ('report_client', 'report_coverage', 'speed_limits_in_box', 'cameras_in_box', 'disabled_regions', 'is_admin',
-                             'feedback_screenshot_slot_open', 'feedback_screenshot_referenced', 'feedback_screenshot_deletable')),
+       and p.proname not in ('report_client', 'report_coverage', 'speed_limits_in_box', 'cameras_in_box', 'disabled_regions', 'is_admin'
+                             )),
     'anon executes only the listed functions: ' || coalesce((select string_agg(p.proname, ', ') from pg_proc p join pg_namespace n on n.oid = p.pronamespace
      where n.nspname in ('public', 'kova_private') and has_function_privilege('anon', p.oid, 'execute')
-       and p.proname not in ('report_client', 'report_coverage', 'speed_limits_in_box', 'cameras_in_box', 'disabled_regions', 'is_admin',
-                             'feedback_screenshot_slot_open', 'feedback_screenshot_referenced', 'feedback_screenshot_deletable')), 'ok'));
+       and p.proname not in ('report_client', 'report_coverage', 'speed_limits_in_box', 'cameras_in_box', 'disabled_regions', 'is_admin'
+                             )), 'ok'));
 select test.ok(not exists (
     select 1 from pg_proc p join pg_namespace n on n.oid = p.pronamespace
      where n.nspname in ('public', 'kova_private') and has_function_privilege('authenticated', p.oid, 'execute')
        and not (p.proname like 'admin\_%' and p.proname not in ('admin_log', 'admin_audit_trigger', 'admin_touch_updated_at'))
-       and p.proname not in ('report_client', 'report_coverage', 'speed_limits_in_box', 'cameras_in_box', 'disabled_regions', 'is_admin',
-                             'feedback_screenshot_slot_open', 'feedback_screenshot_referenced', 'feedback_screenshot_deletable', 'delete_my_account')),
+       and p.proname not in ('report_client', 'report_coverage', 'speed_limits_in_box', 'cameras_in_box', 'disabled_regions', 'is_admin', 'delete_my_account')),
     'authenticated executes only the listed functions: ' || coalesce((select string_agg(p.proname, ', ') from pg_proc p join pg_namespace n on n.oid = p.pronamespace
      where n.nspname in ('public', 'kova_private') and has_function_privilege('authenticated', p.oid, 'execute')
        and not (p.proname like 'admin\_%' and p.proname not in ('admin_log', 'admin_audit_trigger', 'admin_touch_updated_at'))
-       and p.proname not in ('report_client', 'report_coverage', 'speed_limits_in_box', 'cameras_in_box', 'disabled_regions', 'is_admin',
-                             'feedback_screenshot_slot_open', 'feedback_screenshot_referenced', 'feedback_screenshot_deletable', 'delete_my_account')), 'ok'));
+       and p.proname not in ('report_client', 'report_coverage', 'speed_limits_in_box', 'cameras_in_box', 'disabled_regions', 'is_admin', 'delete_my_account')), 'ok'));
 select test.ok(not has_function_privilege('authenticated', 'public.admin_log(text, text, text, jsonb)', 'execute'), 'admin_log is internal');
+select test.ok(not has_function_privilege('authenticated', 'public.admin_ungated_probe()', 'execute'), 'an admin_* function without a role check is not granted');
+select test.ok(not exists (select 1 from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+                            where n.nspname = 'public' and p.proname like 'admin\_%' and has_function_privilege('authenticated', p.oid, 'execute')
+                              and p.proname <> 'admin_mfa_status' and p.prosrc !~ kova_private.admin_gate_pattern()),
+               'every admin_* function granted to authenticated checks the caller''s role');
+select test.ok(to_regprocedure('public.feedback_screenshot_slot_open(text)') is null and to_regprocedure('public.feedback_screenshot_referenced(text)') is null
+               and to_regprocedure('public.feedback_screenshot_deletable(text)') is null, 'Storage policy helpers are not in the API schema');
+select test.ok(has_function_privilege('anon', 'kova_policy.feedback_screenshot_slot_open(text)', 'execute')
+               and not has_function_privilege('anon', 'kova_policy.feedback_screenshot_referenced(text)', 'execute')
+               and not has_function_privilege('anon', 'kova_policy.feedback_screenshot_deletable(text)', 'execute')
+               and has_function_privilege('authenticated', 'kova_policy.feedback_screenshot_deletable(text)', 'execute'),
+               'signed-out callers can run only the upload policy helper');
+select test.ok(not has_function_privilege('authenticated', 'public.push_test_allowed(uuid)', 'execute') and has_function_privilege('service_role', 'public.push_test_allowed(uuid)', 'execute'),
+               'only the service role spends push test allowances');
+select test.as_('service');
+select test.ok((select bool_and(public.push_test_allowed('00000000-0000-0000-0000-0000000000a1')) from generate_series(1, 5))
+               and not public.push_test_allowed('00000000-0000-0000-0000-0000000000a1')
+               and public.push_test_allowed('00000000-0000-0000-0000-0000000000a2'), 'push tests: five an hour per admin');
+select test.as_('postgres');
 create function public.zz_new_function() returns int language sql as 'select 1';
 select test.ok(not has_function_privilege('anon', 'public.zz_new_function()', 'execute') and not has_function_privilege('authenticated', 'public.zz_new_function()', 'execute'),
                'new functions are not executable by API roles by default');
@@ -845,11 +951,11 @@ do $$ declare i integer; begin for i in 1..40 loop perform public.report_client(
 select test.as_('postgres');
 -- The first check-in creates the install (no per-install counter yet); 30 more are counted, the rest ignored.
 select test.ok((select app_version from public.app_clients where install_id = 'aaaaaaaa-9999-9999-9999-999999999999') = '1.0.31', 'check-ins over 30 an hour per install are ignored');
-create temp table global_before as select coalesce(sum(hits), 0) as n from kova_private.rate_hits where key = 'client:global';
+create temp table global_before as select coalesce(sum(hits), 0) as n from kova_private.rate_hits where key = 'client:global:anon';
 select test.as_('anon', 'aal1', '192.0.2.62');
 do $$ declare i integer; begin for i in 1..10 loop perform public.report_client('aaaaaaaa-9999-9999-9999-999999999999', 'web', '9.9.' || i, '90', 'x'); end loop; end $$;
 select test.as_('postgres');
-select test.ok((select coalesce(sum(hits), 0) from kova_private.rate_hits where key = 'client:global') = (select n from global_before),
+select test.ok((select coalesce(sum(hits), 0) from kova_private.rate_hits where key = 'client:global:anon') = (select n from global_before),
                'check-ins refused for their install do not spend the shared daily allowance');
 -- A caller over its own limit cannot grow the limiter table with made-up install ids.
 select test.as_('anon', 'aal1', '192.0.2.60');
@@ -875,13 +981,18 @@ select test.ok(not exists (select 1 from kova_private.rate_hits where key ~ '^(c
                              and regexp_replace(key, '^(client|coverage):install:', '')::uuid not in (select install_id from public.app_clients)),
                'per-install counters exist only for known installs');
 -- When the shared ceiling is full, even new caller keys leave no accounting rows.
-update kova_private.rate_hits set hits = 500000 where key = 'client:global';
+update kova_private.rate_hits set hits = 500000 where key = 'client:global:anon';
 truncate counters_before; insert into counters_before select count(*) from kova_private.rate_hits;
 select test.as_('anon', 'aal1', '192.0.2.63');
 select public.report_client(gen_random_uuid(), 'web', '1.0.0');
 select test.as_('postgres');
 select test.ok((select count(*) from kova_private.rate_hits) = (select n from counters_before),
                'a globally refused request cannot allocate a caller counter');
+select test.as_('00000000-0000-0000-0000-0000000000b3');
+select public.report_client('cccccccc-9999-9999-9999-999999999999', 'ios', '1.0.0');
+select test.as_('postgres');
+select test.ok(exists (select 1 from public.app_clients where install_id = 'cccccccc-9999-9999-9999-999999999999'),
+               'a full signed-out ceiling leaves signed-in check-ins counted');
 
 
 select test.as_('anon', 'aal1', '192.0.2.51');
@@ -891,7 +1002,7 @@ select public.report_coverage('bbbbbbbb-9999-9999-9999-999999999999', 'ios', '1.
 select test.as_('postgres');
 select test.ok((select count(*) from public.coverage_cells where install_id = 'bbbbbbbb-9999-9999-9999-999999999999') = 2, 'invalid coverage cells are skipped and a call stops at 1,000 miles');
 select test.ok((select max(miles) <= 500 and sum(miles) <= 1000 and bool_and(miles_limit_db <= miles) from public.coverage_cells where install_id = 'bbbbbbbb-9999-9999-9999-999999999999'), 'coverage miles are bounded');
-select test.ok((select sum(hits) from kova_private.rate_hits where key = 'coverage:cells:global') >= 6, 'coverage also spends a daily cell allowance (cells sent, not calls)');
+select test.ok((select sum(hits) from kova_private.rate_hits where key = 'coverage:cells:global:anon') >= 6, 'coverage also spends a daily cell allowance (cells sent, not calls)');
 select test.err($$select public.report_coverage('bbbbbbbb-9999-9999-9999-999999999999', 'ios', '1.0', (select jsonb_agg(jsonb_build_object('lat', 1, 'lon', 1, 'miles', 1)) from generate_series(1, 101)))$$, '22023', 'more than 100 cells are refused');
 
 select test.ok((select proconfig = array['search_path=""'] from pg_proc where oid = 'public.delete_my_account()'::regprocedure), 'delete_my_account pins search_path');

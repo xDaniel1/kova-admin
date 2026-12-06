@@ -108,9 +108,28 @@ async function renderSecurity(ctx) {
   if (requireBtn) requireBtn.onclick = async () => {
     const on = requireBtn.dataset.mfaRequire === 'on';
     if (on && (!enrolled || level !== 'aal2')) { ctx.fail(new Error('Set up two-factor and sign in with a code first, so you are not locked out.')); return; }
-    if (!confirm(on ? 'Require two-factor for every admin? Each admin must have an authenticator, and every verified authenticator must be approved first.' : 'Stop requiring two-factor for admins?')) return;
+    // Approvals made while two-factor was optional could have come from anyone holding a password (they enrol
+    // a phone, then approve it from the session it made). The owner confirms each one by name; the database
+    // refuses the switch if any is left out, including one made after this list was loaded.
+    let pending = [];
+    if (on) {
+      try {
+        const [factors, people] = await Promise.all([api.mfaFactors(), api.admins()]);
+        // Names come from whoever enrolled the factor: one line each, no control characters, so a name cannot
+        // pose as another entry in the dialog.
+        const plain = v => String(v ?? '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]+/g, ' ').trim().slice(0, 80);
+        const email = id => plain(people.find(p => p.user_id === id)?.email || id);
+        pending = factors.filter(x => x.approved && x.confirmed === false)
+          .map(x => ({ id: x.factor_id, line: `• ${email(x.user_id)}: ${plain(x.friendly_name) || 'Authenticator'}, added ${fmtDate(x.created_at)}, approved by ${x.approved_by ? email(x.approved_by) : 'unknown'}` }));
+      } catch (err) { ctx.fail(err); return; }
+      if (!ctx.alive()) return;
+    }
+    const ask = !on ? 'Stop requiring two-factor for admins?'
+      : 'Require two-factor for every admin? Each admin must have an authenticator, and every verified authenticator must be approved first.'
+        + (pending.length ? '\n\nThese authenticators were approved while two-factor was optional. Confirm only if you know each one belongs to that admin (remove any you do not recognise first):\n' + pending.map(p => p.line).join('\n') : '');
+    if (!confirm(ask)) return;
     requireBtn.disabled = true;
-    try { await api.setRequireMfa(on); ctx.notice(on ? 'Two-factor is now required.' : 'Two-factor is now optional.'); again(); } catch (err) { ctx.fail(err); requireBtn.disabled = false; }
+    try { await api.setRequireMfa(on, pending.map(p => p.id)); ctx.notice(on ? 'Two-factor is now required.' : 'Two-factor is now optional.'); again(); } catch (err) { ctx.fail(err); requireBtn.disabled = false; }
   };
 }
 

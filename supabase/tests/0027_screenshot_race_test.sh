@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The Storage API commits metadata after its permission probe. Two simultaneous commits
-# competing for the final global slot must leave exactly one object and one quota record.
+# competing for the final slot of the signed-out pool must leave exactly one object and one quota record.
 set -euo pipefail
 q() { psql -X -q -t -A -v ON_ERROR_STOP=1 -c "$1"; }
 first='00000000-0000-4000-8000-00000000f0c1.jpg'
@@ -8,7 +8,7 @@ second='00000000-0000-4000-8000-00000000f0c2.jpg'
 q "insert into storage.buckets (id, name) values ('feedback-screenshots', 'feedback-screenshots') on conflict do nothing;
    truncate kova_private.screenshot_uploads;
    insert into kova_private.screenshot_uploads (object_id, uploaded_at, owner_id)
-   select gen_random_uuid(), clock_timestamp(), gen_random_uuid() from generate_series(1, 59);"
+   select gen_random_uuid(), clock_timestamp(), null from generate_series(1, 29);"
 psql -X -q -v ON_ERROR_STOP=1 -c "begin;
     insert into storage.objects (bucket_id, name) values ('feedback-screenshots', '$first');
     select pg_sleep(1.5);
@@ -23,5 +23,5 @@ fi
 wait "$a"
 [[ "$result" == *"Screenshot upload limit reached"* ]]
 [ "$(q "select count(*) from storage.objects where name in ('$first', '$second');")" = 1 ]
-[ "$(q "select count(*) from kova_private.screenshot_uploads;")" = 60 ]
+[ "$(q "select count(*) from kova_private.screenshot_uploads;")" = 30 ]
 echo "ok - two screenshot uploads competing for the final slot leave one object and one charge"

@@ -21,7 +21,8 @@ export async function isAdmin() { return rpc('is_admin'); }
 // ---- Security (migration 0027) ----------------------------------------------------------------
 /** { listed, role, required, aal }, or null on a database without 0027. */
 export async function mfaStatus() { try { return await rpc('admin_mfa_status'); } catch (e) { if (e.needsUpgrade) return null; throw e; } }
-export const setRequireMfa = enabled => rpc('admin_set_require_mfa', { enabled });
+/** confirmed: factor ids of approvals made while two-factor was optional, which the owner confirmed by name. */
+export const setRequireMfa = (enabled, confirmed = []) => rpc('admin_set_require_mfa', enabled && confirmed.length ? { enabled, confirmed_factors: confirmed } : { enabled });
 export const requestIpSource = () => rpc('admin_request_ip_source');
 export const setIpHeader = header => rpc('admin_set_ip_header', { header });
 /** Every admin's verified authenticators with whether an owner approved them; [] on a database without them. */

@@ -16,10 +16,17 @@ to undo it.
    screenshot deletion.
    Before deploying, merge this branch with the Tower branch that is live now (`feat/android-sync` /
    `feat/ios-b81-sync`), so their pages are kept.
-2. Run the checks in "Before applying".
-3. Apply 0027 in the SQL editor as `postgres`.
-4. Deploy the `tower-push` and `tower-digest` Edge Functions from this branch.
-5. Do the owner steps in "After applying".
+2. Run the checks in "Before applying", including the Storage owner check on a real upload.
+3. **Ship blocker: rehearse on staging.** Apply 0027 and the rollback on a Supabase staging project with
+   the same Auth and Storage versions, and run the flows listed at the end of "Before applying". The local
+   tests use stand-ins for Supabase Auth and Storage; only staging shows how the hosted services behave. Do
+   not apply to production until every rehearsal step passes.
+4. Apply 0027 in the SQL editor as `postgres`.
+5. Deploy the `tower-push` and `tower-digest` Edge Functions from this branch.
+6. **Choose the IP header** the same day (owner step 3): until then, signed-out apps share their global
+   ceilings with every other signed-out caller, so one script can use them up for all signed-out users.
+   Signed-in users have their own ceilings and are not affected.
+7. Do the remaining owner steps in "After applying".
 
 Release the iOS build with text-only fallback before applying 0027. Older iOS builds can drop the whole
 feedback report after eight retries when Storage refuses the screenshot. Updated iOS also sends proof
@@ -64,6 +71,13 @@ select table_name, column_name, data_type from information_schema.columns
 Pre-flight checks. Each should return no rows. If one does, read the note before applying:
 
 ```sql
+-- admin_* functions that never call a role check. 0027 does not grant these to authenticated (the migration
+-- prints a WARNING for each); Tower then gets "permission denied" for them. Add the check, or drop the
+-- function, before applying.
+select p.oid::regprocedure, p.prosecdef from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+ where n.nspname = 'public' and p.proname like 'admin\_%' and p.prokind = 'f' and p.prorettype <> 'trigger'::regtype
+   and p.proname not in ('admin_log', 'admin_audit_trigger', 'admin_touch_updated_at', 'admin_mfa_status')
+   and p.prosrc !~ '(is_admin|admin_can_write|admin_is_owner|admin_ok|owner_for_mfa)\s*\(';
 -- Functions the apps can call today that 0027 will stop granting. Any row here that an app or the web
 -- edge function calls with the anon/user key must be added to section 9's grant list first.
 select p.oid::regprocedure from pg_proc p join pg_namespace n on n.oid = p.pronamespace
@@ -98,17 +112,32 @@ select table_schema, table_name, column_name
   from information_schema.columns
  where (table_schema, table_name, column_name) in (
     ('auth', 'sessions', 'factor_id'), ('auth', 'sessions', 'aal'),
-    ('storage', 'objects', 'owner'), ('storage', 'objects', 'user_metadata')
+    ('storage', 'objects', 'owner'), ('storage', 'objects', 'owner_id'), ('storage', 'objects', 'user_metadata')
  );
+-- Which column Storage fills with the uploader. Upload one screenshot from a signed-in iOS build first.
+-- 0027 reads owner, then owner_id, so either works; a signed-in row with both empty means Storage records
+-- no uploader and signed-in screenshots would not attach (stop and investigate).
+select name, owner, owner_id, user_metadata, created_at from storage.objects
+ where bucket_id = 'feedback-screenshots' order by created_at desc limit 5;
 -- Admins without a verified authenticator: each must enrol before two-factor can be required.
 select a.user_id, a.role from public.admin_users a
  where not exists (select 1 from auth.mfa_factors f where f.user_id = a.user_id and f.status = 'verified');
 ```
 
-Rehearse the apply and rollback on a Supabase staging project with the same Auth and Storage versions.
-Verify that the migration role can replace the Storage policies and create the object trigger. Run the
-signed-in upload and signed-out proof flows through the Storage and REST APIs, including a quota refusal.
-Confirm that the Storage commit receives the trusted IP header before counting on the per-IP screenshot limit.
+**Staging rehearsal (ship blocker).** On a Supabase staging project with the same Auth and Storage
+versions as production:
+
+1. Apply 0027. Confirm the migration role could replace the Storage policies and create the object trigger
+   (`select tgname from pg_trigger where tgrelid = 'storage.objects'::regclass;` lists `kova_screenshot_upload`).
+2. Upload a screenshot signed in (iOS) and file the feedback: the row keeps `screenshot_path`. Run the owner
+   query above: `owner` or `owner_id` holds the account id.
+3. Upload signed out with the proof and file the feedback: the row keeps `screenshot_path`. Repeat with a
+   wrong `X-Kova-Screenshot-Proof`: the text is kept, the attachment dropped.
+4. Hit a quota (11 uploads in an hour from one account): Storage refuses and the app files text only.
+5. Confirm the Storage commit receives the trusted IP header before counting on the per-IP screenshot limit.
+6. In Tower: approve factors, require two-factor (confirming approvals by name), sign in with a code.
+7. Run the rollback, check the apps and Tower still work, then apply 0027 again.
+
 If the rehearsal project ran an earlier revision of 0027, apply this revision over it: it re-keys
 `kova_private.admin_mfa_approvals` to `admin_users`, drops the old `drop_mfa_approvals` trigger, and removes
 approvals whose admin is gone.
@@ -160,6 +189,9 @@ A `BEFORE INSERT` guard on `traffic_report_flags`:
 - Flags on expired or hidden reports, and repeats, are skipped silently.
 - Limit: 10 an hour per account, 2,000 a day in total.
 
+Flags on one report take turns: the guard locks the report row (`for no key update`) until the flag
+commits, so the third flag's trigger always counts the two before it (`0027_flag_race_test.sh`).
+
 Three distinct flags **hide** a report (`hidden_at`, `hidden_reason = 'flags'`). Nothing is deleted
 automatically any more (`remove_heavily_flagged_report` is dropped). An editor decides in Tower with
 `admin_resolve_flagged_report(report, 'remove' | 'restore')`, which is audited as `report_flags_confirmed`
@@ -183,25 +215,30 @@ burst of new flags could push older hidden reports out of view.
     in Tower (System → Security, `admin_set_ip_header`). `x-forwarded-for` is never used: its first hop is written by the caller.
     The salt is `kova_private.settings.rate_salt`, generated on first apply.
   - Signed out with the header absent: only the global ceiling applies, so signed-out apps never share one bucket.
+- Global ceilings are kept separately for signed-in and signed-out callers (`<scope>:global:auth` and
+  `<scope>:global:anon`, each with the daily figure below). A signed-out script can use up the signed-out
+  ceiling but never what signed-in users get.
 - Screenshot quotas record completed uploads in `kova_private.screenshot_uploads`. The Storage object
   trigger serializes admissions, and the quota record commits with the object. Deleting an object
   keeps its quota charge for 24 hours. Limits roll continuously: 10/hour per account or trusted
-  address where Storage supplies it, 30/hour shared across signed-out uploads, and 60/hour and
-  300/24h across everyone. Storage may begin receiving the file before the final admission check.
+  address where Storage supplies it; signed-in uploads 60/hour and 300/24h in total; signed-out uploads
+  30/hour and 150/24h in total, counted separately. The uploader is read from `storage.objects.owner`, or
+  `owner_id` when Storage fills only that. Storage may begin receiving the file before the final admission check.
 - Over the limit, the call is refused with SQLSTATE `PT429`, which PostgREST returns as HTTP 429. The
   silent variants instead drop the row or skip the call.
 
 | Scope | Per caller | Global per day | Over the limit |
 |---|---|---|---|
-| reports | 10 / h | 5,000 | 429 |
+| reports | 10 / h (3 / h in the account's first 24 hours) | 5,000 | 429 |
 | flags | 10 / h | 2,000 | 429 |
 | feedback | 10 / h | 1,000 | 429 |
-| screenshot uploads | 10 per rolling hour per account or available trusted IP | 60 per rolling hour and 300 per rolling 24h, including at most 30 signed-out uploads per hour | Storage refusal |
+| screenshot uploads | 10 per rolling hour per account or available trusted IP | signed in: 60 per rolling hour and 300 per rolling 24h; signed out, separately: 30 and 150 | Storage refusal |
 | client_errors | 30 / h | 20,000 | row dropped, 201 |
 | report_client | 60 / h per caller, then 30 / h per install | 500,000 | ignored |
 | report_coverage | 60 / h per caller, then 30 / h per install | 200,000 calls and 5,000,000 submitted cells | ignored |
 
-Windows for `rate_hits` are fixed to UTC hours and days. Screenshot upload records use rolling windows.
+Global figures apply to signed-in and signed-out callers separately. Windows for `rate_hits` are fixed to UTC
+hours and days. Screenshot upload records use rolling windows.
 
 ### 4. client_errors
 
@@ -226,8 +263,12 @@ user_agent, user_id)`.
 - `feedback.contact` cannot be selected directly. Tower reads it through `admin_feedback_contacts(ids)`:
   full for editors and owners, masked for viewers.
 - Tower can update only `status` and `admin_note` on a feedback row (column grant).
+- Feedback is deleted only through `admin_delete_feedback` (editors), which tombstones the screenshot. The
+  REST delete (0005's "Admins delete" policy and the `DELETE` grant) is gone, so a delete cannot skip the
+  tombstone.
 - Trigger `feedback_screenshot_bind` requires a stored object with the matching name. Signed-in
-  feedback can attach only an object its account uploaded. A signed-out sender supplies the raw
+  feedback can attach only an object its account uploaded (`owner`, or `owner_id` when Storage fills only
+  that). An object with either set is never treated as a signed-out upload. A signed-out sender supplies the raw
   one-use proof on feedback creation, and the database checks it against the object's stored hash.
   Missing, unowned and unverified objects are dropped from the attachment field while the text stays.
   Older feedback rows with legacy names remain triageable.
@@ -237,13 +278,17 @@ user_agent, user_id)`.
   null (the feedback is kept). Binding and tombstoning take the same per-name advisory lock, so a late retry
   and a deletion cannot interleave.
 - Bucket `feedback-screenshots`: private, 5 MB, `image/jpeg` only.
+- The Storage policy helpers live in `kova_policy`, a schema the Data API does not expose, so they cannot be
+  called as RPCs. `anon` and `authenticated` have usage on it (the policies run as the caller):
+  `feedback_screenshot_slot_open` for both, `feedback_screenshot_referenced` and
+  `feedback_screenshot_deletable` for `authenticated` only. Earlier revisions' `public` copies are dropped.
 - Upload policy: the object name must match `^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jpg$`.
   The slot is open while:
   - no feedback row has that id (the apps upload first), or
   - the row points at that same name and is under a day old (a retry; the existing object then fails
     with a 409 duplicate, as before).
 - Delete policy: editors only, only for a tombstoned object that no feedback row points at
-  (`feedback_screenshot_deletable`). A fresh upload whose feedback is still on its way cannot be deleted. Tower calls
+  (`kova_policy.feedback_screenshot_deletable`). A fresh upload whose feedback is still on its way cannot be deleted. Tower calls
   `admin_delete_feedback(ids)`, which returns the screenshot names, and then removes them from Storage.
 - Orphans (unreferenced, older than a day) are claimed (tombstoned) and listed by
   `storage_orphan_screenshots()` (service role).
@@ -262,7 +307,8 @@ user_agent, user_id)`.
 - `tower-push` and `tower-digest` compare secrets in constant time.
 - At dispatch, `tower-push` re-reads the endpoint, keys, subscription topic and admin eligibility.
   TTL 0 asks the provider to drop alerts for offline devices. Test pushes re-check the caller's
-  current Tower access, including MFA. Dead-subscription cleanup matches the endpoint and keys so
+  current Tower access, including MFA, and are limited to 5 an hour per admin
+  (`push_test_allowed(who)`, service role only; over the limit the function returns 429). Dead-subscription cleanup matches the endpoint and keys so
   a newer subscription is kept.
 
 ### 7. Roles
@@ -305,14 +351,27 @@ who has an admin's password or e-mail could enrol their own authenticator and re
 
 - `admin_mfa_status()` tells Tower whether the caller is listed, their role, whether MFA is required, the
   session's `aal`, whether the account's authenticators are `approved`, and how many are `unapproved`.
-- `admin_set_require_mfa(enabled)` is owner-only. Turning it on requires a live `aal2` session
-  associated with an approved factor. Each admin must have at least one verified factor, and owners
-  must explicitly approve all verified factors before enabling the switch.
+- `admin_set_require_mfa(enabled, confirmed_factors uuid[] default null)` is owner-only. Turning it on
+  requires a live `aal2` session associated with an approved factor. Each admin must have at least one
+  verified factor, and owners must explicitly approve all verified factors before enabling the switch.
+- Approvals made while two-factor is optional are **unconfirmed** (`confirmed_at` null): then a password
+  alone can enrol a factor and approve it from the `aal2` session that factor made. Turning the switch on
+  refuses until every unconfirmed approval is listed in `confirmed_factors`. Tower shows each one (admin,
+  authenticator name, date, approver) in the confirmation and sends exactly those ids; an approval made
+  after Tower loaded the list refuses the switch. Approvals made while two-factor is required are confirmed
+  at once. Approvals of factors that no longer exist are dropped when the switch turns on.
 - Afterwards, any new authenticator (a new admin granted while MFA is required, a new phone) waits for an
-  owner: `admin_approve_mfa_factor(factor)`. Tower shows "Waiting for an owner" until then.
+  owner: `admin_approve_mfa_factor(factor)`. Tower shows "Waiting for an owner" until then. An owner whose
+  own new phone is waiting is out of Tower meanwhile, but can still approve it from a session made with an
+  approved factor (`kova_private.owner_for_mfa()` checks the owner role, live session and ban directly), so a
+  sole owner adding a phone is not locked out. `admin_mfa_status()` then returns `can_approve: true` and
+  Tower's waiting screen offers the approval itself. While two-factor is required, an owner can approve their
+  own factor only from a session made with an already approved one: an owner granted later with no approved
+  factor waits for another owner, like any new admin.
 - `admin_reject_mfa_factor(factor)` (owner) removes another admin's authenticator and signs them out
   everywhere: for one nobody recognises, or a lost phone. The admin then enrols a new one, which an owner
-  approves. `admin_mfa_factors()` lists every admin's verified authenticators (name, date, approved).
+  approves. `admin_mfa_factors()` lists every admin's verified authenticators (name, date, approved, approver,
+  confirmed). Tower's Admins page shows the approver and marks unconfirmed approvals.
 - Approvals go when admin access goes: they reference `admin_users` with `on delete cascade`, so an
   approval racing a revocation either fails or is removed with the admin row, never kept for a re-grant.
 - Break-glass for a sole owner who lost their phone: in the SQL editor,
@@ -321,17 +380,19 @@ who has an admin's password or e-mail could enrol their own authenticator and re
 
 ### 9. Grants
 
-- Every function in `public` and `kova_private` (except extension members) is revoked from `PUBLIC`, `anon`
+- Every function in `public`, `kova_private` and `kova_policy` (except extension members) is revoked from `PUBLIC`, `anon`
   and `authenticated`, and granted to `service_role`. Then only these are granted back:
   - **anon + authenticated:** `report_client`, `report_coverage`, `speed_limits_in_box`, `cameras_in_box`,
-    `disabled_regions`, `is_admin` (the view's helper; answers only about the caller),
-    `feedback_screenshot_slot_open`, `feedback_screenshot_referenced` and
-    `feedback_screenshot_deletable` (Storage policy helpers).
-  - **authenticated:** `delete_my_account`, `admin_mfa_status`, and every `admin_*` function except
-    `admin_log`, `admin_audit_trigger` and `admin_touch_updated_at`. Each `admin_*` function checks the
-    caller's role itself.
+    `disabled_regions`, `is_admin` (the view's helper; answers only about the caller), and
+    `kova_policy.feedback_screenshot_slot_open` (Storage upload policy).
+  - **authenticated:** `delete_my_account`, `admin_mfa_status`, `kova_policy.feedback_screenshot_referenced`
+    and `kova_policy.feedback_screenshot_deletable` (Storage read and delete policies), and every `admin_*`
+    function except `admin_log`, `admin_audit_trigger` and `admin_touch_updated_at` whose source calls a
+    role check (`is_admin`, `admin_can_write`, `admin_is_owner`, `kova_private.admin_ok` or
+    `kova_private.owner_for_mfa`). One that does not is skipped with a WARNING (see the pre-flight query).
   - No longer callable by clients: `admin_log`, `is_blocked_reporter`, `client_counted`,
-    `storage_orphan_screenshots` (service role only), and trigger functions (triggers do not need EXECUTE).
+    `storage_orphan_screenshots` and `push_test_allowed` (service role only), and trigger functions
+    (triggers do not need EXECUTE).
 - Default privileges: new functions get no execute for `PUBLIC`/`anon`/`authenticated` (for `postgres`,
   and for `supabase_admin` when the migration may change it).
 - `app_config`: `anon` may select only `(key, value)`. Tower (authenticated) keeps full rows.
@@ -377,17 +438,19 @@ New:
 
 | Function | Who | Returns |
 |---|---|---|
-| `admin_mfa_status()` | signed in | `{listed, role, required, aal, approved, unapproved}` |
-| `admin_set_require_mfa(enabled boolean)` | owner, aal2 and every admin enrolled to enable | void |
-| `admin_mfa_factors()` | admins | `(user_id, factor_id, friendly_name, created_at, approved, approved_at)` |
-| `admin_approve_mfa_factor(factor uuid)` | owner | void |
+| `admin_mfa_status()` | signed in | `{listed, role, required, aal, approved, unapproved, can_approve}` |
+| `admin_set_require_mfa(enabled boolean, confirmed_factors uuid[] default null)` | owner, aal2; to enable, every admin enrolled and approved and every approval made with two-factor optional listed | void |
+| `admin_mfa_factors()` | admins, and owners whose own new factor waits | `(user_id, factor_id, friendly_name, created_at, approved, approved_at, approved_by, confirmed)` |
+| `admin_approve_mfa_factor(factor uuid)` | owner, aal2 through an approved factor (or the factor itself, for their own) | void |
 | `admin_reject_mfa_factor(factor uuid)` | owner, not their own | void |
 | `admin_feedback_contacts(ids uuid[])` | admins (masked for viewers), ≤ 500 ids | `(id, contact)` |
 | `admin_delete_feedback(ids uuid[])` | editors, ≤ 500 | `text[]` screenshot names |
 | `admin_resolve_flagged_report(report uuid, decision text)` | editors | void |
 | `admin_unblock_reporter(target uuid)` | editors | void |
-| `admin_request_ip_source()` | owner | `'cf-connecting-ip'`, `'x-real-ip'`, `'x-forwarded-for'` or `'none'` |
-| `feedback_screenshot_slot_open(name)`, `feedback_screenshot_referenced(name)` | Storage policies | boolean |
+| `admin_request_ip_source()` | owner | text: `'using <header> · cf-connecting-ip <fingerprint> · x-real-ip <fingerprint>'`, where `<header>` is `none`, `cf-connecting-ip` or `x-real-ip` and a fingerprint is 8 hex characters or `-` when the header is absent |
+| `admin_set_ip_header(header text)` | owner | void; `header` is `none`, `cf-connecting-ip` or `x-real-ip` |
+| `kova_policy.feedback_screenshot_slot_open(name)`, `_referenced(name)`, `_deletable(name)` | Storage policies only (not an RPC) | boolean |
+| `push_test_allowed(who uuid)` | service role (`tower-push`) | boolean |
 | `storage_orphan_screenshots(max_rows int)` | service role | `setof text` |
 
 Changed:
@@ -476,8 +539,9 @@ its own clock.
    - Run `select vault.create_secret('<TOWER_PUSH_SECRET>', 'tower_push_secret');`.
    - Then remove the old copy: `delete from kova_private.settings where key = 'push_secret';`.
    - Rotate it the same way if it may have leaked.
-3. **IP header.** Per-address limits for signed-out apps start **off** (`ip_header = none`): until you turn
-   them on, signed-out feedback, error reports and check-ins are held only by the global daily ceilings.
+3. **IP header (same day as the apply).** Per-address limits for signed-out apps start **off**
+   (`ip_header = none`): until you turn them on, signed-out feedback, error reports and check-ins are held
+   only by the signed-out global daily ceilings, which one script can use up for every signed-out user.
    In Tower, System → Security shows `admin_request_ip_source()`, e.g.
    `using none · cf-connecting-ip 1a2b3c4d · x-real-ip -`: for each candidate header, an 8-character
    fingerprint of the address it carried (never the address).
@@ -493,8 +557,10 @@ its own clock.
    - An owner signs in with their authenticator and approves that factor on the Admins page. Verify each
      admin's authenticators (name and date) with them out of band, approve each verified factor
      individually, and remove factors they do not recognise.
-   - An owner using an approved factor turns on "Require two-factor for every admin". The switch
-     checks existing approvals and refuses if any admin lacks an approved factor or has unapproved factors.
+   - An owner using an approved factor turns on "Require two-factor for every admin". Tower lists every
+     approval made while two-factor was optional (admin, authenticator, date, approver): confirm only if you
+     recognise each one, and remove any you do not first. The switch refuses if any admin lacks an approved
+     factor, has unapproved factors, or has an approval you did not confirm.
    - From then on, approve new authenticators on the Admins page only after the admin confirms them to you
      out of band.
 5. **Magic links.**
@@ -508,14 +574,15 @@ its own clock.
    `Content-Security-Policy: frame-ancestors 'none'` as a response header. Test that it is present on
    the production hostname and on every origin that can serve the Tower app. GitHub Pages supports
    only the script fallback, so use a header-capable host if the Pages origin stays reachable.
-7. **Edge Functions.** Deploy `tower-push` and `tower-digest` from this branch. The first digest run
-   removes orphaned screenshots older than a day.
+7. **Edge Functions.** Deploy `tower-push` and `tower-digest` from this branch (both pin
+   `supabase-js@2.49.1`). The first digest run removes orphaned screenshots older than a day.
 
 ## Trade-offs to know
 
-- The global ceilings protect cost and storage, but someone determined can use them up. For example, 300
-  screenshot uploads from many IPs block screenshots for everyone for up to 24 hours (the window rolls), and
-  the `rate_hits` daily ceilings until the next UTC day. The values sit far above current volume; raise them in the migration if real traffic nears them.
+- The global ceilings protect cost and storage, but someone determined can use them up. Signed-in and
+  signed-out callers have separate ceilings, so a signed-out script blocks only signed-out use (until the
+  next UTC day, or for screenshots up to 24 hours as the window rolls); filling the signed-in ceilings needs
+  many accounts, each held to its own limit (reports: 3 an hour in an account's first day). The values sit far above current volume; raise them in the migration if real traffic nears them.
 - A signed-out check-in may still update the version of an install bound to an account. It needs the
   install's random UUID, and it cannot change the binding.
 - The remaining `NOT VALID` checks (report sanity, sync size caps) hold new and updated rows only; old rows
@@ -536,12 +603,16 @@ its own clock.
 3. Applies 0003–0026: this checkout's migrations, plus 0021–0026 from `origin/feat/android-sync` and
    `origin/feat/ios-b81-sync` when fetched. `--main` skips those.
 4. Seeds pre-0027 data, then applies 0027 twice (rerunnable).
-5. Runs `0027_security_test.sql`, about 240 assertions made as anon, drivers, viewer, editor, owner and
+5. Runs `0027_security_test.sql`, 294 assertions made as anon, drivers, viewer, editor, owner and
    the service role.
-6. Applies the rollback and runs `0027_rollback_test.sql`.
-7. Re-applies 0027 and runs the tests again.
-8. Runs two two-session races: two owners leaving at once (`0027_owner_race_test.sh`) and a report hidden
-   while its author's delete waits (`0027_report_race_test.sh`).
+6. Applies the rollback and runs `0027_rollback_test.sql` (13 checks).
+7. Recreates the approvals table as an earlier 0027 revision left it (`fixtures/earlier_0027_mfa_approvals.sql`),
+   re-applies 0027 and runs the 294 assertions again.
+8. Runs five concurrency tests (seven checks) in separate sessions: two owners leaving at once
+   (`0027_owner_race_test.sh`); a report hidden while its author's delete waits, and a decision racing the
+   author's account deletion (`0027_report_race_test.sh`); two uploads for the last screenshot slot
+   (`0027_screenshot_race_test.sh`); three flags at once, and a flag waiting for the report's row lock
+   (`0027_flag_race_test.sh`); an MFA approval racing revocation (`0027_mfa_race_test.sh`).
 
 `KEEP=1` leaves the cluster running for inspection.
 
@@ -566,7 +637,8 @@ It keeps everything no app depends on and that would re-open a finding:
 - `admin_log` as internal and the `viewer` default;
 - the push throttle, generic text and admin FK;
 - the Vault-based digest job;
-- the new admin RPCs;
+- the new admin RPCs and `push_test_allowed`;
+- feedback deletes only through `admin_delete_feedback` (no REST delete);
 - the `hidden_at` columns;
 - the revoked unused grants;
 - the pinned `search_path` on every definer function, and no `CREATE` on `public` for API roles.
