@@ -48,6 +48,7 @@ if [ "$mode" != "--main" ]; then
         done
     done
 fi
+run "pre-0027 data" "$here/fixtures/before_0027.sql"
 run_quiet_notices "0027 (first run)" "$repo/supabase/migrations/0027_security_hardening.sql"
 run_quiet_notices "0027 (second run)" "$repo/supabase/migrations/0027_security_hardening.sql"
 run_quiet_notices "0027 tests" "$here/0027_security_test.sql"

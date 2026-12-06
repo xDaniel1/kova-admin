@@ -1,0 +1,16 @@
+-- Rows that exist before 0027 and that the migration must clean up or keep. Checked in 0027_security_test.sql.
+insert into auth.users (id, email, created_at) values
+    ('00000000-0000-0000-0000-0000000000d1', 'legacy-admin@kova.test', now() - interval '90 days'),
+    ('00000000-0000-0000-0000-0000000000d2', 'former-admin@kova.test', now() - interval '90 days');
+insert into public.admin_users (user_id, role) values ('00000000-0000-0000-0000-0000000000d1', 'owner');
+-- An audit row with a deleted account's full e-mail (0005's admin_delete_user wrote these).
+insert into public.admin_audit_log (actor, action, target_type, target_id, details)
+values ('00000000-0000-0000-0000-0000000000d1', 'user_deleted', 'user', '00000000-0000-0000-0000-0000000000e9', '{"email": "gone.user@example.org"}');
+-- Push devices: one fine, one on an unknown host, one whose owner is no longer an admin.
+insert into public.push_subscriptions (user_id, endpoint, p256dh, auth) values
+    ('00000000-0000-0000-0000-0000000000d1', 'https://fcm.googleapis.com/fcm/send/legacy-ok', 'k', 'a'),
+    ('00000000-0000-0000-0000-0000000000d1', 'https://push.example.net/legacy-bad-host', 'k', 'a'),
+    ('00000000-0000-0000-0000-0000000000d2', 'https://fcm.googleapis.com/fcm/send/legacy-orphan', 'k', 'a');
+-- A feedback row whose screenshot does not follow the '<id>.jpg' rule (kept: the check is NOT VALID).
+insert into public.feedback (id, kind, message, screenshot_path)
+values ('dddddddd-0000-0000-0000-000000000001', 'bug', 'legacy', 'Legacy-Name.JPG');

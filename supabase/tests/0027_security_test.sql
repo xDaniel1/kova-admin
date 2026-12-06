@@ -64,6 +64,17 @@ insert into public.blocked_reporters (user_id, reason) values ('00000000-0000-00
 insert into public.sync_snapshots (user_id, favorites, recents) values ('00000000-0000-0000-0000-0000000000b1', '[{"title":"Home"}]', '[]');
 
 -- =====================================================================================================
+-- 0. Existing data (fixtures/before_0027.sql)
+-- =====================================================================================================
+select test.ok((select details ->> 'email' from public.admin_audit_log where target_id = '00000000-0000-0000-0000-0000000000e9') = 'g•••@example.org',
+               'old audit rows have their e-mail masked');
+select test.ok(exists (select 1 from public.push_subscriptions where endpoint like '%legacy-ok')
+               and not exists (select 1 from public.push_subscriptions where endpoint like '%legacy-bad-host' or endpoint like '%legacy-orphan'),
+               'push devices on unknown hosts or without admin access are removed, others kept');
+select test.ok(exists (select 1 from public.feedback where id = 'dddddddd-0000-0000-0000-000000000001' and screenshot_path = 'Legacy-Name.JPG'),
+               'existing feedback is kept even when its screenshot name predates the rule');
+
+-- =====================================================================================================
 -- 1. Traffic reports
 -- =====================================================================================================
 select test.as_('anon');
@@ -311,7 +322,7 @@ insert into public.push_subscriptions (user_id, endpoint, p256dh, auth) values (
 insert into public.push_subscriptions (user_id, endpoint, p256dh, auth) values ('00000000-0000-0000-0000-0000000000a1', 'https://fcm.googleapis.com/fcm/send/abc', 'k', 'a');
 select test.as_('postgres');
 delete from public.admin_users where user_id = '00000000-0000-0000-0000-0000000000a1';
-select test.ok(not exists (select 1 from public.push_subscriptions), 'devices go with admin access');
+select test.ok(not exists (select 1 from public.push_subscriptions where user_id = '00000000-0000-0000-0000-0000000000a1'), 'devices go with admin access');
 insert into public.admin_users (user_id, role) values ('00000000-0000-0000-0000-0000000000a1', 'owner');
 select test.ok((select role from public.admin_users where user_id = '00000000-0000-0000-0000-0000000000a1') = 'owner', 'owner restored');
 

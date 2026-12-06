@@ -763,6 +763,12 @@ as $$ declare target_email text; begin
     delete from auth.users where id = target;
 end $$;
 
+-- Audit rows written before this migration kept a deleted account's e-mail in full, and every admin
+-- (viewers included) can read the log. Mask them like new rows.
+update public.admin_audit_log
+   set details = jsonb_set(details, '{email}', to_jsonb(kova_private.mask_email(details ->> 'email')))
+ where details ? 'email' and jsonb_typeof(details -> 'email') = 'string' and details ->> 'email' not like '%•••@%';
+
 drop function if exists public.admin_grant(uuid);
 create or replace function public.admin_grant(target uuid, new_role text default 'viewer')
 returns void language plpgsql security definer set search_path = ''
