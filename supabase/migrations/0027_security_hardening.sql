@@ -75,7 +75,8 @@ as $$ select coalesce((select s.value from kova_private.settings s where s.key =
 -- No foreign key to auth.mfa_factors (owned by Supabase Auth); factor ids are random and never reused.
 create table if not exists kova_private.admin_mfa_approvals (
     factor_id uuid primary key,
-    user_id uuid not null references auth.users (id) on delete cascade,
+    -- A concurrent revocation must remove or prevent the approval before a subsequent grant.
+    user_id uuid not null references public.admin_users (user_id) on delete cascade,
     approved_by uuid references auth.users (id) on delete set null,
     approved_at timestamptz not null default now()
 );
@@ -910,8 +911,7 @@ do $$ begin
         select o.id, o.created_at, o.owner, 'u:' || o.owner::text from storage.objects o
          where o.bucket_id = 'feedback-screenshots' and o.created_at > clock_timestamp() - interval '1 day'
         on conflict (object_id) do nothing;
-        execute 'drop trigger if exists kova_screenshot_upload on storage.objects';
-        execute $t$create trigger kova_screenshot_upload after insert on storage.objects
+        execute $t$create or replace trigger kova_screenshot_upload after insert on storage.objects
                    for each row when (new.bucket_id = 'feedback-screenshots')
                    execute function kova_private.guard_screenshot_upload()$t$;
         -- Existing admin reads stay available for attached screenshots and for completed cleanup.
@@ -1079,8 +1079,7 @@ as $$ begin
 end $$;
 drop trigger if exists tower_push on public.feedback;
 create trigger tower_push after insert on public.feedback for each row execute function kova_private.push_on_feedback();
-drop trigger if exists tower_push on auth.users;
-create trigger tower_push after insert on auth.users for each row execute function kova_private.push_on_signup();
+create or replace trigger tower_push after insert on auth.users for each row execute function kova_private.push_on_signup();
 
 -- ===========================================================================================
 -- 7. Roles
@@ -1107,16 +1106,6 @@ create trigger keep_an_owner_update after update on public.admin_users referenci
 drop trigger if exists keep_an_owner_delete on public.admin_users;
 create trigger keep_an_owner_delete after delete on public.admin_users referencing old table as old_rows
     for each statement execute function kova_private.keep_an_owner();
-
--- Owner approvals of authenticators end with admin access: a re-granted admin's factors are approved again.
-create or replace function kova_private.drop_mfa_approvals()
-returns trigger language plpgsql security definer set search_path = ''
-as $$ begin
-    delete from kova_private.admin_mfa_approvals a where a.user_id = old.user_id;
-    return null;
-end $$;
-drop trigger if exists drop_mfa_approvals on public.admin_users;
-create trigger drop_mfa_approvals after delete on public.admin_users for each row execute function kova_private.drop_mfa_approvals();
 
 -- Internal: only the admin_* functions (running as owner) write the audit log.
 create or replace function public.admin_log(action text, target_type text, target_id text, details jsonb default null)

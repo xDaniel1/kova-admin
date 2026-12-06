@@ -85,8 +85,15 @@ Check the Auth and Storage schema permissions before applying. The last query li
 -- These privileges are required for the functions and the Storage trigger.
 select has_table_privilege('postgres', 'auth.mfa_factors', 'select') as factors_read,
        has_table_privilege('postgres', 'auth.mfa_factors', 'delete') as factors_delete,
-       has_table_privilege('postgres', 'auth.sessions', 'select,delete') as sessions_access,
-       has_table_privilege('postgres', 'storage.objects', 'select,trigger') as storage_access;
+       has_table_privilege('postgres', 'auth.sessions', 'select') as sessions_read,
+       has_table_privilege('postgres', 'auth.sessions', 'delete') as sessions_delete,
+       has_table_privilege('postgres', 'auth.users', 'trigger') as auth_trigger,
+       has_table_privilege('postgres', 'storage.objects', 'select') as storage_read,
+       has_table_privilege('postgres', 'storage.objects', 'trigger') as storage_trigger;
+-- A managed project may delegate Storage policy DDL through supautils.policy_grants.
+select pg_get_userbyid(relowner) as storage_objects_owner,
+       pg_has_role('postgres', relowner, 'USAGE') as postgres_has_owner_privileges
+  from pg_class where oid = 'storage.objects'::regclass;
 select table_schema, table_name, column_name
   from information_schema.columns
  where (table_schema, table_name, column_name) in (
@@ -97,6 +104,11 @@ select table_schema, table_name, column_name
 select a.user_id, a.role from public.admin_users a
  where not exists (select 1 from auth.mfa_factors f where f.user_id = a.user_id and f.status = 'verified');
 ```
+
+Rehearse the apply and rollback on a Supabase staging project with the same Auth and Storage versions.
+Verify that the migration role can replace the Storage policies and create the object trigger. Run the
+signed-in upload and signed-out proof flows through the Storage and REST APIs, including a quota refusal.
+Confirm that the Storage commit receives the trusted IP header before counting on the per-IP screenshot limit.
 
 ## What changed
 
@@ -181,15 +193,12 @@ burst of new flags could push older hidden reports out of view.
 | reports | 10 / h | 5,000 | 429 |
 | flags | 10 / h | 2,000 | 429 |
 | feedback | 10 / h | 1,000 | 429 |
-| screenshot uploads | 10 in any rolling hour per account (signed out: none) | 60 in any rolling hour and 300 in any rolling 24 hours | upload refused (403) |
+| screenshot uploads | 10 per rolling hour per account or available trusted IP | 60 per rolling hour and 300 per rolling 24h, including at most 30 signed-out uploads per hour | Storage refusal |
 | client_errors | 30 / h | 20,000 | row dropped, 201 |
 | report_client | 60 / h per caller, then 30 / h per install | 500,000 | ignored |
-| report_coverage | 60 / h per caller, then 30 / h per install | 200,000 | ignored |
+| report_coverage | 60 / h per caller, then 30 / h per install | 200,000 calls and 5,000,000 submitted cells | ignored |
 
-Windows for `rate_hits` limits are fixed (the hour or day they fall in, UTC); screenshot quotas count stored
-objects over the last 60 minutes or 24 hours, so they roll. For `report_client` and `report_coverage` the
-caller's limit and the global ceiling are checked first and the per-install counter only for admitted calls:
-a call over its limit writes no new counter, however many made-up install ids it sends.
+Windows for `rate_hits` are fixed to UTC hours and days. Screenshot upload records use rolling windows.
 
 ### 4. client_errors
 
@@ -441,7 +450,8 @@ ignored silently.
 **report_coverage.** Send number fields only, ≤ 100 cells a call.
 
 **Boxes.** `speed_limits_in_box` / `cameras_in_box` need finite, ordered corners and ≤ 0.6° a side. Split
-larger views into tiles. Every app already uses ≤ 0.5°.
+larger views into tiles. Every app already uses ≤ 0.5°. The RPC cap applies to RPC calls.
+The web app also reads public speed-limit data directly with its own spatial and row limits.
 
 **app_config.** Signed-out reads must select `key,value`; this is what all apps do. `select=*` as anon
 returns 401.

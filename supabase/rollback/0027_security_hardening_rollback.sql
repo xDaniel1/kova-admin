@@ -119,10 +119,12 @@ drop function if exists public.feedback_guard();
 drop trigger if exists feedback_screenshot_bind on public.feedback;
 drop function if exists public.feedback_screenshot_bind();
 alter table public.feedback drop constraint if exists feedback_screenshot_path_bound;
+-- The 0027-owned function has one dependent trigger. Removing it also removes the trigger
+-- without requiring ownership of the managed Storage table.
+drop function if exists kova_private.guard_screenshot_upload() cascade;
 grant select on public.feedback to authenticated;  -- every column again, contact included ("Admins read" decides)
 do $$ begin
     if to_regclass('storage.objects') is not null then
-        execute 'drop trigger if exists kova_screenshot_upload on storage.objects';
         execute 'drop policy if exists "Kova screenshot visibility" on storage.objects';
         execute 'drop policy if exists "Anyone can upload feedback screenshots" on storage.objects';
         execute $p$create policy "Anyone can upload feedback screenshots" on storage.objects for insert to anon, authenticated

@@ -32,6 +32,8 @@ insert into auth.users (id, email, created_at) values
 select rbtest.ok((select coalesce(array_to_string(reloptions, ','), '') like '%security_invoker=true%' and coalesce(array_to_string(reloptions, ','), '') not like '%security_barrier%'
                   from pg_class where oid = 'public.traffic_reports'::regclass), 'traffic_reports is the 0008 invoker view again');
 select rbtest.ok((select value from kova_private.settings where key = 'require_admin_mfa') = 'false', 'admin MFA is off');
+select rbtest.ok(not exists (select 1 from pg_trigger where tgrelid = 'storage.objects'::regclass and tgname = 'kova_screenshot_upload'),
+                 'rollback removes the Storage quota trigger');
 
 -- Reports as before: twelve in a row, client time and id accepted.
 select rbtest.as_('00000000-0000-0000-0000-0000000000c1');
