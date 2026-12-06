@@ -2,6 +2,10 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<!-- No inline scripts or handlers; scripts only from this origin (supabase-js is vendored). style-src keeps
+     'unsafe-inline' for the style="" attributes pages render. frame-ancestors cannot be set from a meta tag:
+     Tower should also be served with Content-Security-Policy: frame-ancestors 'none' where the host allows it. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: https://*.googleusercontent.com https://fbumdslhguoytlhlrkyr.supabase.co; connect-src 'self' https://fbumdslhguoytlhlrkyr.supabase.co wss://fbumdslhguoytlhlrkyr.supabase.co https://api.github.com https://kovamaps.com https://app.kovamaps.com; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'self'; object-src 'none'; upgrade-insecure-requests">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="referrer" content="no-referrer">
 <meta name="robots" content="noindex, nofollow">
@@ -38,7 +42,6 @@
 <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0d1117" media="(prefers-color-scheme: dark)">
 <link rel="preconnect" href="https://fbumdslhguoytlhlrkyr.supabase.co" crossorigin>
-<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
 <link rel="modulepreload" href="./js/app.js">
 <link rel="modulepreload" href="./js/util.js">
 <link rel="modulepreload" href="./js/api.js">
@@ -46,14 +49,10 @@
 <link rel="modulepreload" href="./js/records.js">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=optional" media="print" onload="this.media='all'">
-<noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=optional"></noscript>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=optional">
 <link rel="stylesheet" href="./styles.css">
-<script>
-// Apply the saved theme before first paint so there is no flash.
-try { const t = localStorage.getItem('tower-theme'); if (t) document.documentElement.dataset.theme = t; } catch {}
-</script>
-<script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.49.1/dist/umd/supabase.min.js"></script>
+<script src="./js/theme-boot.js"></script>
+<script defer src="./vendor/supabase-js-2.49.1/supabase.js"></script>
 <script defer src="./config.js"></script>
 <script type="module" src="./js/app.js"></script>
 </head>
