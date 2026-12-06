@@ -266,3 +266,7 @@ tbody tr{transition:background .1s}tbody tr:hover td{background:color-mix(in srg
   .hero h1{font-size:26px}.tile strong{font-size:23px}
   #nav a[aria-current=page]::before{left:-14px}
 }
+/* Security (0027): editor decisions on flagged reports; owner-only actions (signing users out, admin access, deleting accounts, the MFA rule). */
+body.role-viewer main [data-resolve]{pointer-events:none;opacity:.4}
+body:not(.role-owner) .owner-only{display:none!important}
+.mfa-qr{display:block;width:180px;height:180px;margin:8px 0;background:#fff;border-radius:10px;padding:8px}

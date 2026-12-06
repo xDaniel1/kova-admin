@@ -47,12 +47,14 @@
 <link rel="modulepreload" href="./js/api.js">
 <link rel="modulepreload" href="./js/icons.js">
 <link rel="modulepreload" href="./js/records.js">
+<link rel="modulepreload" href="./js/auth-url.js">
+<link rel="modulepreload" href="./js/mfa.js">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=optional">
 <link rel="stylesheet" href="./styles.css">
 <script src="./js/theme-boot.js"></script>
-<script defer src="./vendor/supabase-js-2.49.1/supabase.js"></script>
+<script defer src="./vendor/supabase-js-2.49.1/supabase.js" integrity="sha384-tuevtT+97g9yLeuT/m52ejUJbc0hzsN6MPLiQEccySreiGjrcgk2tMBJR7/l6HGM"></script>
 <script defer src="./config.js"></script>
 <script type="module" src="./js/app.js"></script>
 </head>
@@ -97,6 +99,14 @@
           <button id="verify-code" class="primary">Sign in</button>
           <button type="button" id="code-back" class="ghost sm">Use a different email</button>
         </form>
+      </section>
+      <section id="mfa" class="card login" hidden>
+        <div class="login-brand"><span class="brand-mark" aria-hidden="true">K</span><span class="eyebrow">Kova Tower</span></div>
+        <h2 id="mfa-title">Two-factor code</h2>
+        <p class="muted" id="mfa-text"></p>
+        <div id="mfa-enrol" hidden><img id="mfa-qr" class="mfa-qr" alt="QR code that adds Kova Tower to an authenticator app"><p class="muted small">Can't scan it? Enter this key in the app: <code id="mfa-secret"></code></p></div>
+        <form id="mfa-form" class="stack"><label>6-digit code<input id="mfa-code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]{6,7}" maxlength="7" required></label><button id="mfa-verify" class="primary">Verify</button></form>
+        <button type="button" id="mfa-cancel" class="ghost sm">Sign out</button>
       </section>
       <div id="outlet"></div>
     </main>

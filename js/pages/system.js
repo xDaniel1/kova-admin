@@ -4,6 +4,8 @@ import { html, raw, qs, qsa, fmtDate, fmtNum, fmtBytes, rel, table, badge, upgra
 import * as api from '../api.js';
 import { versionsCard, loadSiteLive } from '../versions.js';
 import * as push from '../push.js';
+import * as mfa from '../mfa.js';
+import { state } from '../app.js';
 
 export default async function system(ctx) {
   let s;
@@ -21,6 +23,7 @@ export default async function system(ctx) {
     </div>
     <div data-versions style="margin-top:18px"></div>
     <section class="card" style="margin-top:18px" data-sources><div class="card-head"><h2>Install sources · 30 days</h2><span class="muted small">Every build that checked in, and whether it counts</span></div><div data-sources-body><p class="loading">Loading…</p></div></section>
+    <section class="card" style="margin-top:18px" data-security><div class="card-head"><h2>Security</h2><span class="muted small">Two-factor sign-in for Tower</span></div><div data-security-body><p class="loading">Checking…</p></div></section>
     <section class="card" style="margin-top:18px" data-push><div class="card-head"><h2>Notifications on this device</h2><span data-push-badge></span></div><div data-push-body><p class="loading">Checking…</p></div></section>
     <section class="card" style="margin-top:18px"><div class="card-head"><h2>Tower on your iPhone</h2>${matchMedia('(display-mode: standalone)').matches || navigator.standalone ? badge('Installed here', 'ok') : ''}</div>
       <ol class="steps"><li>Open <strong>tower.kovamaps.com</strong> in Safari on the iPhone.</li><li>Tap Share, then <strong>Add to Home Screen</strong>, then Add.</li><li>Open Tower from the new icon and sign in with Google, or request an email link and paste it in (press and hold <em>Sign in</em> in the email, Copy Link).</li></ol>
@@ -35,6 +38,7 @@ export default async function system(ctx) {
         <p class="muted small" style="margin-top:14px">Generated ${fmtDate(s.generated_at)}. <a href="#/system">Refresh</a></p></section>
     </div>`.s;
   renderPush(ctx);
+  renderSecurity(ctx);
   renderSources(ctx);
   api.versions().then(v => { if (ctx.alive()) { const host = qs('[data-versions]', ctx.el); host.innerHTML = versionsCard(v, { detailed: true }).s; loadSiteLive(host, v.released); } }).catch(e => { if (!e.needsUpgrade) ctx.fail(e); });
   qs('[data-purge]', ctx.el).onsubmit = async e => {
@@ -42,6 +46,63 @@ export default async function system(ctx) {
     if (!confirm(`Permanently delete every traffic report older than ${days} days? This cannot be undone.`)) return;
     const b = e.currentTarget.querySelector('button'); b.disabled = true;
     try { const n = await api.purgeReports(days); ctx.notice(`${n} report${n === 1 ? '' : 's'} purged.`); await ctx.refreshStats(); if (ctx.alive()) await system(ctx); } catch (err) { ctx.fail(err); b.disabled = false; }
+  };
+}
+
+// Two-factor for the signed-in admin, the owner's switch that requires it for everyone (0027), and which
+// request header the database rate limits key signed-out apps on.
+async function renderSecurity(ctx) {
+  const card = ctx.el.querySelector('[data-security]'); if (!card) return;
+  const body = card.querySelector('[data-security-body]'), db = api.client();
+  let f, aal, who, ipSource = null;
+  try { [f, aal, who] = await Promise.all([mfa.factors(db), mfa.assurance(db), api.whoami().catch(() => null)]); }
+  catch (e) { if (ctx.alive()) body.innerHTML = html`<p class="muted">Two-factor status is unavailable: ${e.message}</p>`; return; }
+  if (state.role === 'owner') { try { ipSource = await api.requestIpSource(); } catch { ipSource = null; } }
+  if (!ctx.alive()) return;
+  const enrolled = f.verified.length > 0, level = aal?.currentLevel || 'aal1';
+  const known = !!who && 'mfa_required' in who, required = known && !!who.mfa_required;
+  body.innerHTML = html`<dl class="kv">
+      <dt>Your two-factor</dt><dd>${enrolled ? html`${badge('On', 'ok')} <span class="muted small">${level === 'aal2' ? 'this session used a code' : 'this session has not used a code yet'}</span>` : badge('Off')}</dd>
+      <dt>Required for every admin</dt><dd>${known ? (required ? badge('Yes', 'ok') : badge('No')) : html`<span class="muted small">Needs migration 0027</span>`}</dd>
+      ${ipSource ? html`<dt>Rate limits key signed-out apps on</dt><dd><span class="mono">${ipSource}</span>${ipSource === 'none' ? html` <span class="muted small">No client IP header reaches the database, so only the global daily limits apply. Report this.</span>` : ''}</dd>` : ''}
+    </dl>
+    <div data-enrol hidden style="margin-top:12px"><p class="muted small" style="margin:0">Scan with an authenticator app (1Password, Google Authenticator, Authy…), then enter the 6-digit code it shows.</p>
+      <img data-qr class="mfa-qr" alt="QR code that adds Kova Tower to an authenticator app"><p class="muted small">Or enter this key: <code data-secret></code></p>
+      <form class="row" data-enrol-form><input data-code inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]{6,7}" maxlength="7" required placeholder="123456" style="max-width:140px"><button class="sm">Turn on</button></form></div>
+    <div class="row" style="margin-top:12px">
+      ${enrolled ? html`<button type="button" class="sm ghost" data-mfa-remove>Remove two-factor</button>` : html`<button type="button" class="sm" data-mfa-enrol>Set up two-factor</button>`}
+      ${known ? html`<button type="button" class="sm owner-only" data-mfa-require="${required ? 'off' : 'on'}">${required ? 'Stop requiring two-factor' : 'Require two-factor for every admin'}</button>` : ''}
+    </div>
+    <p class="muted small owner-only" style="margin:10px 0 0">When required, every admin must enter a code (or set one up) before Tower opens. Turn it on from a session where you entered your own code.</p>`;
+  const again = () => { if (ctx.alive()) renderSecurity(ctx); };
+  const enrolBtn = body.querySelector('[data-mfa-enrol]');
+  if (enrolBtn) enrolBtn.onclick = async () => {
+    enrolBtn.disabled = true;
+    try {
+      const e = await mfa.startEnrol(db); if (!ctx.alive()) return;
+      const box = body.querySelector('[data-enrol]'), qr = box.querySelector('[data-qr]');
+      qr.hidden = !e.qr; if (e.qr) qr.src = e.qr;
+      box.querySelector('[data-secret]').textContent = e.secret; box.hidden = false; enrolBtn.hidden = true;
+      const form = box.querySelector('[data-enrol-form]');
+      form.onsubmit = async ev => { ev.preventDefault(); const b = form.querySelector('button'); b.disabled = true;
+        try { await mfa.verifyCode(db, e.id, form.querySelector('[data-code]').value); ctx.notice('Two-factor is on.'); again(); } catch (err) { ctx.fail(err); b.disabled = false; } };
+    } catch (err) { ctx.fail(err); enrolBtn.disabled = false; }
+  };
+  const removeBtn = body.querySelector('[data-mfa-remove]');
+  if (removeBtn) removeBtn.onclick = async () => {
+    if (level !== 'aal2') { ctx.fail(new Error('Sign out and back in with your code first: removing two-factor needs a session that used it.')); return; }
+    if (required) { ctx.fail(new Error('Two-factor is required for every admin, so it cannot be removed. An owner can stop requiring it first.')); return; }
+    if (!confirm('Remove two-factor from your account?')) return;
+    removeBtn.disabled = true;
+    try { for (const x of f.verified) await mfa.remove(db, x.id); ctx.notice('Two-factor removed.'); again(); } catch (err) { ctx.fail(err); removeBtn.disabled = false; }
+  };
+  const requireBtn = body.querySelector('[data-mfa-require]');
+  if (requireBtn) requireBtn.onclick = async () => {
+    const on = requireBtn.dataset.mfaRequire === 'on';
+    if (on && (!enrolled || level !== 'aal2')) { ctx.fail(new Error('Set up two-factor and sign in with a code first, so you are not locked out.')); return; }
+    if (!confirm(on ? 'Require two-factor for every admin? Admins without it will be asked to set it up when they next open Tower.' : 'Stop requiring two-factor for admins?')) return;
+    requireBtn.disabled = true;
+    try { await api.setRequireMfa(on); ctx.notice(on ? 'Two-factor is now required.' : 'Two-factor is now optional.'); again(); } catch (err) { ctx.fail(err); requireBtn.disabled = false; }
   };
 }
 
