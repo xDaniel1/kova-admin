@@ -80,6 +80,20 @@ create table if not exists kova_private.admin_mfa_approvals (
     approved_by uuid references auth.users (id) on delete set null,
     approved_at timestamptz not null default now()
 );
+-- A database that ran an earlier revision of 0027 (a staging rehearsal) has this table keyed to auth.users,
+-- with a trigger that deleted approvals after the admin row went. That trigger runs too late to stop an
+-- approval racing the revocation, so move the key to admin_users and drop the trigger.
+do $$ begin
+    if not exists (select 1 from pg_constraint where conrelid = 'kova_private.admin_mfa_approvals'::regclass
+                     and contype = 'f' and confrelid = 'public.admin_users'::regclass) then
+        delete from kova_private.admin_mfa_approvals a where not exists (select 1 from public.admin_users u where u.user_id = a.user_id);
+        alter table kova_private.admin_mfa_approvals drop constraint if exists admin_mfa_approvals_user_id_fkey;
+        alter table kova_private.admin_mfa_approvals add constraint admin_mfa_approvals_user_id_fkey
+            foreign key (user_id) references public.admin_users (user_id) on delete cascade;
+    end if;
+end $$;
+drop trigger if exists drop_mfa_approvals on public.admin_users;
+drop function if exists kova_private.drop_mfa_approvals();
 revoke all on kova_private.admin_mfa_approvals from public, anon, authenticated;
 
 create or replace function kova_private.mfa_factors_approved(uid uuid)

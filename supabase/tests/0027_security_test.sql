@@ -760,6 +760,15 @@ select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2');
 select public.admin_revoke('00000000-0000-0000-0000-0000000000b4');
 select test.as_('postgres');
 select test.ok(not exists (select 1 from kova_private.admin_mfa_approvals where user_id = '00000000-0000-0000-0000-0000000000b4'), 'approvals end with admin access');
+select test.ok(exists (select 1 from pg_constraint where conrelid = 'kova_private.admin_mfa_approvals'::regclass and contype = 'f'
+                        and confrelid = 'public.admin_users'::regclass and confdeltype = 'c')
+               and not exists (select 1 from pg_constraint where conrelid = 'kova_private.admin_mfa_approvals'::regclass and contype = 'f'
+                        and confrelid = 'auth.users'::regclass and conkey = (select array_agg(attnum) from pg_attribute
+                                where attrelid = 'kova_private.admin_mfa_approvals'::regclass and attname = 'user_id'))
+               and not exists (select 1 from pg_trigger where tgrelid = 'public.admin_users'::regclass and tgname = 'drop_mfa_approvals')
+               and to_regprocedure('kova_private.drop_mfa_approvals()') is null
+               and not exists (select 1 from kova_private.admin_mfa_approvals a where not exists (select 1 from public.admin_users u where u.user_id = a.user_id)),
+               'approvals are keyed to admin_users (earlier revisions upgraded, orphans dropped)');
 select test.as_('00000000-0000-0000-0000-0000000000b2', 'aal1');
 select test.ok(not (public.admin_mfa_status() ->> 'listed')::boolean, 'drivers are unaffected by the admin MFA rule');
 select test.as_('00000000-0000-0000-0000-0000000000a2', 'aal2');

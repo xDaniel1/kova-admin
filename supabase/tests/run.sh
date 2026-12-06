@@ -55,6 +55,7 @@ run_quiet_notices "0027 tests" "$here/0027_security_test.sql"
 if [ -f "$repo/supabase/rollback/0027_security_hardening_rollback.sql" ]; then
     run_quiet_notices "0027 rollback" "$repo/supabase/rollback/0027_security_hardening_rollback.sql"
     run_quiet_notices "rollback checks" "$here/0027_rollback_test.sql"
+    run "approvals as an earlier 0027 revision left them" "$here/fixtures/earlier_0027_mfa_approvals.sql"
     run_quiet_notices "0027 (after rollback)" "$repo/supabase/migrations/0027_security_hardening.sql"
     run_quiet_notices "0027 tests (after rollback and re-apply)" "$here/0027_security_test.sql"
 fi

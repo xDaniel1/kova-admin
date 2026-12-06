@@ -109,6 +109,9 @@ Rehearse the apply and rollback on a Supabase staging project with the same Auth
 Verify that the migration role can replace the Storage policies and create the object trigger. Run the
 signed-in upload and signed-out proof flows through the Storage and REST APIs, including a quota refusal.
 Confirm that the Storage commit receives the trusted IP header before counting on the per-IP screenshot limit.
+If the rehearsal project ran an earlier revision of 0027, apply this revision over it: it re-keys
+`kova_private.admin_mfa_approvals` to `admin_users`, drops the old `drop_mfa_approvals` trigger, and removes
+approvals whose admin is gone.
 
 ## What changed
 
@@ -310,7 +313,8 @@ who has an admin's password or e-mail could enrol their own authenticator and re
 - `admin_reject_mfa_factor(factor)` (owner) removes another admin's authenticator and signs them out
   everywhere: for one nobody recognises, or a lost phone. The admin then enrols a new one, which an owner
   approves. `admin_mfa_factors()` lists every admin's verified authenticators (name, date, approved).
-- Approvals go when admin access goes (`admin_users` delete).
+- Approvals go when admin access goes: they reference `admin_users` with `on delete cascade`, so an
+  approval racing a revocation either fails or is removed with the admin row, never kept for a re-grant.
 - Break-glass for a sole owner who lost their phone: in the SQL editor,
   `update kova_private.settings set value = 'false' where key = 'require_admin_mfa';`, then sign in, set up
   a new authenticator and approve it. Remove the lost factor before requiring two-factor again.
