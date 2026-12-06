@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { html, raw, table, extLink, safeURL, safeImageURL, isRaw, upgradeCard } from '../js/util.js';
 import { icon } from '../js/icons.js';
 import { readCallback, callbackMessage, parsePastedSignIn } from '../js/auth-url.js';
-import { gateFor } from '../js/mfa.js';
+import { gateFor, wipeEnrolment, mustReaccept } from '../js/mfa.js';
 
 let failed = 0, passed = 0;
 const ok = (c, m) => { if (c) passed++; else { failed++; console.log('FAIL ' + m); } };
@@ -55,6 +55,29 @@ eq(gateFor({ listed: true, required: false, aal: 'aal1' }, { currentLevel: 'aal1
 eq(gateFor({ listed: true, required: true, aal: 'aal1' }, { currentLevel: 'aal1', nextLevel: 'aal1' }), 'enrol', 'required, no factor: set one up');
 eq(gateFor({ listed: true, required: true, aal: 'aal2' }, { currentLevel: 'aal2', nextLevel: 'aal2' }), 'none', 'aal2 session passes');
 eq(gateFor(null, null), 'none', 'database without 0027 and no MFA info: no gate');
+eq(gateFor({ listed: true, required: true, aal: 'aal2', approved: false }, { currentLevel: 'aal2', nextLevel: 'aal2' }), 'approval',
+  'required, aal2 with an authenticator no owner approved: wait for an owner');
+eq(gateFor({ listed: true, required: true, aal: 'aal1', approved: false }, { currentLevel: 'aal1', nextLevel: 'aal2' }), 'challenge', 'the code is asked before approval is checked');
+eq(gateFor({ listed: true, required: false, aal: 'aal2', approved: false }, { currentLevel: 'aal2', nextLevel: 'aal2' }), 'none', 'approval only matters while two-factor is required');
+{
+  const removed = [];
+  const qr = { src: 'data:image/svg+xml;utf-8,seed', hidden: false, removeAttribute: a => removed.push(a) };
+  const secret = { textContent: 'SEEDSECRET' }, code = { value: '123456' }, form = { onsubmit: () => {} }, box = { hidden: false };
+  wipeEnrolment({ qr, secret, code, form, box });
+  ok(removed.includes('src') && qr.hidden && secret.textContent === '' && code.value === '' && form.onsubmit === null && box.hidden,
+    'the enrolment panel forgets its QR code, key, typed code and handler');
+  wipeEnrolment({}); wipeEnrolment(null);
+  ok(true, 'wiping tolerates missing elements');
+  const app = readFileSync(new URL('../js/app.js', import.meta.url), 'utf8');
+  const clear = app.slice(app.indexOf('function clearPrivate()'), app.indexOf('function clearPrivate()') + 400);
+  ok(/wipeMfaPanel\(\)/.test(clear), 'signing out (clearPrivate) wipes the two-factor panel');
+  ok(/const e = await mfa\.startEnrol\(db\);\s*\/\/[^\n]*\n\s*if \(epoch !== state\.epoch \|\| !mfaPending\) return;/.test(app), 'a late enrolment answer is dropped before its seed is shown');
+  ok(/state\.user\?\.id === session\.user\.id\) return revalidate\(session\)/.test(app), 'a token refresh for the same account re-checks access and role');
+}
+eq(mustReaccept('editor', { role: 'editor' }, null), false, 'same role after a refresh: keep the console');
+eq(mustReaccept('editor', { role: 'viewer' }, null), true, 'demoted: rebuild the console (caches and pages were made for the old role)');
+eq(mustReaccept('viewer', null, { code: '42501', message: 'Not an admin' }), true, 'access gone: run the sign-in gate again');
+eq(mustReaccept('owner', null, { message: 'Failed to fetch' }), false, 'network trouble keeps the current state');
 
 // ---- Service worker notification target -----------------------------------------------------------
 const swSrc = readFileSync(new URL('../sw.js', import.meta.url), 'utf8');

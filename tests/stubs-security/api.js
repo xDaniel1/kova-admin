@@ -28,9 +28,13 @@ export const feedback = rec('feedback', [{ id: F, created_at: new Date().toISOSt
 export const feedbackOne = rec('feedbackOne', { id: F, created_at: new Date().toISOString(), user_id: U, kind: 'bug', message: EVIL, contact: 'a•••@example.com', diagnostics: { [EVIL]: EVIL }, screenshot_path: F + '.jpg', status: 'new', admin_note: EVIL });
 export const updateFeedback = rec('updateFeedback', {}), bulkFeedback = rec('bulkFeedback', []), screenshotURL = rec('screenshotURL', 'https://x/y');
 export const deleteFeedback = rec('deleteFeedback', { deleted: 1, screenshotsLeft: 0 }), bulkDeleteFeedback = rec('bulkDeleteFeedback', { deleted: 1, screenshotsLeft: 0 });
-export const moderation = rec('moderation', { threshold: 3, hides: true, flags_30d: 3, hidden_count: 1,
-  flagged: [{ report_id: R, flags: 3, last: new Date().toISOString(), kind: EVIL, latitude: 1, longitude: 2, reporter: U, reported_at: new Date().toISOString(), removed: false, hidden_at: new Date().toISOString(), hidden_reason: 'flags' }],
+export const moderation = rec('moderation', { threshold: 3, hides: true, flags_30d: 3, hidden_count: 150, pending_offset: 0,
+  pending: [{ report_id: R, flags: 3, last: new Date().toISOString(), kind: EVIL, latitude: 1, longitude: 2, reporter: U, reported_at: new Date().toISOString(), removed: false, hidden_at: new Date().toISOString(), hidden_reason: 'flags' },
+            { report_id: '"><img src=x onerror="window.__xss=1">', flags: 0, last: null, kind: EVIL, latitude: 1, longitude: 2, reporter: null, reported_at: new Date().toISOString(), removed: true, hidden_at: new Date().toISOString(), hidden_reason: EVIL }],
+  flagged: [{ report_id: R, flags: 1, last: new Date().toISOString(), kind: EVIL, latitude: 1, longitude: 2, reporter: U, reported_at: new Date().toISOString(), removed: false, hidden_at: null, hidden_reason: null }],
   flaggers: [{ user_id: U, flags: 3, last: new Date().toISOString() }], blocked: [{ user_id: U, reason: EVIL, created_at: new Date().toISOString() }] });
+export const mfaFactors = rec('mfaFactors', [{ user_id: U, factor_id: 'f1', friendly_name: EVIL, created_at: new Date().toISOString(), approved: false, approved_at: null }]);
+export const approveMfaFactor = rec('approveMfaFactor', null), rejectMfaFactor = rec('rejectMfaFactor', null);
 export const resolveFlaggedReport = rec('resolveFlaggedReport', null), blockReporter = rec('blockReporter', null), unblockReporter = rec('unblockReporter', null);
 export const feeds = rec('feeds', [{ url: 'https://feeds.example/"><img src=x onerror="window.__xss=1">', name: EVIL, state: 'VA', format: 'wzdx', enabled: true, terms_url: 'javascript:alert(1)', updated_at: new Date().toISOString() }]);
 export const venues = rec('venues', [{ short_name: '"><img src=x onerror="window.__xss=1">', name: EVIL, kind: 'airport', latitude: 1, longitude: 2, radius_m: 100, sources: [EVIL], enabled: true, updated_at: new Date().toISOString() }]);

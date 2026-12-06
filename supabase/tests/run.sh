@@ -60,4 +60,6 @@ if [ -f "$repo/supabase/rollback/0027_security_hardening_rollback.sql" ]; then
 fi
 echo "== owner race (two sessions)"
 bash "$here/0027_owner_race_test.sh"
+echo "== report hidden during its author's delete (two sessions)"
+bash "$here/0027_report_race_test.sh"
 echo "All database tests passed."

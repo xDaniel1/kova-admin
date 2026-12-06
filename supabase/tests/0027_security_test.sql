@@ -186,7 +186,7 @@ select test.as_('00000000-0000-0000-0000-0000000000b2');
 select test.ok(not exists (select 1 from public.traffic_reports where id = '44444444-4444-4444-4444-444444444444'), 'a hidden report leaves other people''s maps');
 select test.ok(test.count('select * from public.traffic_report_flags') = 0, 'flags are not readable');
 select test.as_('00000000-0000-0000-0000-0000000000a3');
-select test.ok(exists (select 1 from json_array_elements(public.admin_moderation() -> 'flagged') f
+select test.ok(exists (select 1 from json_array_elements(public.admin_moderation() -> 'pending') f
                        where f ->> 'report_id' = '44444444-4444-4444-4444-444444444444' and f ->> 'hidden_at' is not null and (f ->> 'flags')::int = 3),
                'moderation lists the hidden report with its flags');
 select test.err($$select public.admin_resolve_flagged_report('44444444-4444-4444-4444-444444444444', 'restore')$$, '42501', 'viewers cannot resolve flags');
@@ -200,6 +200,69 @@ select public.admin_resolve_flagged_report('44444444-4444-4444-4444-444444444444
 select test.as_('postgres');
 select test.ok(not exists (select 1 from kova_private.traffic_reports where id = '44444444-4444-4444-4444-444444444444')
                and exists (select 1 from public.admin_audit_log where action = 'report_flags_confirmed'), 'remove deletes and audits');
+select test.ok(not exists (select 1 from kova_private.held_reports where report_id = '44444444-4444-4444-4444-444444444444'), 'an editor''s removal is a decision: nothing is held for review');
+
+-- The queue starts from what waits: hidden reports (even once every flagger has left) and held records, oldest first, paged.
+insert into auth.users (id, email, created_at) values ('00000000-0000-0000-0000-0000000000b7', 'leaver@example.com', now() - interval '3 days');
+insert into kova_private.traffic_reports (id, user_id, kind, latitude, longitude, created_at, hidden_at, hidden_reason) values
+    ('47474747-0000-0000-0000-000000000001', '00000000-0000-0000-0000-0000000000b7', 'Hazard', 41, -73, now() - interval '1 hour', now() - interval '50 minutes', 'flags'),
+    ('47474747-0000-0000-0000-000000000002', '00000000-0000-0000-0000-0000000000b1', 'Hazard', 41, -73, now() - interval '1 hour', now() - interval '40 minutes', 'flags'),
+    ('47474747-0000-0000-0000-000000000003', '00000000-0000-0000-0000-0000000000b1', 'Hazard', 41, -73, now() - interval '1 hour', now() - interval '30 minutes', 'flags');
+insert into public.traffic_report_flags (report_id, flagged_by) values
+    ('47474747-0000-0000-0000-000000000001', '00000000-0000-0000-0000-0000000000b2'), ('47474747-0000-0000-0000-000000000001', '00000000-0000-0000-0000-0000000000b3'),
+    ('47474747-0000-0000-0000-000000000001', '00000000-0000-0000-0000-0000000000b4');
+-- Older reports flagged long ago, and a burst of recent flags on live reports, must not push hidden ones out.
+insert into kova_private.traffic_reports (id, user_id, kind, latitude, longitude, created_at)
+select ('48484848-0000-0000-0000-' || lpad(g::text, 12, '0'))::uuid, '00000000-0000-0000-0000-0000000000b1', 'Hazard', 30, 30, now() from generate_series(1, 120) g;
+insert into public.traffic_report_flags (report_id, flagged_by, created_at)
+select ('48484848-0000-0000-0000-' || lpad(g::text, 12, '0'))::uuid, '00000000-0000-0000-0000-0000000000b2', now() from generate_series(1, 120) g;
+-- The author withdraws by deleting their account: the hidden report is kept for review, without them.
+delete from auth.users where id = '00000000-0000-0000-0000-0000000000b7';
+select test.ok((select flags = 3 and kind = 'Hazard' from kova_private.held_reports where report_id = '47474747-0000-0000-0000-000000000001'),
+               'deleting the author''s account keeps an anonymous moderation record of their hidden report');
+select test.as_('00000000-0000-0000-0000-0000000000a3');
+select test.ok((select count(*) from json_array_elements(public.admin_moderation() -> 'pending') f where f ->> 'report_id' like '47474747-%') = 3
+               and (select count(*) from json_array_elements(public.admin_moderation() -> 'pending')) = (public.admin_moderation() ->> 'hidden_count')::int,
+               'every waiting item is in the queue, whatever the recent flag traffic');
+select test.ok((select bool_and((a ->> 'hidden_at')::timestamptz <= (b ->> 'hidden_at')::timestamptz)
+                  from json_array_elements(public.admin_moderation() -> 'pending') with ordinality as x(a, n)
+                  join json_array_elements(public.admin_moderation() -> 'pending') with ordinality as y(b, m) on m = n + 1), 'the queue is oldest first');
+select test.ok((select string_agg(f ->> 'report_id', ',' order by n) from (
+                    select f, n from json_array_elements(public.admin_moderation(0, 2) -> 'pending') with ordinality as x(f, n)
+                    union all select f, n + 2 from json_array_elements(public.admin_moderation(2, 200) -> 'pending') with ordinality as y(f, n)) z)
+               = (select string_agg(f ->> 'report_id', ',' order by n) from json_array_elements(public.admin_moderation() -> 'pending') with ordinality as x(f, n)),
+               'pages of two plus the rest give the whole queue in order');
+select test.ok((select (f ->> 'removed')::boolean and f ->> 'reporter' is null from json_array_elements(public.admin_moderation() -> 'pending') f
+                 where f ->> 'report_id' = '47474747-0000-0000-0000-000000000001'), 'a held record shows as removed, with no reporter');
+select test.ok((select (f ->> 'flags')::int = 0 from json_array_elements(public.admin_moderation() -> 'pending') f
+                 where f ->> 'report_id' = '47474747-0000-0000-0000-000000000002'), 'a hidden report whose flags are gone still waits');
+select test.ok((select count(*) from json_array_elements(public.admin_moderation() -> 'flagged')) = 100, 'live flagged reports are listed separately (latest 100)');
+select test.as_('00000000-0000-0000-0000-0000000000a2');
+select test.err($$select public.admin_resolve_flagged_report('47474747-0000-0000-0000-000000000001', 'restore')$$, '22023', 'a held record cannot be restored');
+select public.admin_resolve_flagged_report('47474747-0000-0000-0000-000000000001', 'remove');
+select test.ok(public.admin_purge_reports(1) >= 0, 'purge runs');
+select test.as_('postgres');
+select test.ok(not exists (select 1 from kova_private.held_reports where report_id = '47474747-0000-0000-0000-000000000001')
+               and exists (select 1 from public.admin_audit_log where action = 'report_flags_confirmed' and target_id = '47474747-0000-0000-0000-000000000001'),
+               'an editor closes a held record, audited');
+update kova_private.traffic_reports set created_at = now() - interval '3 days' where id = '47474747-0000-0000-0000-000000000003';
+select test.as_('00000000-0000-0000-0000-0000000000a2');
+select public.admin_purge_reports(1);
+select test.as_('postgres');
+select test.ok(exists (select 1 from kova_private.traffic_reports where id = '47474747-0000-0000-0000-000000000003'), 'purging old reports leaves hidden ones for review');
+-- The author cannot withdraw a hidden report; an editor's delete through the view is a decision.
+select test.as_('00000000-0000-0000-0000-0000000000b1');
+delete from public.traffic_reports where id = '47474747-0000-0000-0000-000000000002';
+select test.as_('postgres');
+select test.ok(exists (select 1 from kova_private.traffic_reports where id = '47474747-0000-0000-0000-000000000002'), 'the author''s delete skips their hidden report');
+select test.as_('00000000-0000-0000-0000-0000000000a2');
+delete from public.traffic_reports where id = '47474747-0000-0000-0000-000000000002';
+select test.as_('postgres');
+select test.ok(not exists (select 1 from kova_private.traffic_reports where id = '47474747-0000-0000-0000-000000000002')
+               and not exists (select 1 from kova_private.held_reports where report_id = '47474747-0000-0000-0000-000000000002'), 'an editor''s delete removes it without holding it');
+delete from kova_private.traffic_reports where id in ('47474747-0000-0000-0000-000000000003') or id::text like '48484848-%';
+select test.ok(exists (select 1 from kova_private.held_reports where report_id = '47474747-0000-0000-0000-000000000003'), 'any other delete of a hidden report (here the owner role) holds it');
+delete from kova_private.held_reports;
 
 -- Ten flags an hour.
 insert into kova_private.traffic_reports (id, user_id, kind, latitude, longitude, created_at)
@@ -362,6 +425,10 @@ select test.as_('00000000-0000-0000-0000-0000000000b2');
 insert into public.feedback (id, kind, message, user_id, screenshot_path) values ('a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0', 'bug', 'own shot', '00000000-0000-0000-0000-0000000000b2', 'a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0.jpg');
 select test.as_('postgres');
 select test.ok((select screenshot_path = 'a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0.jpg' from public.feedback where id = 'a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0'), 'the uploader attaches their own screenshot');
+select test.as_('00000000-0000-0000-0000-0000000000b2');
+insert into public.feedback (id, kind, message, user_id, screenshot_path) values ('a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1', 'bug', 'no file', '00000000-0000-0000-0000-0000000000b2', 'a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1.jpg');
+select test.as_('postgres');
+select test.ok((select screenshot_path is null from public.feedback where id = 'a1a1a1a1-a1a1-a1a1-a1a1-a1a1a1a1a1a1'), 'a screenshot name with no stored object is not attached');
 select test.as_('00000000-0000-0000-0000-0000000000a2');
 select test.err($$update public.feedback set screenshot_path = null where id = 'a0a0a0a0-a0a0-a0a0-a0a0-a0a0a0a0a0a0'$$, '42501', 'editors can only change status and note');
 select test.as_('postgres');
@@ -495,27 +562,82 @@ select test.ok((select bool_or((r ->> 'pii')::boolean) and bool_or(not (r ->> 'p
 select test.ok(public.admin_digest(masked => true)::text !~ '[A-Za-z0-9._%+-]{2,}@' and public.admin_digest()::text ~ 'owner@kova.test', 'the viewers'' digest carries no e-mail address');
 
 -- =====================================================================================================
--- 7. MFA gate
+-- 7. MFA gate, with owner-approved authenticators
 -- =====================================================================================================
 select test.as_('postgres');
-update kova_private.settings set value = 'true' where key = 'require_admin_mfa';
+-- a1 has an authenticator; the other admins (a2, a3 and the legacy owner d1) do not yet.
+insert into auth.mfa_factors (id, user_id, friendly_name, status) values
+    ('f0000000-0000-0000-0000-0000000000a1', '00000000-0000-0000-0000-0000000000a1', 'a1 phone', 'verified'),
+    ('f0000000-0000-0000-0000-0000000000f1', '00000000-0000-0000-0000-0000000000a2', 'half-done', 'unverified');
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal1');
+select test.err($$select public.admin_set_require_mfa(true)$$, '42501', 'requiring MFA needs an aal2 session');
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2');
+select test.err($$select public.admin_set_require_mfa(true)$$, '42501', 'MFA cannot be required while an admin has not enrolled (they would enrol from a first-factor session)');
+select test.as_('postgres');
+select test.ok((select value from kova_private.settings where key = 'require_admin_mfa') = 'false', 'the refused switch left MFA optional');
+insert into auth.mfa_factors (id, user_id, friendly_name, status) values
+    ('f0000000-0000-0000-0000-0000000000a2', '00000000-0000-0000-0000-0000000000a2', 'a2 phone', 'verified'),
+    ('f0000000-0000-0000-0000-0000000000a3', '00000000-0000-0000-0000-0000000000a3', 'a3 phone', 'verified'),
+    ('f0000000-0000-0000-0000-0000000000d1', '00000000-0000-0000-0000-0000000000d1', 'd1 phone', 'verified');
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2');
+select public.admin_set_require_mfa(true);
+select test.as_('postgres');
+select test.ok((select value from kova_private.settings where key = 'require_admin_mfa') = 'true', 'an owner with aal2 can require MFA once every admin has enrolled');
+select test.ok((select count(*) from kova_private.admin_mfa_approvals) = 4
+               and not exists (select 1 from kova_private.admin_mfa_approvals where factor_id = 'f0000000-0000-0000-0000-0000000000f1'),
+               'requiring MFA approves the verified factors that exist (not half-finished ones)');
 select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal1');
 select test.ok(not public.is_admin() and not public.admin_can_write() and not public.admin_is_owner(), 'with MFA required an aal1 session is not an admin');
 select test.ok((public.admin_mfa_status() ->> 'listed')::boolean and (public.admin_mfa_status() ->> 'required')::boolean, 'admin_mfa_status tells Tower to ask for a code');
 select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2');
-select test.ok(public.is_admin() and public.admin_is_owner(), 'an aal2 session is an admin');
+select test.ok(public.is_admin() and public.admin_is_owner() and (public.admin_mfa_status() ->> 'approved')::boolean, 'an aal2 session with an approved factor is an admin');
 select test.as_('00000000-0000-0000-0000-0000000000a3', 'aal1');
 select test.err($$select public.delete_my_account()$$, '42501', 'with MFA required an aal1 admin session cannot delete the account');
-select test.as_('00000000-0000-0000-0000-0000000000b2', 'aal1');
-select test.ok(public.admin_mfa_status() is not null or true, 'drivers are unaffected by the admin MFA rule');
+-- Someone with a3's password enrols their own authenticator (Supabase allows that from aal1 once a3 has none,
+-- and here even alongside a3's own) and reaches aal2 with it.
 select test.as_('postgres');
-update kova_private.settings set value = 'false' where key = 'require_admin_mfa';
-select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal1');
-select test.err($$select public.admin_set_require_mfa(true)$$, '42501', 'requiring MFA needs an aal2 session');
+insert into auth.mfa_factors (id, user_id, friendly_name, status) values ('f0000000-0000-0000-0000-00000000bad1', '00000000-0000-0000-0000-0000000000a3', 'attacker', 'verified');
+select test.as_('00000000-0000-0000-0000-0000000000a3', 'aal2');
+select test.ok(not public.is_admin(), 'an authenticator no owner approved does not open Tower, even at aal2');
+select test.ok(not (public.admin_mfa_status() ->> 'approved')::boolean and (public.admin_mfa_status() ->> 'unapproved')::int = 1, 'admin_mfa_status says the account waits for approval');
+select test.err($$select public.delete_my_account()$$, '42501', 'nor can it delete the admin account');
+select test.as_('00000000-0000-0000-0000-0000000000a2', 'aal2');
+select test.ok(exists (select 1 from public.admin_mfa_factors() where factor_id = 'f0000000-0000-0000-0000-00000000bad1' and not approved), 'admins see the unapproved authenticator');
+select test.err($$select public.admin_approve_mfa_factor('f0000000-0000-0000-0000-00000000bad1')$$, '42501', 'editors cannot approve authenticators');
+select test.err($$select public.admin_reject_mfa_factor('f0000000-0000-0000-0000-00000000bad1')$$, '42501', 'editors cannot remove authenticators');
 select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2');
-select public.admin_set_require_mfa(true);
+select public.admin_reject_mfa_factor('f0000000-0000-0000-0000-00000000bad1');
 select test.as_('postgres');
-select test.ok((select value from kova_private.settings where key = 'require_admin_mfa') = 'true', 'an owner with aal2 can require MFA');
+select test.ok(not exists (select 1 from auth.mfa_factors where id = 'f0000000-0000-0000-0000-00000000bad1')
+               and not exists (select 1 from auth.sessions where user_id = '00000000-0000-0000-0000-0000000000a3'),
+               'an owner removes the unknown authenticator and signs that admin out everywhere');
+select test.ok(exists (select 1 from public.admin_audit_log where action = 'admin_mfa_factor_removed'), 'removal is audited');
+select test.as_('00000000-0000-0000-0000-0000000000a3', 'aal2');
+select test.ok(public.is_admin(), 'with only the approved authenticator left, the admin is back');
+-- A new phone (or a new admin) waits for an owner.
+select test.as_('postgres');
+insert into auth.mfa_factors (id, user_id, friendly_name, status) values ('f0000000-0000-0000-0000-0000000000a4', '00000000-0000-0000-0000-0000000000a3', 'a3 new phone', 'verified');
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2');
+select test.err($$select public.admin_approve_mfa_factor('f0000000-0000-0000-0000-0000000000f1')$$, 'P0002', 'unverified factors cannot be approved');
+select public.admin_approve_mfa_factor('f0000000-0000-0000-0000-0000000000a4');
+select test.as_('00000000-0000-0000-0000-0000000000a3', 'aal2');
+select test.ok(public.is_admin(), 'an approved new authenticator opens Tower');
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2');
+select public.admin_grant('00000000-0000-0000-0000-0000000000b4', 'viewer');
+select test.as_('postgres');
+insert into auth.mfa_factors (id, user_id, friendly_name, status) values ('f0000000-0000-0000-0000-0000000000b4', '00000000-0000-0000-0000-0000000000b4', 'b4 phone', 'verified');
+select test.as_('00000000-0000-0000-0000-0000000000b4', 'aal2');
+select test.ok(not public.is_admin(), 'a new admin granted while MFA is required waits for an owner to approve their authenticator');
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2');
+select public.admin_approve_mfa_factor('f0000000-0000-0000-0000-0000000000b4');
+select test.as_('00000000-0000-0000-0000-0000000000b4', 'aal2');
+select test.ok(public.is_admin(), 'then the new admin is in');
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2');
+select public.admin_revoke('00000000-0000-0000-0000-0000000000b4');
+select test.as_('postgres');
+select test.ok(not exists (select 1 from kova_private.admin_mfa_approvals where user_id = '00000000-0000-0000-0000-0000000000b4'), 'approvals end with admin access');
+select test.as_('00000000-0000-0000-0000-0000000000b2', 'aal1');
+select test.ok(not (public.admin_mfa_status() ->> 'listed')::boolean, 'drivers are unaffected by the admin MFA rule');
 select test.as_('00000000-0000-0000-0000-0000000000a2', 'aal2');
 select test.err($$select public.admin_set_require_mfa(false)$$, '42501', 'editors cannot change the MFA rule');
 select test.as_('postgres');
@@ -589,6 +711,26 @@ select test.as_('anon', 'aal1', '192.0.2.50');
 do $$ declare i integer; begin for i in 1..40 loop perform public.report_client('aaaaaaaa-9999-9999-9999-999999999999', 'web', '1.0.' || i, '90', 'x'); end loop; end $$;
 select test.as_('postgres');
 select test.ok((select app_version from public.app_clients where install_id = 'aaaaaaaa-9999-9999-9999-999999999999') = '1.0.30', 'check-ins over 30 an hour per install are ignored');
+-- A caller over its own limit cannot grow the limiter table with made-up install ids.
+select test.as_('anon', 'aal1', '192.0.2.60');
+do $$ declare i integer; begin for i in 1..60 loop perform public.report_client(gen_random_uuid(), 'web', '1.0.0', '90', 'x'); end loop; end $$;
+select test.as_('postgres');
+create temp table counters_before as select count(*) as n from kova_private.rate_hits;
+select test.as_('anon', 'aal1', '192.0.2.60');
+do $$ declare i integer; begin for i in 1..25 loop perform public.report_client(gen_random_uuid(), 'web', '1.0.0', '90', 'x'); end loop; end $$;
+select test.as_('postgres');
+select test.ok((select count(*) from kova_private.rate_hits) - (select n from counters_before) <= 1,
+               'rejected check-ins add no per-install counters (added ' || ((select count(*) from kova_private.rate_hits) - (select n from counters_before)) || ')');
+select test.ok((select count(*) from public.app_clients where install_id not in ('99999999-9999-9999-9999-999999999999', 'aaaaaaaa-9999-9999-9999-999999999999')) = 60,
+               'and record nothing (60 admitted, 25 refused)');
+select test.as_('anon', 'aal1', '192.0.2.61');
+do $$ declare i integer; begin for i in 1..60 loop perform public.report_coverage(gen_random_uuid(), 'web', '1.0.0', '[]'::jsonb); end loop; end $$;
+select test.as_('postgres');
+truncate counters_before; insert into counters_before select count(*) from kova_private.rate_hits;
+select test.as_('anon', 'aal1', '192.0.2.61');
+do $$ declare i integer; begin for i in 1..25 loop perform public.report_coverage(gen_random_uuid(), 'web', '1.0.0', '[]'::jsonb); end loop; end $$;
+select test.as_('postgres');
+select test.ok((select count(*) from kova_private.rate_hits) = (select n from counters_before), 'rejected coverage calls add no per-install counters either');
 
 select test.as_('anon', 'aal1', '192.0.2.51');
 select public.report_coverage('bbbbbbbb-9999-9999-9999-999999999999', 'ios', '1.0',
@@ -609,6 +751,15 @@ select test.ok((select proconfig = array['search_path=public, extensions, pg_tem
                'a pre-0027 definer function gets the API path with pg_temp last');
 select test.ok(not has_schema_privilege('anon', 'public', 'CREATE') and not has_schema_privilege('authenticated', 'public', 'CREATE'),
                'API roles cannot create objects in public');
+select test.as_('00000000-0000-0000-0000-0000000000b5');
+select test.as_('postgres');
+delete from auth.sessions where user_id = '00000000-0000-0000-0000-0000000000b5';
+select set_config('request.jwt.claims', json_build_object('sub', '00000000-0000-0000-0000-0000000000b5', 'role', 'authenticated', 'aal', 'aal1',
+                  'session_id', md5('00000000-0000-0000-0000-0000000000b5:session')::uuid)::text, true);
+set local role authenticated;
+select test.err($$select public.delete_my_account()$$, '42501', 'a token whose session was signed out cannot delete the account');
+select test.as_('postgres');
+select test.ok(exists (select 1 from auth.users where id = '00000000-0000-0000-0000-0000000000b5'), 'the account is still there');
 select test.as_('00000000-0000-0000-0000-0000000000b5');
 select public.delete_my_account();
 select test.as_('postgres');

@@ -21,8 +21,14 @@ to undo it.
 4. Deploy the `tower-push` and `tower-digest` Edge Functions from this branch.
 5. Do the owner steps in "After applying".
 
-The iOS, Android and web apps need no release for 0027: every rule below matches what current builds
-already send. The only exception is the screenshot name rule, which current iOS builds already follow.
+The apps need no release for the rules themselves: every rule below matches what current builds already
+send, and current iOS builds already follow the screenshot name rule. **One rollout dependency:** the new
+screenshot upload quotas (10 an hour per account, 60 in any rolling hour and 300 in any rolling 24 hours
+overall) make Storage refuse uploads that used to succeed. Current iOS builds stop before filing the
+feedback when an upload is refused, retry it, and drop the whole report after eight failures (see
+"Trade-offs"). Ship the iOS build that files the text without the screenshot on a Storage 403 before 0027
+reaches production, or accept that a quota flood can cost whole feedback reports from older builds until
+then. Android and web do not upload screenshots.
 
 ## Before applying: what to dump from live
 
@@ -76,6 +82,19 @@ select id, user_id, split_part(endpoint, '/', 3) as host from public.push_subscr
     or not exists (select 1 from public.admin_users a where a.user_id = s.user_id);
 ```
 
+Two more checks. The first returns one row; the second lists admins (no rows is fine):
+
+```sql
+-- The two-factor approval functions read and delete Supabase Auth's factors and sessions as postgres.
+-- All three must be true; if not, stop and ask Supabase support before applying.
+select has_table_privilege('postgres', 'auth.mfa_factors', 'select') as factors_read,
+       has_table_privilege('postgres', 'auth.mfa_factors', 'delete') as factors_delete,
+       has_table_privilege('postgres', 'auth.sessions', 'delete') as sessions_delete;
+-- Admins without a verified authenticator: each must enrol before two-factor can be required.
+select a.user_id, a.role from public.admin_users a
+ where not exists (select 1 from auth.mfa_factors f where f.user_id = a.user_id and f.status = 'verified');
+```
+
 ## What changed
 
 ### 1. Traffic reports
@@ -97,7 +116,13 @@ select id, user_id, split_part(endpoint, '/', 3) as host from public.push_subscr
   - Limit: 10 an hour per account, 5,000 a day in total.
   - `id` and `created_at` are always `gen_random_uuid()` / `now()`; client values are ignored.
 - Deletes go through an `INSTEAD OF DELETE` trigger. Only the reporter or an editor/owner can delete
-  (`admin_can_write()`). Anything else deletes nothing, as RLS did.
+  (`admin_can_write()`). Anything else deletes nothing, as RLS did. The reporter's rule (`hidden_at is null`)
+  is part of the `DELETE`'s own predicate, so a report hidden by a flag that commits while the author's delete
+  waits on the row is re-checked and kept (`0027_report_race_test.sh` runs that race).
+- A hidden report that goes before an editor decides it (its author deletes their account, which cascades, or
+  a service-role delete) leaves an anonymous record in `kova_private.held_reports`: kind, place, times and its
+  flag count, never the reporter. It stays in the moderation queue until an editor closes it. Editors' own
+  deletes are decisions and leave nothing. `admin_purge_reports` skips hidden reports.
 - `created_at <= now() + 5 min` is checked on every row: reports filed before 0027 with a future time are
   first moved just outside the two-hour window (admins still see them), then the check is validated.
   The view also ignores anything dated more than five minutes ahead.
@@ -120,7 +145,13 @@ A `BEFORE INSERT` guard on `traffic_report_flags`:
 Three distinct flags **hide** a report (`hidden_at`, `hidden_reason = 'flags'`). Nothing is deleted
 automatically any more (`remove_heavily_flagged_report` is dropped). An editor decides in Tower with
 `admin_resolve_flagged_report(report, 'remove' | 'restore')`, which is audited as `report_flags_confirmed`
-or `report_restored`. Restoring clears that report's flags.
+or `report_restored`. Restoring clears that report's flags. A held record can only be closed (`remove`).
+
+`admin_moderation(pending_offset, page_size)` returns the queue as `pending`: every hidden report (with
+whatever flags are left, even none once every flagger has deleted their account) and every held record,
+oldest first, paged (≤ 200 a page). `hidden_count` counts both. `flagged` lists the 100 most recently
+flagged reports that are still live. Before, the queue was the 100 most recently flagged reports, so a
+burst of new flags could push older hidden reports out of view.
 
 ### 3. Rate limiter
 
@@ -147,10 +178,15 @@ or `report_restored`. Restoring clears that report's flags.
 | reports | 10 / h | 5,000 | 429 |
 | flags | 10 / h | 2,000 | 429 |
 | feedback | 10 / h | 1,000 | 429 |
-| screenshot uploads | 10 / h per account (signed out: none) | 60 / h and 300 / day | upload refused (403) |
+| screenshot uploads | 10 in any rolling hour per account (signed out: none) | 60 in any rolling hour and 300 in any rolling 24 hours | upload refused (403) |
 | client_errors | 30 / h | 20,000 | row dropped, 201 |
-| report_client | 30 / h per install, 60 / h per caller | 500,000 | ignored |
-| report_coverage | 30 / h per install, 60 / h per caller | 200,000 | ignored |
+| report_client | 60 / h per caller, then 30 / h per install | 500,000 | ignored |
+| report_coverage | 60 / h per caller, then 30 / h per install | 200,000 | ignored |
+
+Windows for `rate_hits` limits are fixed (the hour or day they fall in, UTC); screenshot quotas count stored
+objects over the last 60 minutes or 24 hours, so they roll. For `report_client` and `report_coverage` the
+caller's limit and the global ceiling are checked first and the per-install counter only for admitted calls:
+a call over its limit writes no new counter, however many made-up install ids it sends.
 
 ### 4. client_errors
 
@@ -175,9 +211,12 @@ user_agent, user_id)`.
 - `feedback.contact` cannot be selected directly. Tower reads it through `admin_feedback_contacts(ids)`:
   full for editors and owners, masked for viewers.
 - Tower can update only `status` and `admin_note` on a feedback row (column grant).
-- Trigger `feedback_screenshot_bind`: only the account that uploaded a screenshot (`storage.objects.owner`),
-  or for a signed-out upload a signed-out sender, can attach it; anyone else's row keeps its text and gets
-  `screenshot_path = null`. When a row is filed, or its `id` or `screenshot_path` changes,
+- Trigger `feedback_screenshot_bind`: only a stored object can be attached, and only by the account that
+  uploaded it (`storage.objects.owner`), or for a signed-out upload by a signed-out sender; any other row
+  keeps its text and gets `screenshot_path = null`. Two signed-out senders cannot be told apart (both have a
+  null owner), so someone who learns a pending anonymous upload's UUID could attach it to their own
+  feedback. Closing that needs an upload credential tied to the submission (an Edge Function that issues a
+  signed upload URL together with a submission token), which needs an app release. When a row is filed, or its `id` or `screenshot_path` changes,
   `screenshot_path` must be null or `lower(id) || '.jpg'` (23514). Older rows with other names can still be
   triaged. (Round 1 used a `NOT VALID` check, which Postgres re-checks on every update; it is dropped.)
 - Tombstones (`kova_private.screenshot_tombstones`): `admin_delete_feedback` and the orphan listing record the
@@ -227,7 +266,9 @@ user_agent, user_id)`.
 - Kova always keeps an owner: statement triggers on `admin_users` refuse any update or delete (including the
   cascade when an `auth.users` row goes) that would leave no owner. They take one advisory lock, so two
   owners leaving at the same moment cannot both succeed (`0027_owner_race_test.sh` runs that race).
-- `delete_my_account()` by a listed admin needs an `aal2` session when two-factor is required.
+- `delete_my_account()` needs a live session (the token's `session_id` still in `auth.sessions`), for every
+  account: a token from a session that was signed out cannot delete the account before it expires. By a
+  listed admin it also needs the two-factor rule (section 8).
 - The digest e-mail goes to each recipient separately, and each recipient's role and opt-in are read again
   just before their message is sent. Owners and editors get the full digest; viewers get
   `admin_digest(masked => true)`, with masked addresses and contacts. Only the service role gets
@@ -246,12 +287,26 @@ user_agent, user_id)`.
 ### 8. MFA
 
 `kova_private.settings.require_admin_mfa` defaults to `'false'`. When it is `'true'`, `is_admin`,
-`admin_role`, `admin_can_write` and `admin_is_owner` are only true for `aal2` sessions.
+`admin_role`, `admin_can_write` and `admin_is_owner` are only true for `aal2` sessions on accounts whose
+verified authenticators an owner has all approved (`kova_private.admin_mfa_approvals`, at least one).
 
-- `admin_mfa_status()` tells Tower whether the caller is listed, their role, whether MFA is required and
-  the session's `aal`.
-- `admin_set_require_mfa(enabled)` is owner-only. Turning it on needs an `aal2` session, so the owner
-  cannot lock themselves out.
+Why approvals: Supabase lets a first-factor (`aal1`) session enrol a TOTP factor. Without approval, someone
+who has an admin's password or e-mail could enrol their own authenticator and reach `aal2` with it.
+
+- `admin_mfa_status()` tells Tower whether the caller is listed, their role, whether MFA is required, the
+  session's `aal`, whether the account's authenticators are `approved`, and how many are `unapproved`.
+- `admin_set_require_mfa(enabled)` is owner-only. Turning it on needs an `aal2` session (so the owner
+  cannot lock themselves out) and refuses while any admin has no verified authenticator. At that moment
+  every admin's verified authenticators are approved.
+- Afterwards, any new authenticator (a new admin granted while MFA is required, a new phone) waits for an
+  owner: `admin_approve_mfa_factor(factor)`. Tower shows "Waiting for an owner" until then.
+- `admin_reject_mfa_factor(factor)` (owner) removes another admin's authenticator and signs them out
+  everywhere: for one nobody recognises, or a lost phone. The admin then enrols a new one, which an owner
+  approves. `admin_mfa_factors()` lists every admin's verified authenticators (name, date, approved).
+- Approvals go when admin access goes (`admin_users` delete).
+- Break-glass for a sole owner who lost their phone: in the SQL editor,
+  `update kova_private.settings set value = 'false' where key = 'require_admin_mfa';`, then sign in, set up
+  a new authenticator and require two-factor again.
 
 ### 9. Grants
 
@@ -310,8 +365,11 @@ New:
 
 | Function | Who | Returns |
 |---|---|---|
-| `admin_mfa_status()` | signed in | `{listed, role, required, aal}` |
-| `admin_set_require_mfa(enabled boolean)` | owner, aal2 to enable | void |
+| `admin_mfa_status()` | signed in | `{listed, role, required, aal, approved, unapproved}` |
+| `admin_set_require_mfa(enabled boolean)` | owner, aal2 and every admin enrolled to enable | void |
+| `admin_mfa_factors()` | admins | `(user_id, factor_id, friendly_name, created_at, approved, approved_at)` |
+| `admin_approve_mfa_factor(factor uuid)` | owner | void |
+| `admin_reject_mfa_factor(factor uuid)` | owner, not their own | void |
 | `admin_feedback_contacts(ids uuid[])` | admins (masked for viewers), ≤ 500 ids | `(id, contact)` |
 | `admin_delete_feedback(ids uuid[])` | editors, ≤ 500 | `text[]` screenshot names |
 | `admin_resolve_flagged_report(report uuid, decision text)` | editors | void |
@@ -325,7 +383,8 @@ Changed:
 | Function | Change |
 |---|---|
 | `admin_user_reports` | Now returns an explicit table and adds `hidden_at`. |
-| `admin_moderation` | Adds `threshold` (3), `hides` (true), `hidden_count`, and `hidden_at`/`hidden_reason` per flagged report. |
+| `admin_moderation` | Now `admin_moderation(pending_offset int default 0, page_size int default 100)`. Adds `threshold` (3), `hides` (true), `hidden_count`, `pending_offset` and `pending` (the paged queue, see section 2); `flagged` now lists only live reports. |
+| `delete_my_account` | Needs a live session. |
 | `admin_whoami` | Adds `mfa_required` and `aal`. |
 | `admin_user_detail` | Adds `pii`; `phone` is null for viewers. |
 | `admin_users_page`, `admin_search` | E-mail search only for editors; id search added. |
@@ -414,9 +473,13 @@ its own clock.
      If both fingerprints change with a forged value, leave it at `none`.
 4. **MFA.**
    - Turn on TOTP in Supabase (Authentication → Multi-Factor). It is on by default on current projects.
-   - Each admin enrols in Tower (System → Security).
-   - Then an owner, signed in with a code, turns on "Require two-factor for Tower". The SQL equivalent
-     is `admin_set_require_mfa(true)`.
+   - Each admin enrols in Tower (System → Security). Revoke admins who will not.
+   - On the Admins page, check every admin's authenticators (name and date) with them, outside Tower.
+     Remove any nobody recognises: requiring two-factor approves every authenticator that exists then.
+   - Then an owner, signed in with a code, turns on "Require two-factor for every admin". The SQL
+     equivalent is `admin_set_require_mfa(true)`; it refuses while any admin has not enrolled.
+   - From then on, approve new authenticators on the Admins page only after the admin confirms them to you
+     out of band.
 5. **Magic links.**
    - Tower now uses the PKCE flow. The link in the e-mail (`{{ .ConfirmationURL }}`) works in the browser
      that asked for it.
@@ -432,9 +495,9 @@ its own clock.
 
 ## Trade-offs to know
 
-- The global daily ceilings protect cost and storage, but someone determined can use them up. For
-  example, 500 screenshot uploads a day from many IPs would block screenshots for everyone until the next
-  UTC day. The values sit far above current volume; raise them in the migration if real traffic nears them.
+- The global ceilings protect cost and storage, but someone determined can use them up. For example, 300
+  screenshot uploads from many IPs block screenshots for everyone for up to 24 hours (the window rolls), and
+  the `rate_hits` daily ceilings until the next UTC day. The values sit far above current volume; raise them in the migration if real traffic nears them.
 - A signed-out check-in may still update the version of an install bound to an account. It needs the
   install's random UUID, and it cannot change the binding.
 - The remaining `NOT VALID` checks (report sanity, sync size caps) hold new and updated rows only; old rows
@@ -445,8 +508,8 @@ its own clock.
   for everyone for up to a day. The real fix is an Edge Function that reserves quota and hands out a signed
   upload URL; that needs an app release on iOS, Android and web.
 - When a screenshot upload is refused (quota, a reused name), current iOS builds stop before inserting the
-  feedback and retry it; after eight failures the report is dropped. iOS should fall back to sending the
-  text without the screenshot on a 403 from Storage. That is an app change, outside this migration.
+  feedback and retry it; after eight failures the report is dropped. The fix is an iOS change (send the text
+  without the screenshot on a 403 from Storage), and it is a rollout dependency: see "Order of deployment".
 - Push and digest re-check access just before each send. Access revoked in the milliseconds between that
   check and the outbound request can still let one notification or e-mail through.
 - Tower's frame protection is a script (GitHub Pages cannot send `frame-ancestors`). See owner step 6.
@@ -461,10 +524,12 @@ its own clock.
 3. Applies 0003–0026: this checkout's migrations, plus 0021–0026 from `origin/feat/android-sync` and
    `origin/feat/ios-b81-sync` when fetched. `--main` skips those.
 4. Seeds pre-0027 data, then applies 0027 twice (rerunnable).
-5. Runs `0027_security_test.sql`, about 180 assertions made as anon, drivers, viewer, editor, owner and
+5. Runs `0027_security_test.sql`, about 240 assertions made as anon, drivers, viewer, editor, owner and
    the service role.
 6. Applies the rollback and runs `0027_rollback_test.sql`.
 7. Re-applies 0027 and runs the tests again.
+8. Runs two two-session races: two owners leaving at once (`0027_owner_race_test.sh`) and a report hidden
+   while its author's delete waits (`0027_report_race_test.sh`).
 
 `KEEP=1` leaves the cluster running for inspection.
 

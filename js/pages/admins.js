@@ -22,18 +22,31 @@ export default async function admins(ctx) {
     </div></div>`.s;
   const list = qs('[data-list]', ctx.el);
   async function load() {
-    let rows; try { rows = await api.admins(); } catch (e) { if (!ctx.alive()) return; if (e.needsUpgrade) { list.innerHTML = upgradeCard(); return; } throw e; }
+    let rows, factors;
+    try { [rows, factors] = await Promise.all([api.admins(), api.mfaFactors().catch(() => [])]); }
+    catch (e) { if (!ctx.alive()) return; if (e.needsUpgrade) { list.innerHTML = upgradeCard(); return; } throw e; }
     if (!ctx.alive()) return;
+    // Authenticators: with two-factor required, one an owner has not approved keeps that admin out of Tower.
+    const byUser = (factors || []).reduce((m, f) => ((m[f.user_id] ||= []).push(f), m), {});
+    const mfaCell = a => {
+      const fs = byUser[a.user_id] || [];
+      if (!fs.length) return html`<span class="muted small">None</span>`;
+      const mine = a.user_id === ctx.user.id;
+      return html`${fs.map(f => html`<div class="small">${f.friendly_name || 'Authenticator'} <span class="muted">added ${fmtDate(f.created_at)}</span> ${f.approved ? badge('Approved', 'ok') : badge('Waiting for approval', 'danger')}${owner && !mine ? html` ${f.approved ? '' : html`<button type="button" class="sm" data-approve="${f.factor_id}" data-email="${a.email || a.user_id}">Approve</button>`} <button type="button" class="sm ghost" data-reject="${f.factor_id}" data-email="${a.email || a.user_id}">Remove</button>` : ''}</div>`)}`;
+    };
     const me = rows.find(a => a.user_id === ctx.user.id);
     const dg = qs('[data-digest]', ctx.el); if (me && 'digest' in me) dg.checked = !!me.digest; else dg.disabled = true;
     dg.onchange = async () => { try { await api.setDigest(dg.checked); ctx.notice(dg.checked ? 'You will get the daily digest.' : 'Digest turned off.'); } catch (e) { dg.checked = !dg.checked; ctx.fail(e); } };
-    list.innerHTML = table(['Admin', 'Role', 'Last sign-in', ''], rows.map(a => [
+    list.innerHTML = table(['Admin', 'Role', 'Two-factor', 'Last sign-in', ''], rows.map(a => [
       html`<a href="${href('/users/' + a.user_id)}">${a.email || a.user_id}</a>${a.user_id === ctx.user.id ? html` ${badge('You')}` : ''}<br><span class="muted small">added ${fmtDate(a.added_at)}</span>`,
       a.role ? (owner && a.user_id !== ctx.user.id ? roleSelect(a.role, a.user_id) : badge(a.role, a.role === 'owner' ? 'accent' : '')) : '—',
+      mfaCell(a),
       a.last_sign_in_at ? rel(a.last_sign_in_at) : 'Never',
       owner && a.user_id !== ctx.user.id ? html`<button type="button" class="sm danger" data-revoke="${a.user_id}" data-email="${a.email || a.user_id}">Revoke</button>` : '',
     ]), { emptyText: 'No admins listed.' }).s;
     qsa('[data-role]', list).forEach(s => s.onchange = async () => { try { await api.setRole(s.dataset.role, s.value); ctx.notice('Role updated.'); } catch (e) { ctx.fail(e); await load(); } });
+    qsa('[data-approve]', list).forEach(b => b.onclick = async () => { if (!confirm(`Approve this authenticator for ${b.dataset.email}? Only if they confirmed to you, outside Tower, that they added it.`)) return; b.disabled = true; try { await api.approveMfaFactor(b.dataset.approve); ctx.notice('Authenticator approved.'); await load(); } catch (err) { ctx.fail(err); b.disabled = false; } });
+    qsa('[data-reject]', list).forEach(b => b.onclick = async () => { if (!confirm(`Remove this authenticator from ${b.dataset.email} and sign them out everywhere? They can then set up a new one, which an owner approves.`)) return; b.disabled = true; try { await api.rejectMfaFactor(b.dataset.reject); ctx.notice('Authenticator removed; the admin was signed out.'); await load(); } catch (err) { ctx.fail(err); b.disabled = false; } });
     qsa('[data-revoke]', list).forEach(b => b.onclick = async () => { if (!confirm(`Remove admin access from ${b.dataset.email}?`)) return; b.disabled = true; try { await api.revokeAdmin(b.dataset.revoke); ctx.notice('Admin access revoked.'); await ctx.refreshStats(); await load(); } catch (err) { ctx.fail(err); b.disabled = false; } });
   }
   const find = qs('[data-find]', ctx.el), matches = qs('[data-matches]', ctx.el);

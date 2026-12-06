@@ -16,7 +16,8 @@
 --   viewer masking in the admin_* reads and owner-only actions, admin_log as internal, the 'viewer' default,
 --   the push throttle and generic push text, push_subscriptions tied to admin_users, the digest job reading
 --   its secret from Vault, admin_delete_feedback / admin_feedback_contacts / admin_resolve_flagged_report,
---   the rate_hits table, the hidden_at columns, and revoked TRUNCATE/unused write grants.
+--   the rate_hits table, the hidden_at columns, held_reports, the authenticator approvals (unused while
+--   two-factor is not required), and revoked TRUNCATE/unused write grants.
 -- Rerunnable. Re-apply 0027 afterwards with supabase/migrations/0027_security_hardening.sql.
 begin;
 
@@ -26,6 +27,9 @@ update kova_private.settings set value = 'false' where key = 'require_admin_mfa'
 -- ---- Traffic reports (0008) -----------------------------------------------------------------------
 drop trigger if exists traffic_reports_delete on public.traffic_reports;
 drop function if exists public.traffic_reports_delete();
+-- Hidden reports are no longer kept when deleted (held_reports itself and what it holds stay).
+drop trigger if exists hold_hidden_report on kova_private.traffic_reports;
+drop function if exists kova_private.hold_hidden_report();
 create or replace view public.traffic_reports as
 select r.id,
        case when r.user_id = (select auth.uid()) or (select public.is_admin()) then r.user_id
@@ -87,6 +91,7 @@ drop trigger if exists remove_heavily_flagged_report on public.traffic_report_fl
 create trigger remove_heavily_flagged_report after insert on public.traffic_report_flags for each row execute function public.remove_heavily_flagged_report();
 grant select, insert on public.traffic_report_flags to authenticated;
 
+drop function if exists public.admin_moderation(integer, integer);
 create or replace function public.admin_moderation()
 returns json language plpgsql stable security definer set search_path = ''
 as $$ begin

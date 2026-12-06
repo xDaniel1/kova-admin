@@ -24,6 +24,10 @@ export async function mfaStatus() { try { return await rpc('admin_mfa_status'); 
 export const setRequireMfa = enabled => rpc('admin_set_require_mfa', { enabled });
 export const requestIpSource = () => rpc('admin_request_ip_source');
 export const setIpHeader = header => rpc('admin_set_ip_header', { header });
+/** Every admin's verified authenticators with whether an owner approved them; [] on a database without them. */
+export async function mfaFactors() { try { return await rpc('admin_mfa_factors'); } catch (e) { if (e.needsUpgrade) return []; throw e; } }
+export const approveMfaFactor = factor => rpc('admin_approve_mfa_factor', { factor });
+export const rejectMfaFactor = factor => rpc('admin_reject_mfa_factor', { factor });
 
 // ---- Overview --------------------------------------------------------------------------------
 export async function stats() {
@@ -196,7 +200,13 @@ export async function clearErrors(group) {
   catch (e) { if (!e.needsUpgrade) throw e; }
   return unwrap(await db.from('client_errors').delete().in('id', group.ids));
 }
-export const moderation = () => rpc('admin_moderation');
+/** pending (hidden or held, oldest first, paged by offset) and flagged (still live). Older databases answer
+ *  without arguments and with everything in flagged. */
+export async function moderation(offset = 0) {
+  try { return await rpc('admin_moderation', { pending_offset: offset, page_size: PAGE }); }
+  catch (e) { if (!e.needsUpgrade) throw e; }
+  return rpc('admin_moderation');
+}
 /** decision: 'remove' (confirm the flags, delete the report) or 'restore' (show it again, clear its flags). */
 export const resolveFlaggedReport = (report, decision) => rpc('admin_resolve_flagged_report', { report, decision });
 export const blockReporter = (target, reason) => rpc('admin_block_reporter', { target, reason });

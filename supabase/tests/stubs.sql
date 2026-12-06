@@ -29,6 +29,10 @@ create table auth.users (
     raw_user_meta_data jsonb default '{}', raw_app_meta_data jsonb default '{}'
 );
 create table auth.sessions (id uuid primary key default gen_random_uuid(), user_id uuid references auth.users (id) on delete cascade);
+-- Real Supabase types factor_type/status as enums (auth.factor_type, auth.factor_status); text compares the same.
+create table auth.mfa_factors (id uuid primary key default gen_random_uuid(), user_id uuid not null references auth.users (id) on delete cascade,
+                               friendly_name text, factor_type text not null default 'totp', status text not null default 'unverified',
+                               created_at timestamptz default now(), updated_at timestamptz default now());
 create table auth.identities (id uuid primary key default gen_random_uuid(), user_id uuid references auth.users (id) on delete cascade,
                               provider text, created_at timestamptz default now(), last_sign_in_at timestamptz);
 

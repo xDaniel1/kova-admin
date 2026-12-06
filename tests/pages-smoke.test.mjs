@@ -105,6 +105,25 @@ for (const role of ['owner', 'viewer']) {
   ok(el.querySelector(`[data-resolve="remove"][data-report="${R}"]`) && el.querySelector(`[data-resolve="restore"][data-report="${R}"]`), 'hidden flagged report offers Remove and Restore');
   el.remove();
 }
+// Moderation: held records (report already gone) can only be closed; the waiting queue pages.
+{
+  const { el } = await render('moderation', 'default', [], 'owner');
+  const held = [...el.querySelectorAll('[data-resolve]')].filter(b => b.dataset.report === '"><img src=x onerror="window.__xss=1">');
+  ok(held.length === 1 && held[0].dataset.resolve === 'remove', 'a held record offers Close only, and its id reads back exactly');
+  ok(el.querySelector('[data-page="2"]'), 'the waiting queue offers the next page when more are waiting');
+  ok(/150 waiting/.test(el.textContent), 'the waiting count covers the whole queue, not the page');
+  el.remove();
+}
+// Admins: owners approve or remove other admins' authenticators; viewers see the state only.
+{
+  const { el } = await render('admins', 'default', [], 'owner');
+  ok(el.querySelector('[data-approve="f1"]') && el.querySelector('[data-reject="f1"]'), 'owners can approve or remove an unapproved authenticator');
+  ok(/Waiting for approval/.test(el.textContent), 'an unapproved authenticator is marked');
+  el.remove();
+  const v = await render('admins', 'default', [], 'viewer');
+  ok(!v.el.querySelector('[data-approve]') && !v.el.querySelector('[data-reject]'), 'viewers get no authenticator controls');
+  v.el.remove();
+}
 // Profile actions that are owner-only carry the owner-only class (hidden by CSS for everyone else).
 {
   const { el } = await render('users', 'userProfile', [U], 'owner');

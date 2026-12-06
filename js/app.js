@@ -102,7 +102,13 @@ $('search-form').onsubmit = e => { e.preventDefault(); const q = $('search').val
 let refreshing = null;
 export function refreshNow() {
   if (!state.authorized) return Promise.resolve();
-  refreshing ||= Promise.all([refreshStats().catch(() => {}), route()]).finally(() => { refreshing = null; });
+  refreshing ||= (async () => {
+    // Re-check admin access and role first: a demotion or revocation since sign-in rebuilds the console.
+    const epoch = state.epoch;
+    try { const { data } = await api.client().auth.getSession(); if (data?.session) await acceptSession(data.session); } catch {}
+    if (epoch !== state.epoch || !state.authorized) return;
+    await Promise.all([refreshStats().catch(() => {}), route()]);
+  })().finally(() => { refreshing = null; });
   return refreshing;
 }
 $('refresh').onclick = async () => { const b = $('refresh'); b.disabled = true; try { await refreshNow(); notice('Up to date.'); } finally { b.disabled = false; } };
@@ -167,21 +173,36 @@ function showLogin(show) {
   document.body.classList.toggle('authed', !show); $('tabbar').hidden = show; $('refresh').hidden = show;
   if (show) { $('nav').innerHTML = ''; $('tabbar').innerHTML = ''; setTitle('Kova Tower'); }
 }
+// The two-factor screen's enrolment seed (QR code and key) must not outlive the session that made it.
+const wipeMfaPanel = () => mfa.wipeEnrolment({ qr: $('mfa-qr'), secret: $('mfa-secret'), code: $('mfa-code'), form: $('mfa-form'), box: $('mfa-enrol') });
 function clearPrivate() {
   state.authorized = false; state.user = null; state.stats = null; state.role = 'viewer'; state.epoch++; mfaPending = false; api.clearCaches();
+  wipeMfaPanel();
   document.body.classList.remove('role-viewer', 'role-editor', 'role-owner'); $('role-note').hidden = true;
   $('outlet').replaceChildren(); showLogin(true);
 }
 let accepting = null;
 function acceptSession(session) {
   if (!session) { clearPrivate(); return Promise.resolve(); }
-  if (state.authorized && state.user?.id === session.user.id) return Promise.resolve();
+  // Same account (a token refresh): keep the console only while its admin access and role are unchanged.
+  if (state.authorized && state.user?.id === session.user.id) return revalidate(session);
   if (accepting?.id === session.user.id) return accepting.promise;
   const promise = doAccept(session).finally(() => { if (accepting?.promise === promise) accepting = null; });
   accepting = { id: session.user.id, promise };
   return promise;
 }
 let mfaPending = false;
+let revalidating = null;
+function revalidate(session) {
+  revalidating ||= (async () => {
+    const epoch = state.epoch;
+    let who = null, error = null;
+    try { who = await api.whoami(); } catch (e) { error = e; }
+    if (epoch !== state.epoch || !state.authorized) return;
+    if (mfa.mustReaccept(state.role, who, error)) await doAccept(session);
+  })().finally(() => { revalidating = null; });
+  return revalidating;
+}
 async function notAdmin() { clearPrivate(); notice('This account is not an admin.'); await api.client().auth.signOut(); }
 async function doAccept(session) {
   clearPrivate(); const epoch = state.epoch;
@@ -215,6 +236,13 @@ async function showMfa(mode, epoch) {
   mfaPending = true;
   showLogin(true); $('login').hidden = true; $('mfa').hidden = false;
   let factorId = null;
+  wipeMfaPanel(); $('mfa-form').hidden = false;
+  if (mode === 'approval') {
+    $('mfa-title').textContent = 'Waiting for an owner';
+    $('mfa-text').textContent = 'Two-factor is required, and an authenticator on this account has not been approved yet. Ask a Tower owner to approve it (Admins page). If you did not add a new authenticator, tell an owner now. Once approved, reload this page.';
+    $('mfa-form').hidden = true;
+    return;
+  }
   if (mode === 'challenge') {
     factorId = (await mfa.factors(db)).verified[0]?.id || null;
     $('mfa-title').textContent = 'Enter your two-factor code';
@@ -224,6 +252,8 @@ async function showMfa(mode, epoch) {
     $('mfa-title').textContent = 'Set up two-factor sign-in';
     $('mfa-text').textContent = 'Tower requires a second step for admins. Scan this code with an authenticator app (1Password, Google Authenticator, Authy…), then type the 6-digit code it shows.';
     const e = await mfa.startEnrol(db);
+    // Signed out or switched account while the factor was being made: never show its seed.
+    if (epoch !== state.epoch || !mfaPending) return;
     factorId = e.id;
     const qr = $('mfa-qr'); qr.hidden = !e.qr; if (e.qr) qr.src = e.qr;
     $('mfa-secret').textContent = e.secret;
@@ -235,7 +265,8 @@ async function showMfa(mode, epoch) {
     ev.preventDefault(); const b = $('mfa-verify'); b.disabled = true; clearBanner();
     try {
       await mfa.verifyCode(db, factorId, $('mfa-code').value);
-      mfaPending = false;
+      if (epoch !== state.epoch) return;
+      mfaPending = false; wipeMfaPanel();
       const { data } = await db.auth.getSession();
       await acceptSession(data.session);
     } catch (err) { fail(err); } finally { b.disabled = false; }

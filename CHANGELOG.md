@@ -17,6 +17,7 @@ Deploy this Tower before applying database migration 0027 (see `docs/security-mi
   - Per-address limits for signed-out apps start off; the owner turns them on in System → Security after checking the header.
   - The audit log is written only by the database. Two-factor can be required behind an owner switch.
   - Every `SECURITY DEFINER` function pins its `search_path`.
+  - Review round 3: deleting an account needs a session that still exists. With two-factor required, an authenticator counts only once an owner approves it; requiring two-factor is refused until every admin has enrolled, and owners approve or remove authenticators on the Admins page. Check-ins and coverage over their caller limit no longer write rate counters. A report hidden while its author deletes it stays hidden (checked in the delete itself, with a two-session test). A hidden report whose author deletes their account leaves an anonymous record for review. The moderation queue lists everything waiting, oldest first, paged. Purging old reports skips hidden ones. A screenshot is attached only if it is stored.
 - Edge Functions:
   - `tower-push` sends only to current admins' devices on known push services, and its test send respects two-factor.
   - `tower-digest` sends each admin their own copy; viewers' copies are masked.
@@ -26,6 +27,9 @@ Deploy this Tower before applying database migration 0027 (see `docs/security-mi
 - Content-Security-Policy: scripts only from Tower itself. supabase-js 2.49.1 is self-hosted under `vendor/` with a Subresource Integrity hash, and the inline theme script and font `onload` handler are gone. Message links must be http(s), and avatars https.
 - Sign-in uses the PKCE flow. Email links and Google return a one-time `?code=`, not tokens in the address bar. Errors in the link (for example an expired link) are shown, then the address is cleaned. A pasted email link is no longer redeemed (that skipped PKCE's binding to the browser); the home-screen app types the 6-digit code from the email instead.
 - Tower refuses to run inside another site's frame.
+- Signing out wipes the two-factor setup code (QR and key) from the page. A late setup reply after sign-out is dropped. A token refresh re-checks admin access and role, and rebuilds the console (cached e-mail labels included) when either changed.
+- Moderation: "Waiting for a decision" lists every hidden report and every record of one deleted before review, oldest first, with Previous/Next. Records can only be closed. "Flagged, still live" lists the rest.
+- Admins: a Two-factor column shows each admin's authenticators. Owners approve or remove them (removing one signs that admin out). An admin whose authenticator waits for approval sees "Waiting for an owner" instead of Tower.
 - Two-factor sign-in (TOTP). System → Security sets it up or removes it. When an owner requires it for every admin, Tower asks for a code, or asks to set one up, before opening. System → Security also shows which header the database rate limits key on.
 - Moderation:
   - three flags hide a report until an editor removes or restores it;
