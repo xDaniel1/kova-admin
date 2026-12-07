@@ -18,3 +18,9 @@ insert into kova_private.admin_mfa_approvals (factor_id, user_id) select '000000
 -- And two-factor already required, with unconfirmed approvals whose factors are gone (stale): the re-apply
 -- drops them and keeps two-factor required. A stale row never decides anything.
 insert into kova_private.settings (key, value) values ('require_admin_mfa', 'true') on conflict (key) do update set value = 'true';
+-- One owner who keeps access across the upgrade: a verified authenticator whose approval is confirmed. Without
+-- such an owner the re-apply stops (checked separately in run.sh).
+insert into auth.users (id, email, created_at) values ('00000000-0000-0000-0000-00000000e0c1', 'keeps-access@kova.test', now() - interval '90 days') on conflict (id) do nothing;
+insert into public.admin_users (user_id, role) values ('00000000-0000-0000-0000-00000000e0c1', 'owner') on conflict (user_id) do update set role = 'owner';
+insert into auth.mfa_factors (id, user_id, friendly_name, status) values ('00000000-0000-0000-0000-00000000e0c2', '00000000-0000-0000-0000-00000000e0c1', 'kept phone', 'verified');
+insert into kova_private.admin_mfa_approvals (factor_id, user_id, confirmed_at) values ('00000000-0000-0000-0000-00000000e0c2', '00000000-0000-0000-0000-00000000e0c1', now());

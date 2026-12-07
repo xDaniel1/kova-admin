@@ -112,6 +112,21 @@ if [ -f "$repo/supabase/rollback/0027_security_hardening_rollback.sql" ]; then
     grep -q "00000000-0000-0000-0000-00000000e0e1" "$work/out" && [ "$(q1 "select value from kova_private.settings where key = 'require_admin_mfa'")" = true ] \
         || { cat "$work/out"; echo "FAIL: break-glass re-apply"; exit 1; }
     echo "ok - after the break-glass steps 0027 applies, two-factor stays required, and admins to re-approve are named"
+    # A revision from before approvals existed (rounds 1-2): two-factor required, owners with verified factors,
+    # no approval rows at all. Applying must stop, not exit 0 with every owner locked out.
+    q1 "delete from kova_private.admin_mfa_approvals;" >/dev/null
+    if PGOPTIONS='-c client_min_messages=warning' psql -X -q -v ON_ERROR_STOP=1 -f "$work/current.sql" >"$work/out" 2>&1; then
+        echo "FAIL: 0027 applied with two-factor required and no approvals, locking every owner out"; exit 1
+    fi
+    grep -q "would lock all owners out" "$work/out" || { cat "$work/out"; exit 1; }
+    [ "$(q1 "select count(*) from kova_private.admin_mfa_approvals")" = 0 ] && [ "$(q1 "select value from kova_private.settings where key = 'require_admin_mfa'")" = true ] \
+        || { echo "FAIL: the stopped migration changed something"; exit 1; }
+    echo "ok - with two-factor required and no approvals at all, applying stops and changes nothing"
+    # The other documented break-glass: the owner switches two-factor off themselves, applies, then approves
+    # authenticators and requires two-factor again in Tower.
+    q1 "update kova_private.settings set value = 'false' where key = 'require_admin_mfa';" >/dev/null
+    PGOPTIONS='-c client_min_messages=warning' psql -X -q -v ON_ERROR_STOP=1 -f "$work/current.sql" >"$work/out" 2>&1 || { cat "$work/out"; exit 1; }
+    echo "ok - after the owner switches two-factor off themselves, 0027 applies"
     q1 "delete from auth.mfa_factors where id in ('00000000-0000-0000-0000-00000000e0f1', '00000000-0000-0000-0000-00000000e0f2');
         delete from public.admin_users where user_id = '00000000-0000-0000-0000-00000000e0e1';
         delete from auth.users where id = '00000000-0000-0000-0000-00000000e0e1';

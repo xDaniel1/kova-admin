@@ -783,6 +783,17 @@ select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2');
 select test.ok((select count(*) from public.admin_mfa_factors() where approved and not confirmed) = 5
                and (select approved_by from public.admin_mfa_factors() where factor_id = 'f0000000-0000-0000-0000-0000000000a7') = '00000000-0000-0000-0000-0000000000a1',
                'Tower sees who approved each authenticator, and that approvals made with two-factor optional are unconfirmed');
+select test.as_('postgres');
+create temp table approve_log_before as select count(*) n from public.admin_audit_log where action = 'admin_mfa_factor_approved';
+grant select on approve_log_before to authenticated;
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2');
+select public.admin_approve_mfa_factor('f0000000-0000-0000-0000-0000000000a7');
+select test.as_('postgres');
+select test.ok((select count(*) from public.admin_audit_log where action = 'admin_mfa_factor_approved') = (select n from approve_log_before)
+               and (select confirmed_at is null from kova_private.admin_mfa_approvals where factor_id = 'f0000000-0000-0000-0000-0000000000a7'),
+               'approving an already approved authenticator while two-factor is optional changes nothing and logs nothing');
+drop table approve_log_before;
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2');
 select test.err($$select public.admin_set_require_mfa(true)$$, '42501', 'approvals made while two-factor was optional must be confirmed by name');
 select test.err($$select public.admin_set_require_mfa(true, array['f0000000-0000-0000-0000-0000000000a1', 'f0000000-0000-0000-0000-0000000000a2',
                   'f0000000-0000-0000-0000-0000000000a3', 'f0000000-0000-0000-0000-0000000000d1']::uuid[])$$, '42501',

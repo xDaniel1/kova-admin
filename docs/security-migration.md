@@ -464,9 +464,10 @@ who has an admin's password or e-mail could enrol their own authenticator and re
   `approved_factors`). 0027 **never switches two-factor off**. On apply it first drops stale approval rows
   (whose factor is gone or no longer verified), then looks only at active verified factors:
   - owners count only as sign-in counts them (`admin_ok()`): a disabled (banned) owner never counts, now
-    or after. If every owner who could sign in now would be locked out because their active approvals are
-    unconfirmed, the migration **stops with an error and changes nothing** (see "Applying over unconfirmed
-    approvals" below);
+    or after. Whenever two-factor is required, at least one owner must keep access afterwards (every verified
+    authenticator on the account confirmed-approved). If none would, whether because approvals are
+    unconfirmed or because an earlier revision left no approvals at all, the migration **stops with an error
+    and changes nothing** (see "Applying over unconfirmed approvals" below);
   - otherwise it applies, keeps two-factor required, and names (WARNING) any admin who now waits for an
     owner to approve their authenticator again. On the Admins page an owner presses **Approve again** on
     each unconfirmed approval, which confirms it. `supabase/staging/checks.sql` fails while any remain.
@@ -496,21 +497,33 @@ who has an admin's password or e-mail could enrol their own authenticator and re
 #### Applying over unconfirmed approvals (break-glass)
 
 Only relevant where an earlier revision of 0027 ran and two-factor is required. If applying stops with
-`Migration 0027 stopped, nothing was changed: … would lock all owners out of Tower`:
+`Migration 0027 stopped, nothing was changed: … would lock all owners out of Tower`, an owner whose account
+is not disabled chooses one of these in the SQL editor, then applies 0027 again.
 
-1. In the SQL editor, add the `confirmed_at` column if your earlier revision predates it (the stopped
-   migration rolled its own copy back; harmless if it exists):
+**A. Confirm your own authenticators** (keeps two-factor required throughout):
+
+1. Add the `confirmed_at` column if your earlier revision predates it (the stopped migration rolled its own
+   copy back; harmless if it exists). If `kova_private.admin_mfa_approvals` does not exist at all, use B.
    `alter table kova_private.admin_mfa_approvals add column if not exists confirmed_at timestamptz;`
-2. List your own active approvals (you must be an owner whose account is not disabled):
-   `select a.factor_id, f.friendly_name, f.created_at, a.approved_at from kova_private.admin_mfa_approvals a join auth.mfa_factors f on f.id = a.factor_id where a.user_id = '<your user id>' and f.status = 'verified';`
-3. Confirm only the factors you recognise as your own authenticators:
-   `update kova_private.admin_mfa_approvals set confirmed_at = now() where user_id = '<your user id>' and factor_id in ('<factor id>', …);`
-   Remove any you do not recognise in Supabase Auth first.
+2. List every verified authenticator on your account and its approval, if any:
+   `select f.id, f.friendly_name, f.created_at, a.approved_at, a.confirmed_at from auth.mfa_factors f left join kova_private.admin_mfa_approvals a on a.factor_id = f.id where f.user_id = '<your user id>' and f.status = 'verified';`
+   Remove any you do not recognise in Supabase Auth first: the check needs **every** verified
+   authenticator on the account confirmed.
+3. Approve and confirm each one you recognise:
+   `insert into kova_private.admin_mfa_approvals (factor_id, user_id, approved_by, confirmed_at) values ('<factor id>', '<your user id>', '<your user id>', now()) on conflict (factor_id) do update set confirmed_at = now();`
 4. Apply 0027 again. It applies, two-factor stays required, and the WARNING names the other admins to
    approve again on the Admins page.
 
-`supabase/tests/run.sh` rehearses exactly this sequence, including a table from before `confirmed_at` and a
-disabled owner with a confirmed approval (which does not count).
+**B. Switch two-factor off yourself, then back on in Tower** (the only path when the earlier revision had no
+approvals table):
+
+1. `update kova_private.settings set value = 'false' where key = 'require_admin_mfa';`
+2. Apply 0027 again (it applies; nothing switches the requirement back on by itself).
+3. In Tower, approve each admin's authenticators on the Admins page, then require two-factor again in
+   System → Security, confirming each approval by name.
+
+`supabase/tests/run.sh` rehearses A (including a table from before `confirmed_at` and a disabled owner with a
+confirmed approval, which does not count) and B (two-factor required with no approvals at all).
 
 ### 9. Grants
 
@@ -657,7 +670,7 @@ For iOS, Android and web. See the rollout order for screenshot support.
 **report_client.** Send `install_id`, `platform` and `app_version` every time. Check-ins over the limits are
 ignored silently.
 
-**report_coverage.** Send number fields only, ≤ 100 cells a call.
+**report_coverage.** Send number fields only, ≤ 100 cells a call. Once an install has checked in signed in (`report_client`), it is bound to that account and coverage for it is accepted only from that account: coverage sent while signed out, or signed in as someone else, is silently dropped (no error). Send coverage while signed in, or keep a separate install id for signed-out use.
 
 **Boxes.** `speed_limits_in_box` / `cameras_in_box` need finite, ordered corners and ≤ 0.6° a side. Split
 larger views into tiles. Every app already uses ≤ 0.5°. The RPC cap applies to RPC calls.
@@ -750,7 +763,7 @@ its own clock.
 3. Applies 0003–0026: this checkout's migrations, plus 0021–0026 from `origin/feat/android-sync` and
    `origin/feat/ios-b81-sync` when fetched. `--main` skips those.
 4. Seeds pre-0027 data, then applies 0027 twice (rerunnable).
-5. Runs `0027_security_test.sql`, 314 assertions made as anon, drivers, viewer, editor, owner and
+5. Runs `0027_security_test.sql`, 315 assertions made as anon, drivers, viewer, editor, owner and
    the service role.
 6. Applies the rollback and runs `0027_rollback_test.sql` (16 checks, including the effective function privileges).
 7. Recreates the approvals table as an earlier 0027 revision left it, with two-factor required and stale
@@ -758,9 +771,10 @@ its own clock.
    stale rows are gone and two-factor stays required. Then gives the only owner an active unconfirmed
    approval and checks that applying stops and changes nothing; adds a disabled owner with a confirmed
    approval and checks it still stops; drops `confirmed_at` (a revision before it) and checks it stops and
-   leaves the column absent; performs the documented break-glass steps,
-   checks that 0027 then applies with two-factor still required and the waiting editor named, and runs the
-   314 assertions again. It also runs `supabase/staging/checks.sql` once to make
+   leaves the column absent; performs break-glass A,
+   checks that 0027 then applies with two-factor still required and the waiting editor named; empties the
+   approvals with two-factor required (a revision before approvals), checks that applying stops, performs
+   break-glass B and checks that 0027 applies; and runs the 315 assertions again. It also runs `supabase/staging/checks.sql` once to make
    sure it parses (its results only mean something on staging).
 8. Runs six concurrency tests (eight checks) in separate sessions: two owners leaving at once
    (`0027_owner_race_test.sh`); a report hidden while its author's delete waits, and a decision racing the

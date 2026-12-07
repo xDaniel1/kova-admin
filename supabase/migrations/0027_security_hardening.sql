@@ -154,10 +154,9 @@ declare affected text;
 begin
     delete from kova_private.admin_mfa_approvals a
      where not exists (select 1 from auth.mfa_factors f where f.id = a.factor_id and f.user_id = a.user_id and f.status::text = 'verified');
-    if not kova_private.mfa_required()
-       or not exists (select 1 from kova_private.admin_mfa_approvals a where a.confirmed_at is null) then
-        return;
-    end if;
+    -- Whenever two-factor is required, whatever the earlier revision left (unconfirmed approvals, or none at all
+    -- from a revision before approvals existed), at least one owner must still get in afterwards.
+    if not kova_private.mfa_required() then return; end if;
     drop table if exists pg_temp.kova_mfa_upgrade;
     create temp table kova_mfa_upgrade on commit drop as
         -- Same eligibility as admin_ok() at sign-in: a disabled (banned) account never gets in, now or after.
@@ -172,11 +171,10 @@ begin
                                 and not exists (select 1 from kova_private.admin_mfa_approvals a where a.factor_id = f.id and a.user_id = u.user_id
                                                   and a.confirmed_at is not null)) as gets_in_after
           from public.admin_users u;
-    if exists (select 1 from kova_mfa_upgrade where role = 'owner' and gets_in_now)
-       and not exists (select 1 from kova_mfa_upgrade where role = 'owner' and gets_in_after) then
-        raise exception 'Migration 0027 stopped, nothing was changed: two-factor is required and no owner who can sign in (not disabled) has a confirmed authenticator approval, so applying would lock all owners out of Tower.'
+    if not exists (select 1 from kova_mfa_upgrade where role = 'owner' and gets_in_after) then
+        raise exception 'Migration 0027 stopped, nothing was changed: two-factor is required and no owner who can sign in (not disabled) has every verified authenticator confirmed-approved, so applying would lock all owners out of Tower.'
             using errcode = 'P0001',
-                  hint = 'Break-glass (docs/security-migration.md, "Applying over unconfirmed approvals"): in the SQL editor add the confirmed_at column if it is missing, confirm the approvals of the factors you recognise on your own (not disabled) owner account, then apply 0027 again.';
+                  hint = 'Break-glass (docs/security-migration.md, "Applying over unconfirmed approvals"): either confirm your own recognised authenticators in the SQL editor, or switch two-factor off yourself (update kova_private.settings set value = ''false'' where key = ''require_admin_mfa''), then apply 0027 again.';
     end if;
     select string_agg(user_id::text, ', ') into affected from kova_mfa_upgrade where gets_in_now and not gets_in_after;
     if affected is not null then
@@ -349,6 +347,8 @@ as $$ declare owner_of uuid; begin
     values (factor, owner_of, auth.uid(), case when kova_private.mfa_required() then now() end)
     on conflict (factor_id) do update set approved_by = excluded.approved_by, approved_at = now(), confirmed_at = excluded.confirmed_at
      where ap.confirmed_at is null and excluded.confirmed_at is not null;
+    -- Already approved, and nothing to confirm (two-factor optional, or already confirmed): no change, no log.
+    if not found then return; end if;
     perform public.admin_log('admin_mfa_factor_approved', 'user', owner_of::text, jsonb_build_object('factor', factor));
 end $$;
 

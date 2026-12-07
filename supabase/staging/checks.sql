@@ -84,7 +84,7 @@ checks(name, ok, detail) as (
                                                               and uploaded_at > now() - interval '1 hour') <= 10, null
     union all
     -- request.headers provenance: the smoke script's forged cf-connecting-ip produced no new per-IP key.
-    select 'the IP header is configured', (select value from kova_private.settings where key = 'ip_header') in ('cf-connecting-ip', 'x-real-ip'),
+    select 'the IP header is configured', coalesce((select value from kova_private.settings where key = 'ip_header') in ('cf-connecting-ip', 'x-real-ip'), false),
            (select value from kova_private.settings where key = 'ip_header')
     union all
     -- A reviewed signature that does not resolve here (renamed, dropped or a changed argument list) is
@@ -106,12 +106,13 @@ checks(name, ok, detail) as (
            coalesce(current_setting('pgrst.db_schemas', true), '(not set here; check Settings → API → Exposed schemas)')
     union all
     select 'two-factor approvals are confirmed while it is required',
-           (select value from kova_private.settings where key = 'require_admin_mfa') <> 'true'
-           or not exists (select 1 from kova_private.admin_mfa_approvals where confirmed_at is null),
+           coalesce((select value from kova_private.settings where key = 'require_admin_mfa') is distinct from 'true'
+                    or not exists (select 1 from kova_private.admin_mfa_approvals where confirmed_at is null), false),
            (select string_agg(user_id::text, ', ') from kova_private.admin_mfa_approvals where confirmed_at is null)
     union all
     -- The smoke script refuses any project without this marker. It must exist here and nowhere else.
     select 'this project is marked as staging',
-           (select value #>> '{}' from public.app_config where key = 'kova_environment') = 'staging', null
+           coalesce((select value #>> '{}' from public.app_config where key = 'kova_environment') = 'staging', false),
+           coalesce((select value::text from public.app_config where key = 'kova_environment'), 'no kova_environment row')
 )
 select name, ok, detail from checks order by ok, name;
