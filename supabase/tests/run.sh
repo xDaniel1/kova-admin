@@ -104,10 +104,22 @@ if [ -f "$repo/supabase/rollback/0027_security_hardening_rollback.sql" ]; then
     [ "$(q1 "select count(*) from information_schema.columns where table_schema = 'kova_private' and table_name = 'admin_mfa_approvals' and column_name = 'confirmed_at'")" = 0 ] \
         || { echo "FAIL: the stopped migration left confirmed_at behind"; exit 1; }
     echo "ok - over a revision without confirmed_at, applying stops and leaves the table as it was"
-    # Break-glass exactly as documented: add the column if missing, the owner confirms their own recognised
-    # factor, then 0027 applies; two-factor stays required and the editor is named for re-approval.
-    q1 "alter table kova_private.admin_mfa_approvals add column if not exists confirmed_at timestamptz;
-        update kova_private.admin_mfa_approvals set confirmed_at = now() where user_id = '$owner' and factor_id in ('00000000-0000-0000-0000-00000000e0f1');" >/dev/null
+    # Break-glass A, running the runbook's own SQL (read from docs/security-migration.md, placeholders filled in):
+    # add the column if missing, then insert-or-confirm each of the owner's authenticators. The owner also has
+    # a second verified authenticator with no approval row at all, so the insert path runs as well as the
+    # on-conflict path. Then 0027 applies; two-factor stays required and the editor is named for re-approval.
+    doc="$repo/docs/security-migration.md"
+    add_column="$(grep -o '`alter table kova_private.admin_mfa_approvals add column if not exists confirmed_at timestamptz;`' "$doc" | tr -d '`')"
+    confirm="$(grep -o '`insert into kova_private.admin_mfa_approvals (factor_id, user_id, approved_by, confirmed_at) values .*on conflict (factor_id) do update set confirmed_at = now();`' "$doc" | tr -d '`')"
+    [ -n "$add_column" ] && [ -n "$confirm" ] || { echo "FAIL: break-glass A SQL not found in the runbook"; exit 1; }
+    q1 "insert into auth.mfa_factors (id, user_id, friendly_name, status) values ('00000000-0000-0000-0000-00000000e0f4', '$owner', 'owner second phone', 'verified');" >/dev/null
+    q1 "$add_column" >/dev/null
+    for factor in 00000000-0000-0000-0000-00000000e0f1 00000000-0000-0000-0000-00000000e0f4; do
+        q1 "$(echo "$confirm" | sed -e "s/<factor id>/$factor/g" -e "s/<your user id>/$owner/g")" >/dev/null
+    done
+    [ "$(q1 "select count(*) from kova_private.admin_mfa_approvals where user_id = '$owner' and approved_by = '$owner' and confirmed_at is not null and factor_id = '00000000-0000-0000-0000-00000000e0f4'")" = 1 ] \
+      && [ "$(q1 "select count(*) from kova_private.admin_mfa_approvals where factor_id = '00000000-0000-0000-0000-00000000e0f1' and confirmed_at is not null")" = 1 ] \
+        || { echo "FAIL: the runbook's break-glass SQL did not approve and confirm both authenticators"; exit 1; }
     PGOPTIONS='-c client_min_messages=warning' psql -X -q -v ON_ERROR_STOP=1 -f "$work/current.sql" >"$work/out" 2>&1 || { cat "$work/out"; exit 1; }
     grep -q "00000000-0000-0000-0000-00000000e0e1" "$work/out" && [ "$(q1 "select value from kova_private.settings where key = 'require_admin_mfa'")" = true ] \
         || { cat "$work/out"; echo "FAIL: break-glass re-apply"; exit 1; }
@@ -126,8 +138,10 @@ if [ -f "$repo/supabase/rollback/0027_security_hardening_rollback.sql" ]; then
     # authenticators and requires two-factor again in Tower.
     q1 "update kova_private.settings set value = 'false' where key = 'require_admin_mfa';" >/dev/null
     PGOPTIONS='-c client_min_messages=warning' psql -X -q -v ON_ERROR_STOP=1 -f "$work/current.sql" >"$work/out" 2>&1 || { cat "$work/out"; exit 1; }
-    echo "ok - after the owner switches two-factor off themselves, 0027 applies"
-    q1 "delete from auth.mfa_factors where id in ('00000000-0000-0000-0000-00000000e0f1', '00000000-0000-0000-0000-00000000e0f2');
+    [ "$(q1 "select value from kova_private.settings where key = 'require_admin_mfa'")" = false ] \
+        || { echo "FAIL: applying switched two-factor back on by itself"; exit 1; }
+    echo "ok - after the owner switches two-factor off themselves, 0027 applies and leaves it off"
+    q1 "delete from auth.mfa_factors where id in ('00000000-0000-0000-0000-00000000e0f1', '00000000-0000-0000-0000-00000000e0f2', '00000000-0000-0000-0000-00000000e0f4');
         delete from public.admin_users where user_id = '00000000-0000-0000-0000-00000000e0e1';
         delete from auth.users where id = '00000000-0000-0000-0000-00000000e0e1';
         delete from kova_private.admin_mfa_approvals where factor_id in ('00000000-0000-0000-0000-00000000e0f1', '00000000-0000-0000-0000-00000000e0f2');

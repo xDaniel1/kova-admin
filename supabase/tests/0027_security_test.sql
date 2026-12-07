@@ -853,6 +853,17 @@ select test.ok(exists (select 1 from public.admin_mfa_factors() where factor_id 
 select public.admin_approve_mfa_factor('f0000000-0000-0000-0000-0000000000a6');
 select test.ok(public.is_admin() and exists (select 1 from public.admin_mfa_factors() where factor_id = 'f0000000-0000-0000-0000-0000000000a6' and approved and confirmed),
                'and approves it from the approved phone''s session (confirmed, since two-factor is required)');
+select test.as_('postgres');
+create temp table approve_log_required as select count(*) n, (select confirmed_at from kova_private.admin_mfa_approvals where factor_id = 'f0000000-0000-0000-0000-0000000000a6') c
+  from public.admin_audit_log where action = 'admin_mfa_factor_approved';
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2', '203.0.113.9', 'f0000000-0000-0000-0000-0000000000a1');
+select public.admin_approve_mfa_factor('f0000000-0000-0000-0000-0000000000a6');
+select test.as_('postgres');
+select test.ok((select count(*) from public.admin_audit_log where action = 'admin_mfa_factor_approved') = (select n from approve_log_required)
+               and (select confirmed_at from kova_private.admin_mfa_approvals where factor_id = 'f0000000-0000-0000-0000-0000000000a6') = (select c from approve_log_required),
+               'approving an already confirmed authenticator while two-factor is required changes nothing and logs nothing');
+drop table approve_log_required;
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2', '203.0.113.9', 'f0000000-0000-0000-0000-0000000000a1');
 select test.as_('00000000-0000-0000-0000-0000000000a2', 'aal2');
 select test.err($$select public.admin_approve_mfa_factor('f0000000-0000-0000-0000-0000000000a6')$$, '42501', 'that path is for owners only');
 -- An owner granted while two-factor is required, with no factor yet: someone with their password enrols one and

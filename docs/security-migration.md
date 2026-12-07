@@ -763,7 +763,7 @@ its own clock.
 3. Applies 0003–0026: this checkout's migrations, plus 0021–0026 from `origin/feat/android-sync` and
    `origin/feat/ios-b81-sync` when fetched. `--main` skips those.
 4. Seeds pre-0027 data, then applies 0027 twice (rerunnable).
-5. Runs `0027_security_test.sql`, 315 assertions made as anon, drivers, viewer, editor, owner and
+5. Runs `0027_security_test.sql`, 316 assertions made as anon, drivers, viewer, editor, owner and
    the service role.
 6. Applies the rollback and runs `0027_rollback_test.sql` (16 checks, including the effective function privileges).
 7. Recreates the approvals table as an earlier 0027 revision left it, with two-factor required and stale
@@ -771,10 +771,10 @@ its own clock.
    stale rows are gone and two-factor stays required. Then gives the only owner an active unconfirmed
    approval and checks that applying stops and changes nothing; adds a disabled owner with a confirmed
    approval and checks it still stops; drops `confirmed_at` (a revision before it) and checks it stops and
-   leaves the column absent; performs break-glass A,
+   leaves the column absent; performs break-glass A with the runbook's own SQL (insert and on-conflict paths),
    checks that 0027 then applies with two-factor still required and the waiting editor named; empties the
    approvals with two-factor required (a revision before approvals), checks that applying stops, performs
-   break-glass B and checks that 0027 applies; and runs the 315 assertions again. It also runs `supabase/staging/checks.sql` once to make
+   break-glass B and checks that 0027 applies and leaves two-factor off; and runs the 316 assertions again. It also runs `supabase/staging/checks.sql` once to make
    sure it parses (its results only mean something on staging).
 8. Runs six concurrency tests (eight checks) in separate sessions: two owners leaving at once
    (`0027_owner_race_test.sh`); a report hidden while its author's delete waits, and a decision racing the
