@@ -57,10 +57,42 @@ if [ -f "$repo/supabase/rollback/0027_security_hardening_rollback.sql" ]; then
     run_quiet_notices "rollback checks" "$here/0027_rollback_test.sql"
     run "approvals as an earlier 0027 revision left them" "$here/fixtures/earlier_0027_mfa_approvals.sql"
     run_quiet_notices "0027 (after rollback)" "$repo/supabase/migrations/0027_security_hardening.sql"
-    [ "$(psql -X -q -t -A -c "select value from kova_private.settings where key = 'require_admin_mfa'")" = false ] \
-        || { echo "FAIL: re-applying over unconfirmed approvals left two-factor required"; exit 1; }
-    echo "ok - re-applying over unconfirmed approvals switches two-factor off instead of locking admins out"
-    psql -X -q -c "delete from kova_private.admin_mfa_approvals where confirmed_at is null and factor_id = '00000000-0000-0000-0000-00000000e0a3'" >/dev/null
+    q1() { psql -X -q -t -A -v ON_ERROR_STOP=1 -c "$1"; }
+    [ "$(q1 "select value from kova_private.settings where key = 'require_admin_mfa'")" = true ] \
+        || { echo "FAIL: stale unconfirmed approvals switched two-factor off"; exit 1; }
+    [ "$(q1 "select count(*) from kova_private.admin_mfa_approvals where factor_id in ('00000000-0000-0000-0000-00000000e0a2', '00000000-0000-0000-0000-00000000e0a3')")" = 0 ] \
+        || { echo "FAIL: stale approvals were kept"; exit 1; }
+    echo "ok - stale approvals are dropped and never switch two-factor off"
+    # Every owner's active approval unconfirmed: the migration stops and changes nothing.
+    owner="$(q1 "select user_id from public.admin_users where role = 'owner' order by user_id limit 1")"
+    q1 "delete from public.admin_users where role = 'owner' and user_id <> '$owner';" >/dev/null 2>&1 || true
+    q1 "insert into auth.mfa_factors (id, user_id, friendly_name, status) values ('00000000-0000-0000-0000-00000000e0f1', '$owner', 'owner phone', 'verified');
+        insert into kova_private.admin_mfa_approvals (factor_id, user_id) values ('00000000-0000-0000-0000-00000000e0f1', '$owner');
+        insert into auth.users (id, email, created_at) values ('00000000-0000-0000-0000-00000000e0e1', 'upgrade-editor@kova.test', now() - interval '9 days');
+        insert into public.admin_users (user_id, role) values ('00000000-0000-0000-0000-00000000e0e1', 'editor');
+        insert into auth.mfa_factors (id, user_id, friendly_name, status) values ('00000000-0000-0000-0000-00000000e0f2', '00000000-0000-0000-0000-00000000e0e1', 'editor phone', 'verified');
+        insert into kova_private.admin_mfa_approvals (factor_id, user_id) values ('00000000-0000-0000-0000-00000000e0f2', '00000000-0000-0000-0000-00000000e0e1');" >/dev/null
+    prep "$repo/supabase/migrations/0027_security_hardening.sql"
+    if PGOPTIONS='-c client_min_messages=warning' psql -X -q -v ON_ERROR_STOP=1 -f "$work/current.sql" >"$work/out" 2>&1; then
+        echo "FAIL: 0027 applied although it would lock every owner out"; exit 1
+    fi
+    grep -q "would lock all owners out" "$work/out" || { cat "$work/out"; exit 1; }
+    [ "$(q1 "select value from kova_private.settings where key = 'require_admin_mfa'")" = true ] \
+      && [ "$(q1 "select count(*) from kova_private.admin_mfa_approvals where confirmed_at is null and factor_id in ('00000000-0000-0000-0000-00000000e0f1', '00000000-0000-0000-0000-00000000e0f2')")" = 2 ] \
+        || { echo "FAIL: the stopped migration changed something"; exit 1; }
+    echo "ok - applying over unconfirmed owner approvals stops with the break-glass hint and changes nothing"
+    # Break-glass as documented: the owner confirms their own recognised factor, then 0027 applies; two-factor stays
+    # required and the editor is named for re-approval.
+    q1 "update kova_private.admin_mfa_approvals set confirmed_at = now() where user_id = '$owner' and factor_id in ('00000000-0000-0000-0000-00000000e0f1');" >/dev/null
+    PGOPTIONS='-c client_min_messages=warning' psql -X -q -v ON_ERROR_STOP=1 -f "$work/current.sql" >"$work/out" 2>&1 || { cat "$work/out"; exit 1; }
+    grep -q "00000000-0000-0000-0000-00000000e0e1" "$work/out" && [ "$(q1 "select value from kova_private.settings where key = 'require_admin_mfa'")" = true ] \
+        || { cat "$work/out"; echo "FAIL: break-glass re-apply"; exit 1; }
+    echo "ok - after the break-glass step 0027 applies, two-factor stays required, and admins to re-approve are named"
+    q1 "delete from auth.mfa_factors where id in ('00000000-0000-0000-0000-00000000e0f1', '00000000-0000-0000-0000-00000000e0f2');
+        delete from public.admin_users where user_id = '00000000-0000-0000-0000-00000000e0e1';
+        delete from auth.users where id = '00000000-0000-0000-0000-00000000e0e1';
+        delete from kova_private.admin_mfa_approvals where factor_id in ('00000000-0000-0000-0000-00000000e0f1', '00000000-0000-0000-0000-00000000e0f2');
+        update kova_private.settings set value = 'false' where key = 'require_admin_mfa';" >/dev/null
     run_quiet_notices "0027 tests (after rollback and re-apply)" "$here/0027_security_test.sql"
 fi
 echo "== staging checks parse (results only meaningful on staging)"

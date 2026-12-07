@@ -101,16 +101,6 @@ drop function if exists kova_private.drop_mfa_approvals();
 -- when a password alone could enrol a factor and approve it from the aal2 session that factor made. Such an
 -- approval counts only after an owner confirms it by name when switching two-factor on (admin_set_require_mfa).
 alter table kova_private.admin_mfa_approvals add column if not exists confirmed_at timestamptz;
--- A database already requiring two-factor with unconfirmed approvals (an earlier revision of 0027): those would
--- stop counting below and lock admins out. Switch the requirement off instead, loudly; an owner switches it
--- back on in Tower, confirming each approval by name (docs/security-migration.md, "MFA").
-do $$ begin
-    if exists (select 1 from kova_private.settings s where s.key = 'require_admin_mfa' and s.value = 'true')
-       and exists (select 1 from kova_private.admin_mfa_approvals a where a.confirmed_at is null) then
-        update kova_private.settings set value = 'false' where key = 'require_admin_mfa';
-        raise warning 'Two-factor was required with authenticator approvals nobody has confirmed: it is now OPTIONAL. Require it again in Tower (System -> Security), confirming each approval.';
-    end if;
-end $$;
 revoke all on kova_private.admin_mfa_approvals from public, anon, authenticated;
 
 -- While two-factor is required only confirmed approvals count (see confirmed_at above). While it is optional
@@ -153,6 +143,43 @@ returns boolean language sql stable security definer set search_path = ''
 as $$ select not kova_private.mfa_required()
           or (coalesce(kova_private.jwt_claim('aal'), 'aal1') = 'aal2' and kova_private.mfa_factors_approved(auth.uid())
               and kova_private.session_factor_approved()) $$;
+
+-- Applying over an earlier revision of 0027 that already requires two-factor: approvals made before
+-- confirmed_at existed are unconfirmed and stop counting at sign-in. Never switch two-factor off here. Stale
+-- rows (factors since removed or no longer verified) are dropped first and never decide anything. If, among
+-- active factors, some owner gets in today but no owner would afterwards, stop the whole migration (one
+-- transaction: nothing changes) with the break-glass step; otherwise name the admins an owner must re-approve.
+do $$
+declare affected text;
+begin
+    delete from kova_private.admin_mfa_approvals a
+     where not exists (select 1 from auth.mfa_factors f where f.id = a.factor_id and f.user_id = a.user_id and f.status::text = 'verified');
+    if not kova_private.mfa_required()
+       or not exists (select 1 from kova_private.admin_mfa_approvals a where a.confirmed_at is null) then
+        return;
+    end if;
+    drop table if exists pg_temp.kova_mfa_upgrade;
+    create temp table kova_mfa_upgrade on commit drop as
+        select u.user_id, u.role,
+               exists (select 1 from auth.mfa_factors f where f.user_id = u.user_id and f.status::text = 'verified')
+               and not exists (select 1 from auth.mfa_factors f where f.user_id = u.user_id and f.status::text = 'verified'
+                                and not exists (select 1 from kova_private.admin_mfa_approvals a where a.factor_id = f.id and a.user_id = u.user_id)) as gets_in_now,
+               exists (select 1 from auth.mfa_factors f where f.user_id = u.user_id and f.status::text = 'verified')
+               and not exists (select 1 from auth.mfa_factors f where f.user_id = u.user_id and f.status::text = 'verified'
+                                and not exists (select 1 from kova_private.admin_mfa_approvals a where a.factor_id = f.id and a.user_id = u.user_id
+                                                  and a.confirmed_at is not null)) as gets_in_after
+          from public.admin_users u;
+    if exists (select 1 from kova_mfa_upgrade where role = 'owner' and gets_in_now)
+       and not exists (select 1 from kova_mfa_upgrade where role = 'owner' and gets_in_after) then
+        raise exception 'Migration 0027 stopped, nothing was changed: two-factor is required and every owner''s authenticator approval is unconfirmed, so applying would lock all owners out of Tower.'
+            using errcode = 'P0001',
+                  hint = 'Break-glass (docs/security-migration.md, "Applying over unconfirmed approvals"): in the SQL editor confirm the approvals of the factors you recognise on your own owner account, then apply 0027 again.';
+    end if;
+    select string_agg(user_id::text, ', ') into affected from kova_mfa_upgrade where gets_in_now and not gets_in_after;
+    if affected is not null then
+        raise warning 'Two-factor stays required. These admins have unconfirmed approvals and wait until an owner approves their authenticator again on the Admins page: %', affected;
+    end if;
+end $$;
 
 -- The access token's session still exists. Signing someone out (admin_sign_out_user, or their own sign-out)
 -- deletes it, so an already-issued token stops working for admin actions at once, not when it expires.
@@ -206,8 +233,11 @@ as $$ select json_build_object(
     'aal', coalesce(kova_private.jwt_claim('aal'), 'aal1'),
     'approved', kova_private.mfa_factors_approved(auth.uid())
                 and (coalesce(kova_private.jwt_claim('aal'), 'aal1') <> 'aal2' or kova_private.session_factor_approved()),
+    -- Factors that do not count yet: not approved, or (while two-factor is required) approved but unconfirmed.
+    -- Same rule as approved_factors and mfa_factors_approved.
     'unapproved', (select count(*) from auth.mfa_factors f where f.user_id = auth.uid() and f.status::text = 'verified'
-                     and not exists (select 1 from kova_private.admin_mfa_approvals a where a.factor_id = f.id)),
+                     and not exists (select 1 from kova_private.admin_mfa_approvals a where a.factor_id = f.id
+                                       and a.user_id = f.user_id and kova_private.approval_counts(a.confirmed_at))),
     -- An owner held out by their own new authenticator who can approve it from this session (Tower then offers
     -- the approval on its waiting screen instead of sending them to the Admins page they cannot open).
     'can_approve', kova_private.owner_for_mfa() and coalesce(kova_private.jwt_claim('aal'), 'aal1') = 'aal2'
@@ -1003,11 +1033,14 @@ create table if not exists kova_private.screenshot_uploads (
     owner_id uuid,
     caller_key text
 );
+-- Which ceiling an upload counted against: 'anon' (signed out), 'new' (account under 24 hours old) or 'auth'.
+-- Rows without one (counted before this column) are 'anon' or 'auth' by owner_id.
+alter table kova_private.screenshot_uploads add column if not exists pool text;
 revoke all on kova_private.screenshot_uploads from public, anon, authenticated;
 create or replace function kova_private.guard_screenshot_upload()
 returns trigger language plpgsql volatile security definer set search_path = ''
 as $$
-declare uploaded timestamptz; caller text; hourly integer; daily integer; personal integer;
+declare uploaded timestamptz; caller text; hourly integer; daily integer; personal integer; upload_pool text;
         uploader text := kova_private.storage_owner(to_jsonb(new)); uploader_id uuid;
 begin
     begin uploader_id := uploader::uuid; exception when others then uploader_id := null; end;
@@ -1019,24 +1052,28 @@ begin
     uploaded := clock_timestamp();
     caller := case when uploader is not null then 'u:' || uploader
                    when auth.uid() is null then kova_private.client_key() end;
+    -- Three ceilings that never use up each other: signed out (which, without a trusted IP header, cannot be told
+    -- apart), accounts under a day old (cheap to make in bulk), and established accounts.
+    upload_pool := case when uploader is null then 'anon'
+                 when exists (select 1 from auth.users a where a.id = uploader_id and a.created_at > uploaded - interval '24 hours') then 'new'
+                 else 'auth' end;
     delete from kova_private.screenshot_uploads u where u.uploaded_at <= uploaded - interval '1 day';
-    -- Signed-in and signed-out uploads have separate ceilings: signed-out uploads (which, without a trusted IP
-    -- header, cannot be told apart) never use up what signed-in users get.
     select count(*),
            count(*) filter (where u.uploaded_at > uploaded - interval '1 hour'),
            count(*) filter (where u.uploaded_at > uploaded - interval '1 hour' and u.caller_key = caller)
       into daily, hourly, personal
       from kova_private.screenshot_uploads u
-     where (u.owner_id is null) = (uploader is null);
-    if (uploader is not null and (daily >= 300 or hourly >= 60))
-       or (uploader is null and (daily >= 150 or hourly >= 30))
+     where coalesce(u.pool, case when u.owner_id is null then 'anon' else 'auth' end) = upload_pool;
+    if (upload_pool = 'auth' and (daily >= 300 or hourly >= 60))
+       or (upload_pool = 'new' and (daily >= 60 or hourly >= 20))
+       or (upload_pool = 'anon' and (daily >= 150 or hourly >= 30))
        or personal >= 10 then
         raise exception 'Screenshot upload limit reached' using errcode = '42501';
     end if;
     -- owner_id null marks a signed-out upload. A non-uuid owner (never written by Storage for an end user) is kept
     -- in caller_key and counted as signed in with a placeholder id.
-    insert into kova_private.screenshot_uploads (object_id, uploaded_at, owner_id, caller_key)
-    values (new.id, uploaded, case when uploader is null then null else coalesce(uploader_id, '00000000-0000-0000-0000-000000000000'::uuid) end, caller);
+    insert into kova_private.screenshot_uploads (object_id, uploaded_at, owner_id, caller_key, pool)
+    values (new.id, uploaded, case when uploader is null then null else coalesce(uploader_id, '00000000-0000-0000-0000-000000000000'::uuid) end, caller, upload_pool);
     return new;
 end $$;
 
@@ -1691,12 +1728,15 @@ create or replace function public.report_coverage(install_id uuid, platform text
 returns void language plpgsql security definer set search_path = ''
 as $$
 #variable_conflict use_column
-declare c jsonb; m real; lat numeric; lon numeric; budget real := 1000; today date := (now() at time zone 'utc')::date; held integer; reg text; known uuid;
+declare c jsonb; m real; lat numeric; lon numeric; budget real := 1000; today date := (now() at time zone 'utc')::date; held integer; reg text; known uuid; bound uuid;
 begin
     if report_coverage.install_id is null then raise exception 'install_id is required' using errcode = '22023'; end if;
     if report_coverage.platform is null or report_coverage.platform not in ('ios', 'android', 'web') then raise exception 'Unknown platform' using errcode = '22023'; end if;
     if cells is null or jsonb_typeof(cells) <> 'array' or jsonb_array_length(cells) > 100 then raise exception 'cells must be an array of at most 100' using errcode = '22023'; end if;
-    select x.install_id into known from public.app_clients x where x.install_id = report_coverage.install_id;
+    select x.install_id, x.user_id into known, bound from public.app_clients x where x.install_id = report_coverage.install_id;
+    -- An install bound to an account takes coverage only from that account, so nobody else (signed out or
+    -- signed in as someone else) can use up its daily cell allowance or pad its miles.
+    if bound is not null and bound is distinct from auth.uid() then return; end if;
     if not kova_private.admit_analytics('coverage', known, 200000, jsonb_array_length(cells)) then return; end if;
     select count(*) into held from public.coverage_cells t
      where t.day = today and t.platform = report_coverage.platform and t.install_id = report_coverage.install_id;
@@ -1904,11 +1944,13 @@ as $$ select p.oid::regprocedure::text from pg_proc p join pg_namespace n on n.o
          and p.prorettype <> 'trigger'::regtype
          and not exists (select 1 from pg_depend d where d.classid = 'pg_proc'::regclass and d.objid = p.oid and d.deptype = 'e')
          and not exists (select 1 from kova_private.api_grants() g where to_regprocedure(g.sig) = p.oid)
-         and (p.proname like 'admin\_%' or p.proname not in (
-              -- Reviewed: internal or service-role only, never granted to the API roles.
-              'admin_log', 'is_blocked_reporter', 'client_counted', 'storage_orphan_screenshots', 'push_test_allowed',
-              'push_recipient_now', 'digest_recipient_now', 'sync_snapshots_touch'))
-         and p.proname not in ('admin_log', 'admin_audit_trigger', 'admin_touch_updated_at')
+         -- Reviewed by exact signature: internal or service-role only, never granted to the API roles. A new
+         -- overload of one of these names is not reviewed and is reported.
+         and p.oid not in (select to_regprocedure(r.sig) from unnest(array[
+              'public.admin_log(text, text, text, jsonb)', 'public.is_blocked_reporter()',
+              'public.client_counted(text, text, text, text)', 'public.storage_orphan_screenshots(integer)',
+              'public.push_test_allowed(uuid)', 'public.push_recipient_now(uuid, text)',
+              'public.digest_recipient_now(uuid)']) r(sig) where to_regprocedure(r.sig) is not null)
        order by 1 $$;
 revoke all on function kova_private.unreviewed_routines() from public, anon, authenticated;
 

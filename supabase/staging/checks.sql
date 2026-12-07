@@ -1,7 +1,32 @@
 -- Staging assertions for migration 0027. Read-only. Run in the STAGING project's SQL editor (as postgres)
 -- after applying 0027 and running supabase/staging/smoke.sh. Every row must say ok = true. See docs/security-migration.md, "Staging rehearsal".
+--
+-- Before running: replace the null below with the user id smoke.sh printed ("smoke uploader: <uuid>").
+-- Its uploads are the objects named 5a0e5a0e-….jpg.
 
-with checks(name, ok, detail) as (
+with smoke_uploader(id) as (values (null::uuid)),
+smoke as (
+    select o.id, o.name, kova_private.storage_owner(to_jsonb(o)) as stored_owner, u.object_id as quota_object, u.owner_id as quota_owner, u.pool
+      from storage.objects o left join kova_private.screenshot_uploads u on u.object_id = o.id
+     where o.bucket_id = 'feedback-screenshots' and o.name like '5a0e5a0e-%' and o.created_at > now() - interval '1 day'
+),
+granted as (
+    select r.role, p.oid::regprocedure::text as routine from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+     cross join (values ('anon'), ('authenticated')) r(role)
+     where n.nspname in ('public', 'kova_private', 'kova_policy') and has_function_privilege(r.role, p.oid, 'execute')
+       and not exists (select 1 from pg_depend d where d.classid = 'pg_proc'::regclass and d.objid = p.oid and d.deptype = 'e')
+),
+expected as (
+    select r.role, to_regprocedure(g.sig)::text as routine from kova_private.api_grants() g
+     cross join (values ('anon'), ('authenticated')) r(role)
+     where to_regprocedure(g.sig) is not null and r.role = any(string_to_array(replace(g.grantees, ' ', ''), ','))
+),
+grant_diff as (
+    (select '+ ' || role || ' ' || routine as d from granted except select '+ ' || role || ' ' || routine from expected)
+    union all
+    (select '- ' || role || ' ' || routine from expected except select '- ' || role || ' ' || routine from granted)
+),
+checks(name, ok, detail) as (
     -- Storage ownership: recent signed-in uploads carry the uploader where 0027 reads it (owner_id, else owner).
     select 'storage records an uploader for signed-in uploads',
            exists (select 1 from storage.objects o where o.bucket_id = 'feedback-screenshots' and o.created_at > now() - interval '1 day'
@@ -18,18 +43,38 @@ with checks(name, ok, detail) as (
     select 'the Storage quota trigger is installed',
            exists (select 1 from pg_trigger where tgrelid = 'storage.objects'::regclass and tgname = 'kova_screenshot_upload'), null
     union all
-    -- Quota enforcement: the smoke script's 11-upload burst left exactly 10 charges for its account in the hour.
-    select 'a signed-in account was held to 10 uploads an hour',
-           coalesce((select max(n) from (select count(*) n from kova_private.screenshot_uploads
-                                          where owner_id is not null and uploaded_at > now() - interval '1 hour' group by caller_key) x), 0) <= 10,
-           null
+    -- The smoke run's uploads, one by one: each stored with the smoke account as uploader and charged to that
+    -- account in the quota table. A stored object without its quota row fails.
+    select 'the smoke uploader id is filled in at the top', (select id from smoke_uploader) is not null, null
+    union all
+    select 'smoke uploads were stored (between 1 and 10 in the last day)',
+           (select count(*) from smoke) between 1 and 10, (select count(*) from smoke)::text
+    union all
+    select 'every smoke upload records the smoke account as uploader',
+           not exists (select 1 from smoke where stored_owner is distinct from (select id::text from smoke_uploader)),
+           (select string_agg(name || ' → ' || coalesce(stored_owner, 'none'), ', ') from smoke
+             where stored_owner is distinct from (select id::text from smoke_uploader))
+    union all
+    select 'every smoke upload has its quota row, charged to the smoke account',
+           not exists (select 1 from smoke where quota_object is null or quota_owner is distinct from (select id from smoke_uploader)),
+           (select string_agg(name || ' → ' || coalesce(quota_owner::text, 'no quota row'), ', ') from smoke
+             where quota_object is null or quota_owner is distinct from (select id from smoke_uploader))
+    union all
+    select 'the smoke account was held to 10 uploads an hour',
+           (select count(*) from kova_private.screenshot_uploads where owner_id = (select id from smoke_uploader)
+                                                              and uploaded_at > now() - interval '1 hour') <= 10, null
     union all
     -- request.headers provenance: the smoke script's forged cf-connecting-ip produced no new per-IP key.
     select 'the IP header is configured', (select value from kova_private.settings where key = 'ip_header') in ('cf-connecting-ip', 'x-real-ip'),
            (select value from kova_private.settings where key = 'ip_header')
     union all
-    select 'every API grant is on the reviewed list', not exists (select 1 from kova_private.unreviewed_routines()),
+    select 'nothing in the API schemas is waiting for review', not exists (select 1 from kova_private.unreviewed_routines()),
            (select string_agg(routine, ', ') from kova_private.unreviewed_routines())
+    union all
+    -- Effective EXECUTE (direct, through PUBLIC or role membership) for anon and authenticated equals
+    -- api_grants() exactly: nothing extra (+), nothing missing (-).
+    select 'API roles execute exactly the reviewed signatures', not exists (select 1 from grant_diff),
+           (select string_agg(d, ', ' order by d) from grant_diff)
     union all
     select 'kova_policy is not an exposed API schema',
            coalesce(current_setting('pgrst.db_schemas', true), '') !~ 'kova_policy'
@@ -38,6 +83,11 @@ with checks(name, ok, detail) as (
     union all
     select 'two-factor approvals are confirmed while it is required',
            (select value from kova_private.settings where key = 'require_admin_mfa') <> 'true'
-           or not exists (select 1 from kova_private.admin_mfa_approvals where confirmed_at is null), null
+           or not exists (select 1 from kova_private.admin_mfa_approvals where confirmed_at is null),
+           (select string_agg(user_id::text, ', ') from kova_private.admin_mfa_approvals where confirmed_at is null)
+    union all
+    -- The smoke script refuses any project without this marker. It must exist here and nowhere else.
+    select 'this project is marked as staging',
+           (select value #>> '{}' from public.app_config where key = 'kova_environment') = 'staging', null
 )
 select name, ok, detail from checks order by ok, name;

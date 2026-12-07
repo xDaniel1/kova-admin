@@ -65,6 +65,96 @@ try {
   });
   const digestSrc = readFileSync(join(root, 'supabase/functions/tower-digest/index.ts'), 'utf8');
   await check('digest sends to the current address', async () => assert.match(digestSrc, /to: \[to\]/));
+
+  // The real request handlers (Deno.serve callbacks), run under Node with Deno, the Supabase client, web-push
+  // and fetch stubbed. The npm:/jsr: imports are swapped for the stubs; nothing else in the file changes.
+  async function handler(fn, stubs) {
+    let src = readFileSync(join(root, 'supabase/functions', fn, 'index.ts'), 'utf8');
+    src = src.replace(/^import webpush from ['"]npm:web-push@[^'"]+['"];$/m, 'const webpush = globalThis.__edge.webpush;')
+             .replace(/^import \{ createClient \} from ['"](npm|jsr):@supabase\/supabase-js@[^'"]+['"];$/m, 'const createClient = globalThis.__edge.createClient;');
+    assert.doesNotMatch(src, /^import /m, `${fn}: every import is stubbed`);
+    let serve = null;
+    globalThis.Deno = { env: { get: k => stubs.env[k] }, serve: h => { serve = h; } };
+    globalThis.__edge = stubs;
+    const file = join(dir, `${fn}-handler-${Math.random().toString(36).slice(2)}.ts`);
+    writeFileSync(file, src);
+    await import(pathToFileURL(file).href);
+    assert.ok(serve, `${fn}: Deno.serve was called`);
+    return serve;
+  }
+  // A Supabase client stand-in: the service client answers as the database would for the service role; a
+  // client made with a caller's token answers is_admin() for that token.
+  function supabaseStub(db) {
+    return (url, key, opts) => {
+      const token = (opts?.global?.headers?.Authorization ?? '').replace(/^Bearer /, '');
+      const result = v => Promise.resolve(v);
+      const query = (rows) => { const q = { select: () => q, contains: () => q, eq: () => q, match: () => q, delete: () => q, update: () => q,
+                                          then: (a, b) => result({ data: rows, error: null }).then(a, b) }; return q; };
+      return {
+        auth: { getUser: async t => ({ data: { user: db.users[t] ?? null }, error: null }) },
+        rpc: async (name, args) => {
+          db.calls.push(name);
+          if (name === 'is_admin') return { data: key === 'anon-key' && db.admins.has(token), error: null };
+          if (key !== 'service-key') return { data: null, error: { message: 'permission denied' } };
+          if (name === 'push_test_allowed') { const n = (db.pushTests[args.who] ?? 0) + 1; db.pushTests[args.who] = n; return { data: n <= 5, error: null }; }
+          if (name === 'push_recipient_now') return { data: { id: args.subscription, endpoint: 'https://fcm.googleapis.com/fcm/send/x', p256dh: 'k', auth: 'a' }, error: null };
+          if (name === 'storage_orphan_screenshots') return { data: [], error: null };
+          if (name === 'admin_digest') return { data: db.digest, error: null };
+          if (name === 'digest_recipient_now') return { data: db.recipients[args.target] ?? null, error: null };
+          return { data: null, error: { message: 'unknown ' + name } };
+        },
+        from: () => query([{ id: 'sub-1' }]),
+        storage: { from: () => ({ remove: async () => ({ error: null }) }) },
+      };
+    };
+  }
+  const env = { SUPABASE_URL: 'https://staging.example', SUPABASE_ANON_KEY: 'anon-key', SUPABASE_SERVICE_ROLE_KEY: 'service-key',
+                VAPID_PUBLIC_KEY: 'pub', VAPID_PRIVATE_KEY: 'priv', TOWER_PUSH_SECRET: 'push-secret', DIGEST_SECRET: 'digest-secret', RESEND_API_KEY: 're_test' };
+  {
+    const db = { calls: [], users: { 'owner-aal2': { id: 'owner' }, 'owner-aal1': { id: 'owner' }, 'revoked': { id: 'gone' } }, admins: new Set(['owner-aal2']), pushTests: {} };
+    const sends = [];
+    const serve = await handler('tower-push', { env, createClient: supabaseStub(db), webpush: { setVapidDetails() {}, sendNotification: async (sub, msg) => { sends.push(JSON.parse(msg)); } } });
+    const post = (headers, body = { event: 'test' }) => serve(new Request('https://fn.example/tower-push', { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) }));
+    await check('tower-push handler: no token is 401', async () => assert.equal((await post({ Authorization: 'Bearer anon-key' })).status, 401));
+    await check('tower-push handler: a revoked admin is 403', async () => assert.equal((await post({ Authorization: 'Bearer revoked' })).status, 403));
+    await check('tower-push handler: an aal1 owner (is_admin false under required two-factor) is 403', async () => assert.equal((await post({ Authorization: 'Bearer owner-aal1' })).status, 403));
+    await check('tower-push handler: a wrong push secret is treated as an unsigned caller', async () => assert.equal((await post({ 'x-tower-secret': 'nope' }, { event: 'feedback' })).status, 401));
+    const codes = []; for (let i = 0; i < 6; i++) codes.push((await post({ Authorization: 'Bearer owner-aal2' })).status);
+    await check('tower-push handler: an owner\'s first five test pushes succeed, the sixth is 429', async () => assert.deepEqual(codes, [200, 200, 200, 200, 200, 429]));
+    await check('tower-push handler: test pushes reach only the caller\'s devices, with fixed text', async () => {
+      assert.equal(sends.length, 5); assert.ok(sends.every(m => m.tag === 'test' && m.title === 'Tower notifications are on'));
+    });
+    sends.length = 0;
+    const r = await post({ 'x-tower-secret': 'push-secret' }, { event: 'feedback', title: '<b>attacker</b>', body: 'private message text' });
+    await check('tower-push handler: a database event sends the fixed message, never the caller\'s text', async () => {
+      assert.equal(r.status, 200); assert.equal(sends.length, 1); assert.deepEqual([sends[0].title, sends[0].body], ['Kova Tower', 'Open Tower to review.']);
+    });
+    await check('tower-push handler: an unknown database event is 400', async () => assert.equal((await post({ 'x-tower-secret': 'push-secret' }, { event: 'everything' })).status, 400));
+  }
+  {
+    const db = { calls: [], users: {}, admins: new Set(), pushTests: {},
+                 digest: { signups: 1, feedback: 0, reports: 0, admin_actions: 0, total_users: 9, active_users: 2, feedback_new_total: 0, reports_by_kind: {},
+                           recipient_list: [{ user_id: 'a1' }, { user_id: 'a2' }] },
+                 recipients: { a1: { email: 'owner@kova.test' }, a2: null } };
+    const mails = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => { assert.equal(url, 'https://api.resend.com/emails'); mails.push(JSON.parse(init.body)); return new Response('{}', { status: 200 }); };
+    try {
+      const serve = await handler('tower-digest', { env, createClient: supabaseStub(db) });
+      const post = headers => serve(new Request('https://fn.example/tower-digest', { method: 'POST', headers, body: '{}' }));
+      const none = await post({});
+      await check('tower-digest handler: no secret is 401 before touching the database', async () => {
+        assert.equal(none.status, 401); assert.deepEqual(await none.json(), { error: 'unauthorized' }); assert.equal(db.calls.length, 0);
+      });
+      await check('tower-digest handler: a wrong secret is 401', async () => assert.equal((await post({ 'x-digest-secret': 'digest-secreT' })).status, 401));
+      const ok = await post({ 'x-digest-secret': 'digest-secret' });
+      await check('tower-digest handler: the right secret sends one mail per current recipient, aggregates only', async () => {
+        assert.equal(ok.status, 200); assert.equal((await ok.json()).sent, 1);
+        assert.equal(mails.length, 1); assert.deepEqual(mails[0].to, ['owner@kova.test']);
+        assert.ok(db.calls.includes('storage_orphan_screenshots') && db.calls.includes('digest_recipient_now'));
+      });
+    } finally { globalThis.fetch = realFetch; }
+  }
   console.log(`\n${passed} edge helper checks passed`);
 } finally {
   rmSync(dir, { recursive: true, force: true });

@@ -236,10 +236,17 @@ async function doAccept(session) {
 
 // Signed in through an authenticator still waiting for approval while another one is approved: offer to use
 // that one instead (a new challenge moves the session onto it).
+// Only owners are offered the switch; anyone else is told that an owner approves authenticators.
 async function offerOtherFactor(db, status, epoch) {
   const approved = status?.approved_factors || [];
-  if (!approved.length) return;
   const box = $('mfa-approve');
+  if (status?.role !== 'owner') {
+    const p = document.createElement('p'); p.className = 'muted small'; p.dataset.ownerMustApprove = '1';
+    p.textContent = 'Only a Tower owner can approve an authenticator. Ask one to approve yours on the Admins page.';
+    box.replaceChildren(p); box.hidden = false;
+    return;
+  }
+  if (!approved.length) return;
   const b = document.createElement('button'); b.type = 'button'; b.className = 'sm'; b.dataset.otherFactor = '1';
   b.textContent = 'Use my other authenticator';
   b.onclick = () => { if (epoch === state.epoch) showMfa('challenge', epoch, status); };
@@ -297,7 +304,7 @@ async function showMfa(mode, epoch, status) {
       const ok = new Set(status?.approved_factors || []), sel = $('mfa-factor');
       sel.replaceChildren(...[...verified].sort((a, b) => ok.has(b.id) - ok.has(a.id)).map(f => {
         const o = document.createElement('option'); o.value = f.id;
-        o.textContent = (f.friendly_name || 'Authenticator') + (ok.has(f.id) ? '' : ' (waiting for approval)');
+        o.textContent = (f.friendly_name || 'Authenticator') + (ok.has(f.id) || !status?.required ? '' : ' (waiting for approval)');
         o.selected = f.id === factorId; return o;
       }));
       sel.onchange = () => { factorId = sel.value; };

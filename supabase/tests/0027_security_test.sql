@@ -542,6 +542,27 @@ select test.err($$insert into storage.objects (bucket_id, name) values ('feedbac
 select test.as_('postgres');
 insert into storage.objects (bucket_id, name, owner) values ('feedback-screenshots', 'a5a5a5a5-a5a5-a5a5-a5a5-a5a5a5a5a5a5.jpg', '00000000-0000-0000-0000-0000000000b4');
 select test.ok(exists (select 1 from storage.objects where name = 'a5a5a5a5-a5a5-a5a5-a5a5-a5a5a5a5a5a5.jpg'), 'and that does not hold back signed-in uploads');
+-- Accounts under a day old have their own, smaller pool, filled here through Storage writes by fresh accounts.
+truncate kova_private.screenshot_uploads;
+insert into auth.users (id, email, created_at)
+select ('00000000-0000-0000-0000-0000000f' || lpad(i::text, 4, '0'))::uuid, 'fresh' || i || '@kova.test', now() - interval '2 hours' from generate_series(1, 3) i;
+insert into storage.objects (bucket_id, name, owner)
+select 'feedback-screenshots', gen_random_uuid()::text || '.jpg', ('00000000-0000-0000-0000-0000000f' || lpad((1 + i / 10)::text, 4, '0'))::uuid
+  from generate_series(0, 19) i;
+select test.ok((select count(*) from kova_private.screenshot_uploads where pool = 'new') = 20, 'uploads by accounts under a day old count in their own pool');
+select test.err($$insert into storage.objects (bucket_id, name, owner) values ('feedback-screenshots', 'afafafaf-afaf-afaf-afaf-afafafafafaf.jpg', '00000000-0000-0000-0000-0000000f0003')$$,
+                '42501', 'fresh accounts together stop at 20 an hour');
+insert into storage.objects (bucket_id, name, owner) values ('feedback-screenshots', '9e9e9e9e-9e9e-9e9e-9e9e-9e9e9e9e9e9e.jpg', '00000000-0000-0000-0000-0000000000b4');
+select test.as_('anon', 'aal1', '198.51.100.11');
+insert into storage.objects (bucket_id, name) values ('feedback-screenshots', 'a4a4a4a4-a4a4-a4a4-a4a4-a4a4a4a4a4a4.jpg');
+select test.as_('postgres');
+select test.ok((select count(*) from storage.objects where name in ('9e9e9e9e-9e9e-9e9e-9e9e-9e9e9e9e9e9e.jpg', 'a4a4a4a4-a4a4-a4a4-a4a4-a4a4a4a4a4a4.jpg')) = 2,
+               'a full fresh-account pool leaves established accounts and signed-out uploads open');
+update kova_private.screenshot_uploads set uploaded_at = now() - interval '2 hours' where pool = 'new';
+insert into kova_private.screenshot_uploads (object_id, uploaded_at, owner_id, pool)
+select gen_random_uuid(), now() - interval '2 hours', gen_random_uuid(), 'new' from generate_series(1, 40);
+select test.err($$insert into storage.objects (bucket_id, name, owner) values ('feedback-screenshots', 'afafafaf-afaf-afaf-afaf-afafafafafaf.jpg', '00000000-0000-0000-0000-0000000f0003')$$,
+                '42501', 'fresh accounts together stop at 60 per rolling day');
 truncate kova_private.screenshot_uploads;
 delete from storage.objects where bucket_id = 'feedback-screenshots' and created_at > now() - interval '1 minute';
 insert into storage.objects (bucket_id, name, created_at) values ('feedback-screenshots', '88888888-8888-8888-8888-888888888888.jpg', now() - interval '2 days');
@@ -779,6 +800,9 @@ select test.as_('postgres');
 update kova_private.admin_mfa_approvals set confirmed_at = null where factor_id = 'f0000000-0000-0000-0000-0000000000a2';
 select test.as_('00000000-0000-0000-0000-0000000000a2', 'aal2');
 select test.ok(not public.is_admin() and not (public.admin_mfa_status() ->> 'approved')::boolean, 'an unconfirmed approval does not count while two-factor is required');
+select test.ok((public.admin_mfa_status() ->> 'unapproved')::int = 1
+               and not coalesce((public.admin_mfa_status() -> 'approved_factors')::jsonb ? 'f0000000-0000-0000-0000-0000000000a2', false),
+               'admin_mfa_status counts the unconfirmed approval as waiting, the same rule as approved_factors');
 select test.as_('postgres');
 update kova_private.admin_mfa_approvals set confirmed_at = now() where factor_id = 'f0000000-0000-0000-0000-0000000000a2';
 select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2');
@@ -920,6 +944,11 @@ select test.ok(not has_function_privilege('authenticated', 'public.admin_list(in
 select test.ok((select array_agg(routine order by routine) from kova_private.unreviewed_routines())
                @> array['public.admin_comment_probe()', 'public.admin_list(integer)', 'public.admin_ungated_probe()'],
                'unreviewed routines are reported for manual review');
+create function public.push_test_allowed(who text) returns boolean language sql as $$ select false $$;
+select test.ok((select count(*) from kova_private.unreviewed_routines() where routine = 'public.push_test_allowed(text)') = 1
+               and (select count(*) from kova_private.unreviewed_routines() where routine = 'public.push_test_allowed(uuid)') = 0,
+               'the review list matches exact signatures: a new overload of a reviewed internal name is reported');
+drop function public.push_test_allowed(text);
 select test.ok(to_regprocedure('public.feedback_screenshot_slot_open(text)') is null and to_regprocedure('public.feedback_screenshot_referenced(text)') is null
                and to_regprocedure('public.feedback_screenshot_deletable(text)') is null, 'Storage policy helpers are not in the API schema');
 select test.ok(has_function_privilege('anon', 'kova_policy.feedback_screenshot_slot_open(text)', 'execute')
@@ -1044,6 +1073,24 @@ select test.ok((select count(*) from public.coverage_cells where install_id = 'b
 select test.ok((select max(miles) <= 500 and sum(miles) <= 1000 and bool_and(miles_limit_db <= miles) from public.coverage_cells where install_id = 'bbbbbbbb-9999-9999-9999-999999999999'), 'coverage miles are bounded');
 select test.ok((select sum(hits) from kova_private.rate_hits where key = 'coverage:cells:global:anon') >= 6, 'coverage also spends a daily cell allowance (cells sent, not calls)');
 select test.err($$select public.report_coverage('bbbbbbbb-9999-9999-9999-999999999999', 'ios', '1.0', (select jsonb_agg(jsonb_build_object('lat', 1, 'lon', 1, 'miles', 1)) from generate_series(1, 101)))$$, '22023', 'more than 100 cells are refused');
+-- An install bound to an account (report_client while signed in) takes coverage only from that account.
+select test.as_('postgres');
+insert into auth.users (id, email, created_at) values ('00000000-0000-0000-0000-0000000c0a01', 'coverage-owner@kova.test', now() - interval '30 days');
+select test.as_('00000000-0000-0000-0000-0000000c0a01', 'aal1', '192.0.2.61');
+select public.report_client('cccccccc-0000-0000-0000-0000000c0a01', 'ios', '1.0', '1', null, 'production');
+select test.as_('anon', 'aal1', '192.0.2.62');
+select public.report_coverage('cccccccc-0000-0000-0000-0000000c0a01', 'ios', '1.0',
+    (select jsonb_agg(jsonb_build_object('lat', 10 + i / 10.0, 'lon', 10, 'miles', 1)) from generate_series(1, 100) i));
+select test.as_('00000000-0000-0000-0000-0000000000a2', 'aal1', '192.0.2.63');
+select public.report_coverage('cccccccc-0000-0000-0000-0000000c0a01', 'ios', '1.0', '[{"lat": 20, "lon": 20, "miles": 400}]'::jsonb);
+select test.as_('postgres');
+select test.ok((select count(*) from public.coverage_cells where install_id = 'cccccccc-0000-0000-0000-0000000c0a01') = 0,
+               'signed-out callers and other accounts cannot write coverage for an install bound to an account');
+select test.as_('00000000-0000-0000-0000-0000000c0a01', 'aal1', '192.0.2.61');
+select public.report_coverage('cccccccc-0000-0000-0000-0000000c0a01', 'ios', '1.0', '[{"lat": 30, "lon": 30, "miles": 4}]'::jsonb);
+select test.as_('postgres');
+select test.ok((select count(*) = 1 and sum(miles) = 4 from public.coverage_cells where install_id = 'cccccccc-0000-0000-0000-0000000c0a01'),
+               'the bound account still reports its own coverage');
 
 select test.ok((select proconfig = array['search_path=""'] from pg_proc where oid = 'public.delete_my_account()'::regprocedure), 'delete_my_account pins search_path');
 select test.ok((select proconfig = array['search_path=""'] from pg_proc where oid = 'public.speed_limits_in_box(double precision, double precision, double precision, double precision, integer)'::regprocedure), 'speed_limits_in_box pins search_path');

@@ -135,6 +135,7 @@ for (const role of ['owner', 'viewer']) {
 {
   const { el } = await render('admins', 'default', [], 'owner');
   ok(/Unconfirmed/.test(el.textContent) && /by a•••@example\.com/.test(el.textContent), 'an approval made with two-factor optional shows its approver and is unconfirmed');
+  ok(el.querySelector('[data-approve="f2"]')?.textContent === 'Approve again', 'an unconfirmed approval can be approved again (which confirms it while two-factor is required)');
   el.remove();
 }
 // System: requiring two-factor lists those approvals by name (one line each) and sends exactly their ids.
