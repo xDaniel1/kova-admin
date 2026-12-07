@@ -88,8 +88,12 @@ try {
     return (url, key, opts) => {
       const token = (opts?.global?.headers?.Authorization ?? '').replace(/^Bearer /, '');
       const result = v => Promise.resolve(v);
-      const query = (rows) => { const q = { select: () => q, contains: () => q, eq: () => q, match: () => q, delete: () => q, update: () => q,
-                                          then: (a, b) => result({ data: rows, error: null }).then(a, b) }; return q; };
+      // Filters are applied for real: eq() and contains() narrow the rows, so a handler that forgets to filter
+      // reaches other admins' devices and the test sees it.
+      const query = (all) => { let rows = all; const q = { select: () => q, match: () => q, delete: () => q, update: () => q,
+                                 eq: (col, v) => { rows = rows.filter(r => r[col] === v); return q; },
+                                 contains: (col, v) => { rows = rows.filter(r => v.every(x => (r[col] ?? []).includes(x))); return q; },
+                                 then: (a, b) => result({ data: rows.map(({ id }) => ({ id })), error: null }).then(a, b) }; return q; };
       return {
         auth: { getUser: async t => ({ data: { user: db.users[t] ?? null }, error: null }) },
         rpc: async (name, args) => {
@@ -97,13 +101,13 @@ try {
           if (name === 'is_admin') return { data: key === 'anon-key' && db.admins.has(token), error: null };
           if (key !== 'service-key') return { data: null, error: { message: 'permission denied' } };
           if (name === 'push_test_allowed') { const n = (db.pushTests[args.who] ?? 0) + 1; db.pushTests[args.who] = n; return { data: n <= 5, error: null }; }
-          if (name === 'push_recipient_now') return { data: { id: args.subscription, endpoint: 'https://fcm.googleapis.com/fcm/send/x', p256dh: 'k', auth: 'a' }, error: null };
+          if (name === 'push_recipient_now') { const sub = db.subs.find(x => x.id === args.subscription); return { data: sub ? { id: sub.id, endpoint: sub.endpoint, p256dh: 'k', auth: 'a' } : null, error: null }; }
           if (name === 'storage_orphan_screenshots') return { data: [], error: null };
           if (name === 'admin_digest') return { data: db.digest, error: null };
           if (name === 'digest_recipient_now') return { data: db.recipients[args.target] ?? null, error: null };
           return { data: null, error: { message: 'unknown ' + name } };
         },
-        from: () => query([{ id: 'sub-1' }]),
+        from: () => query(db.subs ?? []),
         storage: { from: () => ({ remove: async () => ({ error: null }) }) },
       };
     };
@@ -111,9 +115,12 @@ try {
   const env = { SUPABASE_URL: 'https://staging.example', SUPABASE_ANON_KEY: 'anon-key', SUPABASE_SERVICE_ROLE_KEY: 'service-key',
                 VAPID_PUBLIC_KEY: 'pub', VAPID_PRIVATE_KEY: 'priv', TOWER_PUSH_SECRET: 'push-secret', DIGEST_SECRET: 'digest-secret', RESEND_API_KEY: 're_test' };
   {
-    const db = { calls: [], users: { 'owner-aal2': { id: 'owner' }, 'owner-aal1': { id: 'owner' }, 'revoked': { id: 'gone' } }, admins: new Set(['owner-aal2']), pushTests: {} };
+    const db = { calls: [], users: { 'owner-aal2': { id: 'owner' }, 'owner-aal1': { id: 'owner' }, 'revoked': { id: 'gone' } }, admins: new Set(['owner-aal2']), pushTests: {},
+                 subs: [{ id: 's-owner', user_id: 'owner', topics: ['feedback'], endpoint: 'https://fcm.googleapis.com/fcm/send/owner' },
+                        { id: 's-other', user_id: 'other-admin', topics: ['feedback', 'signups'], endpoint: 'https://web.push.apple.com/other' },
+                        { id: 's-quiet', user_id: 'third-admin', topics: [], endpoint: 'https://fcm.googleapis.com/fcm/send/quiet' }] };
     const sends = [];
-    const serve = await handler('tower-push', { env, createClient: supabaseStub(db), webpush: { setVapidDetails() {}, sendNotification: async (sub, msg) => { sends.push(JSON.parse(msg)); } } });
+    const serve = await handler('tower-push', { env, createClient: supabaseStub(db), webpush: { setVapidDetails() {}, sendNotification: async (sub, msg) => { sends.push({ ...JSON.parse(msg), to: sub.endpoint }); } } });
     const post = (headers, body = { event: 'test' }) => serve(new Request('https://fn.example/tower-push', { method: 'POST', headers: { 'Content-Type': 'application/json', ...headers }, body: JSON.stringify(body) }));
     await check('tower-push handler: no token is 401', async () => assert.equal((await post({ Authorization: 'Bearer anon-key' })).status, 401));
     await check('tower-push handler: a revoked admin is 403', async () => assert.equal((await post({ Authorization: 'Bearer revoked' })).status, 403));
@@ -123,19 +130,22 @@ try {
     await check('tower-push handler: an owner\'s first five test pushes succeed, the sixth is 429', async () => assert.deepEqual(codes, [200, 200, 200, 200, 200, 429]));
     await check('tower-push handler: test pushes reach only the caller\'s devices, with fixed text', async () => {
       assert.equal(sends.length, 5); assert.ok(sends.every(m => m.tag === 'test' && m.title === 'Tower notifications are on'));
+      assert.deepEqual([...new Set(sends.map(m => m.to))], ['https://fcm.googleapis.com/fcm/send/owner']);
     });
     sends.length = 0;
     const r = await post({ 'x-tower-secret': 'push-secret' }, { event: 'feedback', title: '<b>attacker</b>', body: 'private message text' });
     await check('tower-push handler: a database event sends the fixed message, never the caller\'s text', async () => {
-      assert.equal(r.status, 200); assert.equal(sends.length, 1); assert.deepEqual([sends[0].title, sends[0].body], ['Kova Tower', 'Open Tower to review.']);
+      assert.equal(r.status, 200); assert.equal(sends.length, 2);
+      assert.ok(sends.every(m => m.title === 'Kova Tower' && m.body === 'Open Tower to review.'));
+      assert.deepEqual(sends.map(m => m.to).sort(), ['https://fcm.googleapis.com/fcm/send/owner', 'https://web.push.apple.com/other'], 'only devices subscribed to the topic');
     });
     await check('tower-push handler: an unknown database event is 400', async () => assert.equal((await post({ 'x-tower-secret': 'push-secret' }, { event: 'everything' })).status, 400));
   }
   {
     const db = { calls: [], users: {}, admins: new Set(), pushTests: {},
                  digest: { signups: 1, feedback: 0, reports: 0, admin_actions: 0, total_users: 9, active_users: 2, feedback_new_total: 0, reports_by_kind: {},
-                           recipient_list: [{ user_id: 'a1' }, { user_id: 'a2' }] },
-                 recipients: { a1: { email: 'owner@kova.test' }, a2: null } };
+                           recipient_list: [{ user_id: 'a1' }, { user_id: 'a2' }, { user_id: 'a3' }] },
+                 recipients: { a1: { email: 'owner@kova.test' }, a2: { email: 'editor@kova.test' }, a3: null } };
     const mails = [];
     const realFetch = globalThis.fetch;
     globalThis.fetch = async (url, init) => { assert.equal(url, 'https://api.resend.com/emails'); mails.push(JSON.parse(init.body)); return new Response('{}', { status: 200 }); };
@@ -149,8 +159,9 @@ try {
       await check('tower-digest handler: a wrong secret is 401', async () => assert.equal((await post({ 'x-digest-secret': 'digest-secreT' })).status, 401));
       const ok = await post({ 'x-digest-secret': 'digest-secret' });
       await check('tower-digest handler: the right secret sends one mail per current recipient, aggregates only', async () => {
-        assert.equal(ok.status, 200); assert.equal((await ok.json()).sent, 1);
-        assert.equal(mails.length, 1); assert.deepEqual(mails[0].to, ['owner@kova.test']);
+        assert.equal(ok.status, 200); assert.equal((await ok.json()).sent, 2);
+        assert.deepEqual(mails.map(m => m.to), [['owner@kova.test'], ['editor@kova.test']], 'one mail each, to that recipient alone; none to a former admin');
+        assert.ok(mails.every(m => !/owner@kova|editor@kova/.test(m.html + m.text)), 'no addresses in the body');
         assert.ok(db.calls.includes('storage_orphan_screenshots') && db.calls.includes('digest_recipient_now'));
       });
     } finally { globalThis.fetch = realFetch; }

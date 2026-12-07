@@ -1,14 +1,17 @@
 -- Staging assertions for migration 0027. Read-only. Run in the STAGING project's SQL editor (as postgres)
 -- after applying 0027 and running supabase/staging/smoke.sh. Every row must say ok = true. See docs/security-migration.md, "Staging rehearsal".
 --
--- Before running: replace the null below with the user id smoke.sh printed ("smoke uploader: <uuid>").
--- Its uploads are the objects named 5a0e5a0e-….jpg.
+-- Before running: replace the two placeholder lines below (smoke_uploader, smoke_objects) with the two
+-- "for checks.sql:" lines smoke.sh printed: the smoke account's id and the exact names of the 10 objects it stored.
 
 with smoke_uploader(id) as (values (null::uuid)),
+smoke_objects(name) as (values (null::text)),
 smoke as (
-    select o.id, o.name, kova_private.storage_owner(to_jsonb(o)) as stored_owner, u.object_id as quota_object, u.owner_id as quota_owner, u.pool
-      from storage.objects o left join kova_private.screenshot_uploads u on u.object_id = o.id
-     where o.bucket_id = 'feedback-screenshots' and o.name like '5a0e5a0e-%' and o.created_at > now() - interval '1 day'
+    select s.name, o.id, kova_private.storage_owner(to_jsonb(o)) as stored_owner, u.object_id as quota_object, u.owner_id as quota_owner
+      from smoke_objects s
+      left join storage.objects o on o.bucket_id = 'feedback-screenshots' and o.name = s.name
+      left join kova_private.screenshot_uploads u on u.object_id = o.id
+     where s.name is not null
 ),
 granted as (
     select r.role, p.oid::regprocedure::text as routine from pg_proc p join pg_namespace n on n.oid = p.pronamespace
@@ -47,8 +50,10 @@ checks(name, ok, detail) as (
     -- account in the quota table. A stored object without its quota row fails.
     select 'the smoke uploader id is filled in at the top', (select id from smoke_uploader) is not null, null
     union all
-    select 'smoke uploads were stored (between 1 and 10 in the last day)',
-           (select count(*) from smoke) between 1 and 10, (select count(*) from smoke)::text
+    select 'the 10 smoke object names are filled in', (select count(*) from smoke) = 10, (select count(*) from smoke)::text
+    union all
+    select 'every smoke object is stored', not exists (select 1 from smoke where id is null),
+           (select string_agg(name, ', ') from smoke where id is null)
     union all
     select 'every smoke upload records the smoke account as uploader',
            not exists (select 1 from smoke where stored_owner is distinct from (select id::text from smoke_uploader)),
@@ -60,6 +65,11 @@ checks(name, ok, detail) as (
            (select string_agg(name || ' → ' || coalesce(quota_owner::text, 'no quota row'), ', ') from smoke
              where quota_object is null or quota_owner is distinct from (select id from smoke_uploader))
     union all
+    select 'the smoke account''s quota rows in the last hour are exactly the smoke objects',
+           not exists (select 1 from kova_private.screenshot_uploads u where u.owner_id = (select id from smoke_uploader)
+                         and u.uploaded_at > now() - interval '1 hour' and u.object_id not in (select id from smoke where id is not null)),
+           null
+    union all
     select 'the smoke account was held to 10 uploads an hour',
            (select count(*) from kova_private.screenshot_uploads where owner_id = (select id from smoke_uploader)
                                                               and uploaded_at > now() - interval '1 hour') <= 10, null
@@ -67,6 +77,11 @@ checks(name, ok, detail) as (
     -- request.headers provenance: the smoke script's forged cf-connecting-ip produced no new per-IP key.
     select 'the IP header is configured', (select value from kova_private.settings where key = 'ip_header') in ('cf-connecting-ip', 'x-real-ip'),
            (select value from kova_private.settings where key = 'ip_header')
+    union all
+    -- A reviewed signature that does not resolve here (renamed, dropped or a changed argument list) is
+    -- reported by name rather than silently left out of the comparison below.
+    select 'every reviewed API signature exists', not exists (select 1 from kova_private.api_grants() g where to_regprocedure(g.sig) is null),
+           (select string_agg(g.sig, ', ') from kova_private.api_grants() g where to_regprocedure(g.sig) is null)
     union all
     select 'nothing in the API schemas is waiting for review', not exists (select 1 from kova_private.unreviewed_routines()),
            (select string_agg(routine, ', ') from kova_private.unreviewed_routines())

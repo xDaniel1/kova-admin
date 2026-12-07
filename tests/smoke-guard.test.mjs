@@ -14,9 +14,15 @@ const work = mkdtempSync(join(tmpdir(), 'kova-smoke-guard-'));
 const log = join(work, 'curl.log');
 writeFileSync(join(work, 'curl'), `#!/bin/sh
 echo "$*" >> "${log}"
-out=""; while [ $# -gt 0 ]; do [ "$1" = "-o" ] && out="$2"; shift; done
-[ -n "$out" ] && printf '%s' "$STUB_BODY" > "$out"
-printf '%s' "$STUB_CODE"
+out=""; upload=""; for a in "$@"; do case "$a" in */storage/v1/object/*) upload=1 ;; esac; done
+while [ $# -gt 0 ]; do [ "$1" = "-o" ] && out="$2"; shift; done
+body="$STUB_BODY"; code="$STUB_CODE"
+if [ -n "$upload" ] && [ -n "\${STUB_QUOTA_AFTER:-}" ]; then
+  n=$(( $(cat "${log}.uploads" 2>/dev/null || echo 0) + 1 )); echo "$n" > "${log}.uploads"
+  if [ "$n" -gt "$STUB_QUOTA_AFTER" ]; then code=\${STUB_REFUSAL_CODE:-400}; body="\${STUB_REFUSAL_BODY:-{\"statusCode\":\"400\",\"error\":\"Error\",\"message\":\"Screenshot upload limit reached\"}}"; fi
+fi
+[ -n "$out" ] && printf '%s' "$body" > "$out"
+printf '%s' "$code"
 `);
 chmodSync(join(work, 'curl'), 0o755);
 
@@ -32,9 +38,9 @@ const base = () => ({
   TOWER_ORIGINS: 'https://tower.example.org',
 });
 function run(env, stub = { STUB_CODE: '200', STUB_BODY: '[]' }) {
-  rmSync(log, { force: true });
+  rmSync(log, { force: true }); rmSync(log + '.uploads', { force: true });
   const r = spawnSync('bash', [script], { env: { PATH: `${work}:/usr/bin:/bin:/opt/homebrew/bin`, ...env, ...stub }, encoding: 'utf8' });
-  return { code: r.status, err: r.stderr, calls: existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [] };
+  return { code: r.status, err: r.stderr, out: r.stdout, calls: existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : [] };
 }
 
 let n = 0;
@@ -69,7 +75,7 @@ for (const [label, stub] of [['no marker row', { STUB_CODE: '200', STUB_BODY: '[
   assert.equal(r.code, 2, `${label}: exit 2`);
   assert.match(r.err, /does not report itself as staging/);
   assert.equal(r.calls.length, 1, `${label}: only the marker read`);
-  assert.match(r.calls[0], /--proto =https --max-redirs 0/);
+  assert.match(r.calls[0], /^-q -s --proto =https --max-redirs 0 /, 'curl -q first (no ~/.curlrc), https-only, no redirects');
   assert.match(r.calls[0], new RegExp(`^.*https://${STAGING}\\.supabase\\.co/rest/v1/app_config\\?key=eq\\.kova_environment`));
   console.log(`ok - stops after the staging marker read: ${label}`); n++;
 }
@@ -78,10 +84,38 @@ for (const [label, stub] of [['no marker row', { STUB_CODE: '200', STUB_BODY: '[
   const r = run(base(), { STUB_CODE: '200', STUB_BODY: '[{"value":"staging"}]' });
   assert.ok(r.calls.length > 20, 'the marker lets the run proceed');
   for (const c of r.calls) {
-    assert.match(c, /^-s --proto =https --max-redirs 0 /, `every request is https-only without redirects: ${c}`);
+    assert.match(c, /^-q -s --proto =https --max-redirs 0 /, `every request ignores .curlrc, is https-only and never follows redirects: ${c}`);
     assert.ok(c.includes(`https://${STAGING}.supabase.co/`) || c.includes('https://tower.example.org/'), `stays on staging: ${c}`);
   }
-  console.log('ok - with the marker every request stays on the staging origin, https-only, no redirects'); n++;
+  assert.equal(r.calls.filter(c => c.includes('/storage/v1/object/feedback-screenshots/5a0e5a0e-')).length, 11, 'eleven upload attempts');
+  assert.match(r.out, /FAIL - exactly 10 uploads stored, then refused by the screenshot quota \(expected 10:1:none, got 11:0:none\)/,
+               'an upload that is never refused by the quota fails the quota check');
+  assert.match(r.out, /for checks\.sql: smoke_objects\(name\) as \(values \('5a0e5a0e-[0-9a-f-]+\.jpg'\)(, \('5a0e5a0e-[0-9a-f-]+\.jpg'\)){10}\),/,
+               'the stored object names are printed for checks.sql');
+  console.log('ok - with the marker every request stays on the staging origin, https-only, no redirects, and a missing quota refusal fails'); n++;
+}
+// Ten uploads stored, then the quota's own error: the quota check passes and prints exactly those ten names.
+{
+  const r = run(base(), { STUB_CODE: '200', STUB_BODY: '[{"value":"staging"}]', STUB_QUOTA_AFTER: '10' });
+  assert.match(r.out, /ok - exactly 10 uploads stored, then refused by the screenshot quota/);
+  const names = /smoke_objects\(name\) as \(values (.*)\),/.exec(r.out)[1].match(/5a0e5a0e-[0-9a-f-]+\.jpg/g);
+  const uploaded = r.calls.filter(c => c.includes('/storage/v1/object/')).map(c => /(5a0e5a0e-[0-9a-f-]+\.jpg)/.exec(c)[1]);
+  assert.deepEqual(names, uploaded.slice(0, 10), 'the printed names are the ten stored objects, in order');
+  assert.match(r.out, /with smoke_uploader\(id\) as \(values \('00000000-0000-0000-0000-0000000000aa'::uuid\)\),/);
+  console.log('ok - ten stored uploads then the quota error pass, and exactly those object names are printed for checks.sql'); n++;
+}
+// A quota refusal from the first upload (account already used this hour) fails, with a hint.
+{
+  const r = run(base(), { STUB_CODE: '200', STUB_BODY: '[{"value":"staging"}]', STUB_QUOTA_AFTER: '0' });
+  assert.match(r.out, /FAIL - exactly 10 uploads stored/); assert.match(r.out, /already uploaded this hour/);
+  console.log('ok - quota refusals from the first upload fail the quota check'); n++;
+}
+// Ten stored, then a refusal that is not the quota's (a policy 403): not counted as the quota.
+{
+  const r = run(base(), { STUB_CODE: '200', STUB_BODY: '[{"value":"staging"}]', STUB_QUOTA_AFTER: '10', STUB_REFUSAL_CODE: '403',
+                          STUB_REFUSAL_BODY: '{"statusCode":"403","error":"Unauthorized","message":"new row violates row-level security policy"}' });
+  assert.match(r.out, /FAIL - exactly 10 uploads stored, then refused by the screenshot quota \(expected 10:1:none, got 10:0: 403:/);
+  console.log('ok - a refusal other than the quota error does not count as the quota'); n++;
 }
 rmSync(work, { recursive: true, force: true });
 console.log(`smoke guard: ${n} passed`);

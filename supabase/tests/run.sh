@@ -81,13 +81,37 @@ if [ -f "$repo/supabase/rollback/0027_security_hardening_rollback.sql" ]; then
       && [ "$(q1 "select count(*) from kova_private.admin_mfa_approvals where confirmed_at is null and factor_id in ('00000000-0000-0000-0000-00000000e0f1', '00000000-0000-0000-0000-00000000e0f2')")" = 2 ] \
         || { echo "FAIL: the stopped migration changed something"; exit 1; }
     echo "ok - applying over unconfirmed owner approvals stops with the break-glass hint and changes nothing"
-    # Break-glass as documented: the owner confirms their own recognised factor, then 0027 applies; two-factor stays
-    # required and the editor is named for re-approval.
-    q1 "update kova_private.admin_mfa_approvals set confirmed_at = now() where user_id = '$owner' and factor_id in ('00000000-0000-0000-0000-00000000e0f1');" >/dev/null
+    # A disabled (banned) owner with a confirmed approval never counts as the owner who keeps access.
+    q1 "insert into auth.users (id, email, created_at, banned_until) values ('00000000-0000-0000-0000-00000000e0b1', 'banned-owner@kova.test', now() - interval '90 days', now() + interval '10 years');
+        insert into public.admin_users (user_id, role) values ('00000000-0000-0000-0000-00000000e0b1', 'owner');
+        insert into auth.mfa_factors (id, user_id, friendly_name, status) values ('00000000-0000-0000-0000-00000000e0f3', '00000000-0000-0000-0000-00000000e0b1', 'banned phone', 'verified');
+        insert into kova_private.admin_mfa_approvals (factor_id, user_id, confirmed_at) values ('00000000-0000-0000-0000-00000000e0f3', '00000000-0000-0000-0000-00000000e0b1', now());" >/dev/null
+    if PGOPTIONS='-c client_min_messages=warning' psql -X -q -v ON_ERROR_STOP=1 -f "$work/current.sql" >"$work/out" 2>&1; then
+        echo "FAIL: 0027 applied with only a disabled owner holding a confirmed approval"; exit 1
+    fi
+    grep -q "would lock all owners out" "$work/out" || { cat "$work/out"; exit 1; }
+    echo "ok - a disabled owner's confirmed approval does not count: applying still stops"
+    q1 "delete from auth.mfa_factors where id = '00000000-0000-0000-0000-00000000e0f3';
+        delete from kova_private.admin_mfa_approvals where factor_id = '00000000-0000-0000-0000-00000000e0f3';
+        delete from public.admin_users where user_id = '00000000-0000-0000-0000-00000000e0b1';
+        delete from auth.users where id = '00000000-0000-0000-0000-00000000e0b1';" >/dev/null
+    # A revision that predates confirmed_at: applying stops, and the stop rolls the new column back too.
+    q1 "alter table kova_private.admin_mfa_approvals drop column confirmed_at;" >/dev/null
+    if PGOPTIONS='-c client_min_messages=warning' psql -X -q -v ON_ERROR_STOP=1 -f "$work/current.sql" >"$work/out" 2>&1; then
+        echo "FAIL: 0027 applied over a pre-confirmed_at revision although it would lock every owner out"; exit 1
+    fi
+    grep -q "would lock all owners out" "$work/out" || { cat "$work/out"; exit 1; }
+    [ "$(q1 "select count(*) from information_schema.columns where table_schema = 'kova_private' and table_name = 'admin_mfa_approvals' and column_name = 'confirmed_at'")" = 0 ] \
+        || { echo "FAIL: the stopped migration left confirmed_at behind"; exit 1; }
+    echo "ok - over a revision without confirmed_at, applying stops and leaves the table as it was"
+    # Break-glass exactly as documented: add the column if missing, the owner confirms their own recognised
+    # factor, then 0027 applies; two-factor stays required and the editor is named for re-approval.
+    q1 "alter table kova_private.admin_mfa_approvals add column if not exists confirmed_at timestamptz;
+        update kova_private.admin_mfa_approvals set confirmed_at = now() where user_id = '$owner' and factor_id in ('00000000-0000-0000-0000-00000000e0f1');" >/dev/null
     PGOPTIONS='-c client_min_messages=warning' psql -X -q -v ON_ERROR_STOP=1 -f "$work/current.sql" >"$work/out" 2>&1 || { cat "$work/out"; exit 1; }
     grep -q "00000000-0000-0000-0000-00000000e0e1" "$work/out" && [ "$(q1 "select value from kova_private.settings where key = 'require_admin_mfa'")" = true ] \
         || { cat "$work/out"; echo "FAIL: break-glass re-apply"; exit 1; }
-    echo "ok - after the break-glass step 0027 applies, two-factor stays required, and admins to re-approve are named"
+    echo "ok - after the break-glass steps 0027 applies, two-factor stays required, and admins to re-approve are named"
     q1 "delete from auth.mfa_factors where id in ('00000000-0000-0000-0000-00000000e0f1', '00000000-0000-0000-0000-00000000e0f2');
         delete from public.admin_users where user_id = '00000000-0000-0000-0000-00000000e0e1';
         delete from auth.users where id = '00000000-0000-0000-0000-00000000e0e1';
@@ -106,6 +130,8 @@ echo "== screenshot quota race (two sessions)"
 bash "$here/0027_screenshot_race_test.sh"
 echo "== three flags at once (three sessions)"
 bash "$here/0027_flag_race_test.sh"
+echo "== coverage racing an install's binding (two sessions)"
+bash "$here/0027_coverage_race_test.sh"
 echo "== MFA approval and admin revocation race (two sessions)"
 bash "$here/0027_mfa_race_test.sh"
 echo "All database tests passed."

@@ -55,8 +55,8 @@ done
 for o in $TOWER_ORIGINS; do [[ "$o" =~ ^https://[A-Za-z0-9.-]+$ ]] || refuse "TOWER_ORIGINS entry $o is not an https origin."; done
 
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
-# Every request: HTTPS only, never follow a redirect.
-c() { curl -s --proto '=https' --max-redirs 0 "$@"; }
+# Every request: -q first so no ~/.curlrc applies, HTTPS only, never follow a redirect.
+c() { curl -q -s --proto '=https' --max-redirs 0 "$@"; }
 status() { c -o "$tmp/body" -w '%{http_code}' "$@"; }
 body() { cat "$tmp/body" 2>/dev/null; }
 rest="$origin/rest/v1" fn="$origin/functions/v1" st="$origin/storage/v1"
@@ -86,24 +86,27 @@ check "a trusted IP header is configured" "$(case "$header" in cf-connecting-ip|
 check "the configured header ($header) yields a fingerprint" "$([ -n "$(fp "$plain")" ] && echo yes || echo no)" yes
 check "forged cf-connecting-ip and x-real-ip do not change the fingerprint" "$(fp "$forged")" "$(fp "$plain")"
 
-# 5. Screenshot quota over HTTP. Counts only this run's uploads, so a rerun within the hour is not a false
-# failure: uploads succeed until the account's 10 an hour are used, then every further one is refused.
+# 5. Screenshot quota over HTTP. Needs an account that uploaded nothing in the past hour (a fresh hour, or a
+# fresh account): exactly 10 uploads are stored, then the 11th is refused with the quota's own error. Any other
+# refusal (policy, size, type, auth) is a failure, not a quota hit.
 printf '\xff\xd8\xff\xe0\x00\x10JFIF\x00\xff\xd9' > "$tmp/shot.jpg"
-echo "   smoke uploader: $(claim "$USER_JWT" sub) (paste into checks.sql)"
-stored=0 refused=0 other="" codes=""
+uploader="$(claim "$USER_JWT" sub)"
+stored=() quota=0 other="" codes=""
 for i in $(seq 1 11); do
     id="5a0e5a0e-$(uuidgen | tr 'A-Z' 'a-z' | cut -c10-)"
     code="$(status -X POST "$st/object/feedback-screenshots/$id.jpg" -H "apikey: $ANON_KEY" -H "Authorization: Bearer $USER_JWT" -H 'Content-Type: image/jpeg' --data-binary @"$tmp/shot.jpg")"
     codes="$codes $code"
-    case "$code" in
-        200|201) [ "$refused" = 0 ] && stored=$((stored+1)) || other="$other stored-after-refusal" ;;
-        400|403|413|429) refused=$((refused+1)) ;;
-        *) other="$other $code" ;;
-    esac
+    if { [ "$code" = 200 ] || [ "$code" = 201 ]; } && [ "$quota" = 0 ]; then stored+=("$id.jpg")
+    elif [[ "$code" =~ ^[45][0-9][0-9]$ ]] && body | grep -q 'Screenshot upload limit reached'; then quota=$((quota+1))
+    else other="$other $code:$(body | tr -d '\n' | cut -c1-120)"; fi
 done
-echo "   upload codes:$codes ($stored stored this run)"
-[ "$stored" = 0 ] && echo "   note: no upload stored; this account used its 10 earlier this hour, so checks.sql may list older ones"
-check "uploads stop at 10 an hour and stay refused" "$([ "$stored" -le 10 ] && [ "$refused" -ge 1 ] && [ -z "$other" ] && echo yes || echo "no:$other")" yes
+echo "   upload codes:$codes"
+n_stored=${#stored[@]}
+check "exactly 10 uploads stored, then refused by the screenshot quota" "$n_stored:$quota:${other:-none}" "10:1:none"
+[ "$n_stored" = 0 ] && [ "$quota" -gt 0 ] && echo "   note: refused from the first upload: this account already uploaded this hour; wait an hour or use a fresh account"
+# The two lines that replace checks.sql's placeholders, as they are to be pasted.
+echo "   for checks.sql: with smoke_uploader(id) as (values ('$uploader'::uuid)),"
+echo "   for checks.sql: smoke_objects(name) as (values $(printf "('%s'), " ${stored[@]+"${stored[@]}"} | sed 's/, $//')),"
 
 # 6. tower-push: unauthenticated, revoked, password-only and over-limit callers are turned away; an owner's
 # first five test pushes in an hour go through (run at most once an hour).

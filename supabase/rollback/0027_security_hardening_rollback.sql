@@ -294,4 +294,6 @@ end $$;
 grant select on public.app_config to anon;
 
 notify pgrst, 'reload schema';
+-- 0027's install lock (report_client and report_coverage above no longer call it).
+drop function if exists kova_private.lock_install(uuid);
 commit;

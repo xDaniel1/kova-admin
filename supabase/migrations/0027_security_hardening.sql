@@ -160,20 +160,23 @@ begin
     end if;
     drop table if exists pg_temp.kova_mfa_upgrade;
     create temp table kova_mfa_upgrade on commit drop as
+        -- Same eligibility as admin_ok() at sign-in: a disabled (banned) account never gets in, now or after.
         select u.user_id, u.role,
-               exists (select 1 from auth.mfa_factors f where f.user_id = u.user_id and f.status::text = 'verified')
+               not exists (select 1 from auth.users b where b.id = u.user_id and b.banned_until > now())
+               and exists (select 1 from auth.mfa_factors f where f.user_id = u.user_id and f.status::text = 'verified')
                and not exists (select 1 from auth.mfa_factors f where f.user_id = u.user_id and f.status::text = 'verified'
                                 and not exists (select 1 from kova_private.admin_mfa_approvals a where a.factor_id = f.id and a.user_id = u.user_id)) as gets_in_now,
-               exists (select 1 from auth.mfa_factors f where f.user_id = u.user_id and f.status::text = 'verified')
+               not exists (select 1 from auth.users b where b.id = u.user_id and b.banned_until > now())
+               and exists (select 1 from auth.mfa_factors f where f.user_id = u.user_id and f.status::text = 'verified')
                and not exists (select 1 from auth.mfa_factors f where f.user_id = u.user_id and f.status::text = 'verified'
                                 and not exists (select 1 from kova_private.admin_mfa_approvals a where a.factor_id = f.id and a.user_id = u.user_id
                                                   and a.confirmed_at is not null)) as gets_in_after
           from public.admin_users u;
     if exists (select 1 from kova_mfa_upgrade where role = 'owner' and gets_in_now)
        and not exists (select 1 from kova_mfa_upgrade where role = 'owner' and gets_in_after) then
-        raise exception 'Migration 0027 stopped, nothing was changed: two-factor is required and every owner''s authenticator approval is unconfirmed, so applying would lock all owners out of Tower.'
+        raise exception 'Migration 0027 stopped, nothing was changed: two-factor is required and no owner who can sign in (not disabled) has a confirmed authenticator approval, so applying would lock all owners out of Tower.'
             using errcode = 'P0001',
-                  hint = 'Break-glass (docs/security-migration.md, "Applying over unconfirmed approvals"): in the SQL editor confirm the approvals of the factors you recognise on your own owner account, then apply 0027 again.';
+                  hint = 'Break-glass (docs/security-migration.md, "Applying over unconfirmed approvals"): in the SQL editor add the confirmed_at column if it is missing, confirm the approvals of the factors you recognise on your own (not disabled) owner account, then apply 0027 again.';
     end if;
     select string_agg(user_id::text, ', ') into affected from kova_mfa_upgrade where gets_in_now and not gets_in_after;
     if affected is not null then
@@ -1058,12 +1061,13 @@ begin
                  when exists (select 1 from auth.users a where a.id = uploader_id and a.created_at > uploaded - interval '24 hours') then 'new'
                  else 'auth' end;
     delete from kova_private.screenshot_uploads u where u.uploaded_at <= uploaded - interval '1 day';
-    select count(*),
-           count(*) filter (where u.uploaded_at > uploaded - interval '1 hour'),
-           count(*) filter (where u.uploaded_at > uploaded - interval '1 hour' and u.caller_key = caller)
-      into daily, hourly, personal
+    select count(*), count(*) filter (where u.uploaded_at > uploaded - interval '1 hour')
+      into daily, hourly
       from kova_private.screenshot_uploads u
      where coalesce(u.pool, case when u.owner_id is null then 'anon' else 'auth' end) = upload_pool;
+    -- The caller's own hourly allowance spans pools: an account turning a day old mid-hour gets no second one.
+    select count(*) into personal from kova_private.screenshot_uploads u
+     where u.caller_key = caller and u.uploaded_at > uploaded - interval '1 hour';
     if (upload_pool = 'auth' and (daily >= 300 or hourly >= 60))
        or (upload_pool = 'new' and (daily >= 60 or hourly >= 20))
        or (upload_pool = 'anon' and (daily >= 150 or hourly >= 30))
@@ -1684,6 +1688,12 @@ exception when sqlstate 'PT429' then return false;
 end $$;
 
 -- Check-ins. Never moves an install that belongs to one account onto another; rate limited (silently).
+-- One install's binding (report_client) and coverage writes (report_coverage) are serialized on its id.
+create or replace function kova_private.lock_install(id uuid)
+returns void language sql volatile set search_path = ''
+as $$ select pg_advisory_xact_lock(hashtextextended('kova-install:' || id::text, 0)) $$;
+revoke all on function kova_private.lock_install(uuid) from public, anon, authenticated;
+
 create or replace function public.report_client(install_id uuid, platform text, app_version text, build text default null,
                                                 os_version text default null, channel text default null, config_keys text[] default null)
 returns void language plpgsql security definer set search_path = ''
@@ -1695,6 +1705,9 @@ begin
     if report_client.install_id is null then raise exception 'install_id is required' using errcode = '22023'; end if;
     if report_client.platform is null or report_client.platform not in ('ios', 'android', 'web') then raise exception 'Unknown platform' using errcode = '22023'; end if;
     if report_client.app_version is null or char_length(trim(report_client.app_version)) = 0 then raise exception 'app_version is required' using errcode = '22023'; end if;
+    -- Binding and coverage for one install take turns (kova_private.lock_install), so coverage never reads an
+    -- install as unbound while a binding is about to commit.
+    perform kova_private.lock_install(report_client.install_id);
     select c.install_id, c.user_id into known, bound from public.app_clients c where c.install_id = report_client.install_id;
     if bound is not null and uid is not null and bound <> uid then return; end if;
     if not kova_private.admit_analytics('client', known, 500000) then return; end if;
@@ -1733,6 +1746,7 @@ begin
     if report_coverage.install_id is null then raise exception 'install_id is required' using errcode = '22023'; end if;
     if report_coverage.platform is null or report_coverage.platform not in ('ios', 'android', 'web') then raise exception 'Unknown platform' using errcode = '22023'; end if;
     if cells is null or jsonb_typeof(cells) <> 'array' or jsonb_array_length(cells) > 100 then raise exception 'cells must be an array of at most 100' using errcode = '22023'; end if;
+    perform kova_private.lock_install(report_coverage.install_id);
     select x.install_id, x.user_id into known, bound from public.app_clients x where x.install_id = report_coverage.install_id;
     -- An install bound to an account takes coverage only from that account, so nobody else (signed out or
     -- signed in as someone else) can use up its daily cell allowance or pad its miles.

@@ -563,6 +563,14 @@ insert into kova_private.screenshot_uploads (object_id, uploaded_at, owner_id, p
 select gen_random_uuid(), now() - interval '2 hours', gen_random_uuid(), 'new' from generate_series(1, 40);
 select test.err($$insert into storage.objects (bucket_id, name, owner) values ('feedback-screenshots', 'afafafaf-afaf-afaf-afaf-afafafafafaf.jpg', '00000000-0000-0000-0000-0000000f0003')$$,
                 '42501', 'fresh accounts together stop at 60 per rolling day');
+-- The caller's own 10 an hour spans pools: an account that turns a day old mid-hour gets no second allowance.
+truncate kova_private.screenshot_uploads;
+insert into auth.users (id, email, created_at) values ('00000000-0000-0000-0000-0000000f0010', 'turning@kova.test', now() - interval '23 hours 30 minutes');
+insert into storage.objects (bucket_id, name, owner)
+select 'feedback-screenshots', gen_random_uuid()::text || '.jpg', '00000000-0000-0000-0000-0000000f0010' from generate_series(1, 10);
+update auth.users set created_at = now() - interval '25 hours' where id = '00000000-0000-0000-0000-0000000f0010';
+select test.err($$insert into storage.objects (bucket_id, name, owner) values ('feedback-screenshots', 'a3a3a3a3-a3a3-a3a3-a3a3-a3a3a3a3a3a3.jpg', '00000000-0000-0000-0000-0000000f0010')$$,
+                '42501', 'an account turning a day old keeps one 10-an-hour allowance across pools');
 truncate kova_private.screenshot_uploads;
 delete from storage.objects where bucket_id = 'feedback-screenshots' and created_at > now() - interval '1 minute';
 insert into storage.objects (bucket_id, name, created_at) values ('feedback-screenshots', '88888888-8888-8888-8888-888888888888.jpg', now() - interval '2 days');

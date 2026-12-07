@@ -218,11 +218,14 @@ refusals happen before any request.
 4. Hit a quota (11 uploads in an hour from one account): Storage refuses and the app files text only.
 5. Confirm the Storage commit receives the trusted IP header before counting on the per-IP screenshot limit.
 6. In Tower: approve factors, require two-factor (confirming approvals by name), sign in with a code.
-7. Set the staging marker (above). Run `supabase/staging/smoke.sh` with the variables listed at its top. It
-   prints `smoke uploader: <uuid>`: put that id in the first line of `supabase/staging/checks.sql`
-   (`values (null::uuid)` → `values ('<uuid>'::uuid)`) and run it. Every check must pass. The push throttle
-   check needs a fresh hour (five test pushes succeed, the sixth is 429), so wait an hour between runs; the
-   upload check counts only the run's own uploads and passes on a rerun.
+7. Set the staging marker (above). Run `supabase/staging/smoke.sh` with the variables listed at its top,
+   using a `USER_JWT` account that uploaded nothing in the past hour and an owner who sent no test push in the
+   past hour (wait an hour between runs, or use fresh accounts). It requires exactly 10 stored uploads and
+   then Storage's refusal carrying `Screenshot upload limit reached` (any other refusal fails and prints its
+   body), five test pushes then a 429. It prints two lines starting `for checks.sql:`; paste them over the
+   `smoke_uploader` and `smoke_objects` placeholder lines at the top of `supabase/staging/checks.sql`, then run
+   it. It checks those exact 10 objects (stored, uploader, quota row) and that the account has no other quota
+   rows that hour. Every check must pass.
 8. Run the rollback, check the apps and Tower still work, then apply 0027 again.
 
 If the rehearsal project ran an earlier revision of 0027, apply this revision over it: it re-keys
@@ -313,7 +316,8 @@ burst of new flags could push older hidden reports out of view.
 - Screenshot quotas record completed uploads in `kova_private.screenshot_uploads`. The Storage object
   trigger serializes admissions, and the quota record commits with the object. Deleting an object
   keeps its quota charge for 24 hours. Limits roll continuously: 10/hour per account or trusted
-  address where Storage supplies it. Three separate pools that never use up each other: established
+  address where Storage supplies it, one allowance across pools (an account turning a day old mid-hour gets
+  no second one). Three separate pools that never use up each other: established
   accounts 60/hour and 300/24h in total; accounts under 24 hours old (by `auth.users.created_at`) 20/hour
   and 60/24h; signed-out uploads 30/hour and 150/24h. Each quota row records its pool. The uploader is read from `storage.objects.owner_id`
   (Supabase's current ownership column), or the deprecated `owner` when only that is filled. Storage may begin receiving the file before the final admission check.
@@ -459,7 +463,8 @@ who has an admin's password or e-mail could enrol their own authenticator and re
   used by `mfa_factors_approved`, `session_factor_approved` and `admin_mfa_status`'s `unapproved` and
   `approved_factors`). 0027 **never switches two-factor off**. On apply it first drops stale approval rows
   (whose factor is gone or no longer verified), then looks only at active verified factors:
-  - if every owner who could sign in now would be locked out because their active approvals are
+  - owners count only as sign-in counts them (`admin_ok()`): a disabled (banned) owner never counts, now
+    or after. If every owner who could sign in now would be locked out because their active approvals are
     unconfirmed, the migration **stops with an error and changes nothing** (see "Applying over unconfirmed
     approvals" below);
   - otherwise it applies, keeps two-factor required, and names (WARNING) any admin who now waits for an
@@ -493,15 +498,19 @@ who has an admin's password or e-mail could enrol their own authenticator and re
 Only relevant where an earlier revision of 0027 ran and two-factor is required. If applying stops with
 `Migration 0027 stopped, nothing was changed: … would lock all owners out of Tower`:
 
-1. In the SQL editor, list your own active approvals:
+1. In the SQL editor, add the `confirmed_at` column if your earlier revision predates it (the stopped
+   migration rolled its own copy back; harmless if it exists):
+   `alter table kova_private.admin_mfa_approvals add column if not exists confirmed_at timestamptz;`
+2. List your own active approvals (you must be an owner whose account is not disabled):
    `select a.factor_id, f.friendly_name, f.created_at, a.approved_at from kova_private.admin_mfa_approvals a join auth.mfa_factors f on f.id = a.factor_id where a.user_id = '<your user id>' and f.status = 'verified';`
-2. Confirm only the factors you recognise as your own authenticators:
+3. Confirm only the factors you recognise as your own authenticators:
    `update kova_private.admin_mfa_approvals set confirmed_at = now() where user_id = '<your user id>' and factor_id in ('<factor id>', …);`
    Remove any you do not recognise in Supabase Auth first.
-3. Apply 0027 again. It applies, two-factor stays required, and the WARNING names the other admins to
+4. Apply 0027 again. It applies, two-factor stays required, and the WARNING names the other admins to
    approve again on the Admins page.
 
-`supabase/tests/run.sh` rehearses exactly this sequence.
+`supabase/tests/run.sh` rehearses exactly this sequence, including a table from before `confirmed_at` and a
+disabled owner with a confirmed approval (which does not count).
 
 ### 9. Grants
 
@@ -544,7 +553,9 @@ Only relevant where an earlier revision of 0027 ran and two-factor is required. 
 - `report_coverage`:
   - An install bound to an account (by a signed-in `report_client`) takes coverage only from that account:
     signed-out calls and other accounts naming it are ignored, so nobody else can use up its 2,000 cells a
-    day. Unbound installs accept any caller, as before.
+    day. Unbound installs accept any caller, as before. Binding (`report_client`) and coverage for one
+    install take turns on a transaction lock (`kova_private.lock_install`), so coverage cannot slip in while
+    a binding commits.
   - Cells must be numbers in range.
   - ≤ 100 cells and ≤ 1,000 miles per call; ≤ 2,000 cells per install per day.
   - `region` must match `^[A-Za-z0-9_-]{1,32}$`, else it is dropped.
@@ -739,21 +750,23 @@ its own clock.
 3. Applies 0003–0026: this checkout's migrations, plus 0021–0026 from `origin/feat/android-sync` and
    `origin/feat/ios-b81-sync` when fetched. `--main` skips those.
 4. Seeds pre-0027 data, then applies 0027 twice (rerunnable).
-5. Runs `0027_security_test.sql`, 313 assertions made as anon, drivers, viewer, editor, owner and
+5. Runs `0027_security_test.sql`, 314 assertions made as anon, drivers, viewer, editor, owner and
    the service role.
 6. Applies the rollback and runs `0027_rollback_test.sql` (16 checks, including the effective function privileges).
 7. Recreates the approvals table as an earlier 0027 revision left it, with two-factor required and stale
    unconfirmed approvals (`fixtures/earlier_0027_mfa_approvals.sql`), re-applies 0027 and checks that the
    stale rows are gone and two-factor stays required. Then gives the only owner an active unconfirmed
-   approval and checks that applying stops and changes nothing, performs the documented break-glass step,
+   approval and checks that applying stops and changes nothing; adds a disabled owner with a confirmed
+   approval and checks it still stops; drops `confirmed_at` (a revision before it) and checks it stops and
+   leaves the column absent; performs the documented break-glass steps,
    checks that 0027 then applies with two-factor still required and the waiting editor named, and runs the
-   313 assertions again. It also runs `supabase/staging/checks.sql` once to make
+   314 assertions again. It also runs `supabase/staging/checks.sql` once to make
    sure it parses (its results only mean something on staging).
-8. Runs five concurrency tests (seven checks) in separate sessions: two owners leaving at once
+8. Runs six concurrency tests (eight checks) in separate sessions: two owners leaving at once
    (`0027_owner_race_test.sh`); a report hidden while its author's delete waits, and a decision racing the
    author's account deletion (`0027_report_race_test.sh`); two uploads for the last screenshot slot
    (`0027_screenshot_race_test.sh`); three flags at once, and a flag waiting for the report's row lock
-   (`0027_flag_race_test.sh`); an MFA approval racing revocation (`0027_mfa_race_test.sh`).
+   (`0027_flag_race_test.sh`); coverage racing an install's binding (`0027_coverage_race_test.sh`); an MFA approval racing revocation (`0027_mfa_race_test.sh`).
 
 `KEEP=1` leaves the cluster running for inspection.
 
