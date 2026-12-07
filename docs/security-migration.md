@@ -224,8 +224,8 @@ refusals happen before any request.
    then Storage's refusal carrying `Screenshot upload limit reached` (any other refusal fails and prints its
    body), five test pushes then a 429. It prints two lines starting `for checks.sql:`; paste them over the
    `smoke_uploader` and `smoke_objects` placeholder lines at the top of `supabase/staging/checks.sql`, then run
-   it. It checks those exact 10 objects (stored, uploader, quota row) and that the account has no other quota
-   rows that hour. Every check must pass.
+   it. It checks ten distinct names, those exact objects (stored, uploader, quota row), and that the account's
+   quota rows in the last hour are exactly those object ids, both ways. Every check must pass.
 8. Run the rollback, check the apps and Tower still work, then apply 0027 again.
 
 If the rehearsal project ran an earlier revision of 0027, apply this revision over it: it re-keys

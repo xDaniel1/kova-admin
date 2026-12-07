@@ -13,6 +13,10 @@ smoke as (
       left join kova_private.screenshot_uploads u on u.object_id = o.id
      where s.name is not null
 ),
+smoke_quota as (
+    select u.object_id as id from kova_private.screenshot_uploads u
+     where u.owner_id = (select id from smoke_uploader) and u.uploaded_at > now() - interval '1 hour'
+),
 granted as (
     select r.role, p.oid::regprocedure::text as routine from pg_proc p join pg_namespace n on n.oid = p.pronamespace
      cross join (values ('anon'), ('authenticated')) r(role)
@@ -50,7 +54,9 @@ checks(name, ok, detail) as (
     -- account in the quota table. A stored object without its quota row fails.
     select 'the smoke uploader id is filled in at the top', (select id from smoke_uploader) is not null, null
     union all
-    select 'the 10 smoke object names are filled in', (select count(*) from smoke) = 10, (select count(*) from smoke)::text
+    select 'ten distinct smoke object names are filled in',
+           (select count(*) from smoke) = 10 and (select count(distinct name) from smoke) = 10,
+           (select count(*) || ' pasted, ' || count(distinct name) || ' distinct' from smoke)
     union all
     select 'every smoke object is stored', not exists (select 1 from smoke where id is null),
            (select string_agg(name, ', ') from smoke where id is null)
@@ -65,10 +71,13 @@ checks(name, ok, detail) as (
            (select string_agg(name || ' → ' || coalesce(quota_owner::text, 'no quota row'), ', ') from smoke
              where quota_object is null or quota_owner is distinct from (select id from smoke_uploader))
     union all
-    select 'the smoke account''s quota rows in the last hour are exactly the smoke objects',
-           not exists (select 1 from kova_private.screenshot_uploads u where u.owner_id = (select id from smoke_uploader)
-                         and u.uploaded_at > now() - interval '1 hour' and u.object_id not in (select id from smoke where id is not null)),
-           null
+    -- Both directions, by object id: the account's quota rows in the last hour are exactly the smoke objects.
+    select 'the smoke account''s last-hour quota rows are exactly the smoke objects (both ways)',
+           not exists ((select id from smoke_quota except select id from smoke where id is not null)
+                           union all (select id from smoke where id is not null except select id from smoke_quota)),
+           (select string_agg(d, ', ') from (
+               (select 'extra quota row ' || id::text as d from (select id from smoke_quota except select id from smoke where id is not null) x)
+               union all (select 'no quota row for ' || id::text from (select id from smoke where id is not null except select id from smoke_quota) y)) z)
     union all
     select 'the smoke account was held to 10 uploads an hour',
            (select count(*) from kova_private.screenshot_uploads where owner_id = (select id from smoke_uploader)
