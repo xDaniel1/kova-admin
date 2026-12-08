@@ -172,5 +172,13 @@ export async function unmarkTestBuild(platform, app_version, build) { return unw
 export const coverage = (days = 30) => rpc('admin_coverage', { days });
 export const speedLimitCounties = () => rpc('admin_speed_limit_counties');
 export const cameras = () => rpc('admin_cameras');
+export const tileData = () => rpc('admin_tile_data');
+// tiles.kovamaps.com sends no CORS header, so its status comes through the tower-tiles Edge Function.
+export async function tileStatus(sample) {
+  const q = sample && Number.isInteger(sample.x) && Number.isInteger(sample.y) ? `?x=${sample.x}&y=${sample.y}` : '';
+  const { data, error } = await db.functions.invoke('tower-tiles' + q, { method: 'GET' });
+  if (error) throw error;
+  return data;
+}
 export async function setDataRegion(dataset, region, enabled) { return unwrap(await db.from('data_regions').update({ enabled }).eq('dataset', dataset).eq('region', region).select('*').single()); }
 export async function userDevices(userId) { return unwrap(await db.from('app_clients').select('platform,app_version,build,os_version,first_seen,last_seen').eq('user_id', userId).order('last_seen', { ascending: false }).limit(20)); }

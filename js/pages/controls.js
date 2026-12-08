@@ -64,7 +64,7 @@ const SINCE = {
   google: { ios: 83 },
   speed_limits: { ios: 6, web: '1.0.2', android: 3 }, traffic_coloring: { ios: 6, web: '1.0.2', android: 3 }, transit: { ios: 6, web: '1.0.2', android: 3 },
   voice_guidance: { ios: 6, web: '1.0.2', android: 3 }, android_auto: { android: 3 }, carplay: { ios: 7, iosTo: 14 }, carplay_safe: { ios: 15, iosTo: 16 }, carplay_b17: { ios: 17 },
-  place_labels: { web: '1.0.3' }, rural_detail: { web: '1.0.3' }, map_trees: { ios: 19, web: '1.0.7' }, route_road_matching: { ios: 53 }, platform_overrides: { ios: 6, web: '1.0.2', android: 3 },
+  place_labels: { web: '1.0.3' }, rural_detail: { web: '1.0.3' }, map_trees: { ios: 19, web: '1.0.7' }, route_road_matching: { ios: 53 }, toll_traffic_cameras: { ios: 83 }, platform_overrides: { ios: 6, web: '1.0.2', android: 3 },
   indoor_maps: { ios: 5, web: '1.0.0', android: 3 }, traffic_reports: { ios: 5, web: '1.0.0', android: 3 }, feedback: { ios: 5, web: '1.0.0' },
   incident_feeds: { ios: 5, web: '1.0.0' }, sync: { ios: 5, web: '1.0.0', android: 3 },
 };
