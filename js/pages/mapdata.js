@@ -94,7 +94,7 @@ export default async function mapData(ctx) {
     const L = ts?.lanes, fresh = L?.fresh_until ? Date.parse(L.fresh_until) : NaN, stale = Number.isFinite(fresh) && fresh < Date.now();
     const probe = p => !p ? '—' : p.status === 200 ? html`${badge('Served', 'ok')} <span class="muted small">${p.last_modified ? 'updated ' + rel(p.last_modified) : ''}</span>` : p.status === 404 ? badge('No file for the sample tile', 'tone-seen') : badge(`Error ${p.status}`, 'danger');
     const T = td?.trees, IR = td?.indoor_reports;
-    const tdNote = !tdErr ? '—' : tdErr.needsUpgrade ? 'needs migration 0026' : 'unavailable: ' + (tdErr.message || tdErr);
+    const tdNote = !tdErr ? '—' : tdErr.needsUpgrade ? 'needs migration 0026b' : 'unavailable: ' + (tdErr.message || tdErr);
     host.innerHTML = html`<div class="tiles">
         ${tile(L?.tile_count != null ? fmtNum(L.tile_count) : '—', 'Lane tiles', L?.generation ? html`${stale ? html`<span style="color:var(--danger)">stale since ${rel(L.fresh_until)}</span>` : 'fresh until ' + fmtDate(L.fresh_until)}` : (tsErr ? 'status unavailable' : 'no manifest'))}
         ${tile(T ? fmtNum(T.tiles) : '—', 'Tree tiles (database)', T ? html`${fmtNum(T.with_single_trees)} with single trees · updated ${rel(T.updated_at)}` : tdNote)}

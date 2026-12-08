@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # Runs the database tests on a throwaway local Postgres cluster (no Docker or Supabase CLI needed).
 #
-#   supabase/tests/run.sh            # migrations in this checkout, plus 0021-0026 from the feature branches if fetched
-#   supabase/tests/run.sh --main     # migrations in this checkout only
+#   supabase/tests/run.sh            # every migration in supabase/migrations, in file-name order (C locale)
 #
+# All migrations live in this tree (0021-0026b were consolidated from the feature branches); nothing is read
+# from other branches.
 # Needs initdb/pg_ctl/psql (Postgres 15+) on PATH or in /opt/homebrew/bin. The cluster lives in a temp
 # directory and is removed on exit. Steps: Supabase stand-ins (stubs.sql), the pre-migration base schema
 # (fixtures/base_schema.sql), every migration in order, 0027 a second time (rerunnable), the 0027 tests,
@@ -12,7 +13,6 @@ set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
 export PATH="/opt/homebrew/bin:$PATH"
-mode="${1:-all}"
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/kova-pgtest.XXXXXX")"
 port=$((54000 + RANDOM % 1000))
@@ -29,25 +29,12 @@ run_quiet_notices() { echo "== $1"; prep "$2"; PGOPTIONS='-c client_min_messages
 
 run stubs "$here/stubs.sql"
 run "base schema" "$here/fixtures/base_schema.sql"
-for f in "$repo"/supabase/migrations/*.sql; do
+# C-locale order, so 0026_cameras_google_b83 runs before 0026b_ios_b79_tiles whatever the caller's locale.
+while IFS= read -r f; do
     case "$f" in *_rollback.sql|*/0027_*) continue ;; esac
     run "$(basename "$f")" "$f"
     case "$f" in */0020_*) run "enforcement_cameras (iOS import schema)" "$here/fixtures/after_0020_cameras.sql" ;; esac
-done
-if [ "$mode" != "--main" ]; then
-    # Migrations that live on feature branches (applied live) but are not on main yet.
-    for ref in origin/feat/android-sync origin/feat/ios-b81-sync; do
-        git -C "$repo" rev-parse -q --verify "$ref" >/dev/null || { echo "(skipping $ref: not fetched)"; continue; }
-        for f in $(git -C "$repo" ls-tree --name-only "$ref" supabase/migrations/ | grep -E '/002[1-6]_' | grep -v rollback); do
-            [ -e "$repo/$f" ] && continue
-            name="$(basename "$f")"
-            [ -e "$work/applied-$name" ] && continue
-            git -C "$repo" show "$ref:$f" >"$work/$name"
-            run "$name ($ref)" "$work/$name"
-            touch "$work/applied-$name"
-        done
-    done
-fi
+done < <(find "$repo/supabase/migrations" -maxdepth 1 -name '*.sql' | LC_ALL=C sort)
 run "pre-0027 data" "$here/fixtures/before_0027.sql"
 run_quiet_notices "0027 (first run)" "$repo/supabase/migrations/0027_security_hardening.sql"
 run_quiet_notices "0027 (second run)" "$repo/supabase/migrations/0027_security_hardening.sql"

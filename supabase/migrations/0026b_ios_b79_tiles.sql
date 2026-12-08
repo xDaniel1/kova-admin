@@ -1,4 +1,9 @@
--- Migration 0026: iOS build 79 released (build 80 prepared), web 1.0.9 build 80 and Android build 3 in the registry, and tile data for Tower's
+-- Migration 0026b (was 0026_ios_b79_tiles.sql on feat/ios-b81-sync). Two branches each wrote a 0026; both
+-- are already applied in production (admin_tile_data from this file; admin_cameras, camera_sources_register
+-- and cameras_in_box from 0026_cameras_google_b83.sql). Renamed so the order is unambiguous: 0026, 0026b,
+-- then 0027, which redefines and re-grants what both touch and stays the final word. The two files share no
+-- functions; their registry updates only ever raise a build, so the result is the same in either order.
+-- iOS build 79 released (build 80 prepared), web 1.0.9 build 80 and Android build 3 in the registry, and tile data for Tower's
 -- Map data page: the tree tiles table iOS added (tree_cover_tiles) and indoor problem reports, which iOS
 -- sends as map-data feedback tagged '[indoor]'. Same registry merge rules as 0021/0024. Additive. Rerunnable.
 begin;

@@ -42,4 +42,4 @@ await mapData(ctx()); await tick(30);
 ok(!card().includes('migration 0026') && card().includes('unavailable: permission denied'), 'non-upgrade error is not called a missing migration');
 api.ctl.tileDataErr = Object.assign(new Error('missing'), { needsUpgrade: true });
 await mapData(ctx()); await tick(30);
-ok(card().includes('needs migration 0026'), 'missing function says it needs migration 0026');
+ok(card().includes('needs migration 0026b'), 'missing function says it needs migration 0026b');

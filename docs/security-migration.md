@@ -14,8 +14,8 @@ to undo it.
    `feedback` with `select=*`. After 0027 that request is refused, because `feedback.contact` is no longer
    selectable directly. Tower 11 also adds the MFA screens, the flagged-report decisions and the bound
    screenshot deletion.
-   Before deploying, merge this branch with the Tower branch that is live now (`feat/android-sync` /
-   `feat/ios-b81-sync`), so their pages are kept.
+   That merge is done: `integration/tower-latest` holds `feat/android-sync`, `feat/ios-b81-sync` and this
+   branch together (see "Migration order" below), so deploy Tower from it and the live pages are kept.
 2. Run the checks in "Before applying", including the Storage owner check on a real upload.
 3. **Ship blocker: rehearse on staging.** Apply 0027 and the rollback on a Supabase staging project with
    the same Auth and Storage versions, and run the flows listed at the end of "Before applying". The local
@@ -33,11 +33,41 @@ feedback report after eight retries when Storage refuses the screenshot. Updated
 of ownership for signed-out attachments. Older clients with a successful signed-out upload can still
 submit feedback text. Android and web do not upload screenshots.
 
+## Migration order (consolidated)
+
+All migrations now live on one branch. Before the consolidation, `main` stopped at 0020, 0021–0026 lived
+on `feat/android-sync` and `feat/ios-b81-sync`, and the tests read them from those branches by name. Both
+feature branches wrote a migration numbered 0026, and production has run both:
+
+| File | Applied in production | What it adds |
+| --- | --- | --- |
+| `0021_b73_trees.sql` … `0025_toll_traffic_cameras.sql` | yes | registry, error filters, clear window, Android build 2, `toll_traffic_cameras` |
+| `0026_cameras_google_b83.sql` | yes | `camera_sources` switches, `camera_sources_register`, `cameras_in_box` filter, `admin_cameras`, `google` spend guard, iOS build 83 |
+| `0026b_ios_b79_tiles.sql` (was `0026_ios_b79_tiles.sql`) | yes | `admin_tile_data`, iOS 79 / web 1.0.9 / Android 3 registry |
+| `0027_security_hardening.sql` | **no** | this page |
+
+The order is 0026, then 0026b, then 0027 (file names in C-locale order). The two 0026 files define no
+function in common, and their registry updates only ever raise a build, so production's result is the same
+whichever ran first. 0027 runs after both and is the final word: it redefines `cameras_in_box` (keeping
+the `camera_sources` filter) and `report_client`, and grants `admin_cameras` and `admin_tile_data` by exact
+signature. Rerunning 0021–0026b on production is not needed.
+
+`0026b` is not a Supabase CLI version name (the CLI wants digits only). Migrations here are applied by hand
+in the SQL editor, as before; if the CLI is ever adopted, renumber at that point.
+
+`supabase/digest-cron.sql` (not a migration) also merged both sides: it schedules 0027's
+`kova_private.run_digest()` (secret from Vault) and keeps the feature branch's run history
+(`kova_private.digest_runs`, the 10-minute settle job, `admin_digest_runs`). `run_digest()` does not write
+to `digest_runs`, and 0027's grant list does not include `admin_digest_runs()`, so after 0027 the Admins
+page's "Recent sends" stops showing new runs until a follow-up wires them in. The feature branch's
+`kova_private.run_tower_digest()` read the secret from `kova_private.settings`; after 0027 delete that row
+and drop the function (the commands are at the top of `digest-cron.sql`).
+
 ## Before applying: what to dump from live
 
 The migration was tested against a reconstruction of the schema: the iOS `schema.sql`, the moderation
 section from iOS `a3be702d`, waypoint-combined `admin.sql`, kova-web `client_errors.sql`, the iOS camera
-import, Tower 0003–0020, and 0021–0026 from the feature branches. Live may have drifted from that. Save
+import and Tower 0003–0026b. Live may have drifted from that. Save
 these from the SQL editor first (results only, no secrets), so drift can be spotted and the rollback
 compared:
 
@@ -760,8 +790,8 @@ its own clock.
 1. Starts a throwaway cluster.
 2. Loads Supabase stand-ins (`stubs.sql`: roles, `auth.uid()` from `request.jwt.claims`, storage, pg_net,
    Vault and pg_cron tables) and the reconstructed base schema.
-3. Applies 0003–0026: this checkout's migrations, plus 0021–0026 from `origin/feat/android-sync` and
-   `origin/feat/ios-b81-sync` when fetched. `--main` skips those.
+3. Applies every migration in `supabase/migrations` before 0027 (0003–0026b) in C-locale file-name
+   order, so 0026 runs before 0026b. Nothing is read from other branches.
 4. Seeds pre-0027 data, then applies 0027 twice (rerunnable).
 5. Runs `0027_security_test.sql`, 316 assertions made as anon, drivers, viewer, editor, owner and
    the service role.
