@@ -1,8 +1,8 @@
 // Tile data status for Tower's Map data page. tiles.kovamaps.com (Cloudflare R2) sends no CORS header,
 // so the browser can't read it; this reads the public lane manifest and probes one tree and building
 // tile server-side. Everything it returns is public, but only Tower's admins on a two-factor (aal2) session may
-// call it (admin_tiles_ok(), asked as the caller: is_admin() plus an aal2 token and session, even while the
-// owner switch leaves two-factor optional for the rest of Tower), at most 60 times in any rolling hour each
+// call it (admin_tiles_ok(), asked as the caller: is_admin() plus an aal2 token and session through an owner-approved
+// factor, every verified factor approved, even while the owner switch leaves two-factor optional for the rest of Tower), at most 60 times in any rolling hour each
 // (tiles_check_allowed, in the database), so an app user's or a first-factor token cannot use it. Deploy with Verify JWT
 // ON, after migration 0027. SUPABASE_URL, SUPABASE_ANON_KEY and SUPABASE_SERVICE_ROLE_KEY are provided by Supabase.
 import { createClient } from "npm:@supabase/supabase-js@2.49.1";

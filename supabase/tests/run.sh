@@ -11,8 +11,14 @@
 # then the rollback, the tests' "rolled back" checks, 0027 again and the tests again. The sync_snapshots
 # contract (0027_sync_contract_test.sql) is checked in every schema order: the iOS schema then 0027 (a
 # database of its own), the older schema then 0027, 0027 then the iOS schema, the iOS schema plus an earlier
-# 0027 revision's clamp then 0027, and after the rollback and a re-apply. The full iOS schema (fixtures/ios_schema.sql)
-# then 0027 gets a database of its own and the whole 0027 suite, then the iOS schema over 0027 and the suite again.
+# 0027 revision's clamp then 0027, and after the rollback and a re-apply.
+# The full iOS schema (fixtures/ios_schema.sql; IOS_SCHEMA=<path> for another copy) gets two databases of its
+# own, each running the whole suite (security tests, sync contract, every two-session race, the rollback and
+# its checks):
+#   - ios_full_first: the iOS schema, then 0027 (whole suite), then the iOS schema over 0027 (whole suite
+#     again), then the rollback, its checks, and 0027 re-applied;
+#   - tower_then_ios: a clean pre-0027 Tower database, then 0027, then the iOS schema (the documented
+#     deployment order: iOS only after 0027), then the whole suite.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
@@ -46,6 +52,37 @@ before_0027() {
 }
 q1() { psql -X -q -t -A -v ON_ERROR_STOP=1 -c "$1"; }
 newest_wins_src() { q1 "select md5(prosrc) from pg_proc where oid = 'public.sync_snapshots_newest_wins()'::regprocedure"; }
+# Every two-session race, against $PGDATABASE. REQUIRE_IOS=1 makes the iOS-only paths mandatory.
+races() {
+    echo "== owner race (two sessions)"
+    bash "$here/0027_owner_race_test.sh"
+    echo "== report hidden during its author's delete (two sessions)"
+    bash "$here/0027_report_race_test.sh"
+    echo "== screenshot quota race (two sessions)"
+    bash "$here/0027_screenshot_race_test.sh"
+    echo "== three flags at once (three sessions)"
+    bash "$here/0027_flag_race_test.sh"
+    echo "== coverage racing an install's binding (two sessions)"
+    bash "$here/0027_coverage_race_test.sh"
+    echo "== MFA approval and admin revocation race (two sessions)"
+    bash "$here/0027_mfa_race_test.sh"
+    echo "== feedback filed during account deletion (two sessions)"
+    bash "$here/0027_feedback_delete_race_test.sh"
+    echo "== feedback with a screenshot filed during account deletion, every path (two sessions)"
+    bash "$here/0027_screenshot_delete_race_test.sh"
+    echo "== Apple linked during account deletion (two sessions)"
+    bash "$here/0027_apple_delete_race_test.sh"
+}
+# The whole 0027 suite against $PGDATABASE (label prefix $1): security tests, sync contract, every race.
+suite() {
+    run_quiet_notices "$1: 0027 tests" "$here/0027_security_test.sql"
+    run_quiet_notices "$1: sync contract" "$here/0027_sync_contract_test.sql"
+    races
+}
+rollback_check() { # $1 label prefix
+    run_quiet_notices "$1: 0027 rollback" "$repo/supabase/rollback/0027_security_hardening_rollback.sql"
+    run_quiet_notices "$1: rollback checks" "$here/0027_rollback_test.sql"
+}
 
 before_0027
 # Sync order 1: the iOS schema (newest-wins, version) is already there when 0027 lands, in a database of its
@@ -63,8 +100,9 @@ dropdb ios_first
 
 # The FULL iOS schema first (Build 85's supabase/schema.sql: its feedback policy and kova_policy helper, its
 # deletion RPCs, orphan sweep, traffic masking and newest-wins), over Tower's migrations and the pre-0027 data,
-# then 0027, then every 0027 test: the security suite, the sync contract and the deletion races. Then the iOS
-# schema once more over 0027 (the other order) and the suite again. IOS_SCHEMA=<path> runs another copy.
+# then 0027 and the whole suite. Then the iOS schema once more over 0027 (the other order), the whole suite
+# again, and the rollback with its checks. 0027 re-applies over that rollback (the iOS schema cannot: see
+# docs/security-migration.md, "Order of deployment").
 ios_schema="${IOS_SCHEMA:-$here/fixtures/ios_schema.sql}"
 forget_src() { q1 "select md5(prosrc) from pg_proc where oid = 'kova_private.forget_account_feedback(uuid)'::regprocedure"; }
 createdb ios_full_first
@@ -75,17 +113,34 @@ ios_forget="$(PGDATABASE=ios_full_first forget_src)"
 PGDATABASE=ios_full_first run_quiet_notices "0027 over the full iOS schema" "$repo/supabase/migrations/0027_security_hardening.sql"
 [ "$(PGDATABASE=ios_full_first forget_src)" = "$ios_forget" ] || { echo "FAIL: 0027's forget_account_feedback differs from the iOS one"; exit 1; }
 echo "ok - 0027's forget_account_feedback is the iOS one, byte for byte"
-PGDATABASE=ios_full_first run_quiet_notices "0027 tests: full iOS schema, then 0027" "$here/0027_security_test.sql"
-PGDATABASE=ios_full_first run_quiet_notices "sync contract: full iOS schema, then 0027" "$here/0027_sync_contract_test.sql"
-echo "== full iOS schema, then 0027: Apple linked during account deletion (two sessions)"
-PGDATABASE=ios_full_first bash "$here/0027_apple_delete_race_test.sh"
-echo "== full iOS schema, then 0027: feedback filed during account deletion (two sessions)"
-PGDATABASE=ios_full_first bash "$here/0027_feedback_delete_race_test.sh"
+PGDATABASE=ios_full_first REQUIRE_IOS=1 suite "full iOS schema, then 0027"
 PGDATABASE=ios_full_first run "full iOS schema again (after 0027)" "$ios_schema"
 [ "$(PGDATABASE=ios_full_first forget_src)" = "$ios_forget" ] || { echo "FAIL: the iOS schema over 0027 changed forget_account_feedback"; exit 1; }
-PGDATABASE=ios_full_first run_quiet_notices "0027 tests: 0027, then the full iOS schema" "$here/0027_security_test.sql"
-PGDATABASE=ios_full_first run_quiet_notices "sync contract: 0027, then the full iOS schema" "$here/0027_sync_contract_test.sql"
+PGDATABASE=ios_full_first REQUIRE_IOS=1 suite "0027, then the full iOS schema"
+PGDATABASE=ios_full_first rollback_check "full iOS schema"
+PGDATABASE=ios_full_first run_quiet_notices "0027 over the full iOS schema's rollback" "$repo/supabase/migrations/0027_security_hardening.sql"
+PGDATABASE=ios_full_first run_quiet_notices "full iOS schema, rollback, 0027 again: 0027 tests" "$here/0027_security_test.sql"
 dropdb ios_full_first
+
+# The documented order on a Tower database: a clean pre-0027 database, then 0027, then the full iOS schema,
+# then the whole suite and the rollback with its checks.
+createdb tower_then_ios
+stubs="$work/stubs_no_roles.sql" PGDATABASE=tower_then_ios before_0027
+PGDATABASE=tower_then_ios run_quiet_notices "0027 over a clean pre-0027 database" "$repo/supabase/migrations/0027_security_hardening.sql"
+own_forget="$(PGDATABASE=tower_then_ios forget_src)"
+PGDATABASE=tower_then_ios run "full iOS schema (after 0027)" "$ios_schema"
+[ "$(PGDATABASE=tower_then_ios forget_src)" = "$own_forget" ] || { echo "FAIL: the iOS schema over 0027 changed forget_account_feedback"; exit 1; }
+PGDATABASE=tower_then_ios REQUIRE_IOS=1 suite "clean, 0027, then the full iOS schema"
+PGDATABASE=tower_then_ios rollback_check "clean, 0027, then the full iOS schema"
+# What the runbook says: after the rollback (0008's traffic view again, no security barrier) the iOS schema's own
+# checks refuse it, and the whole file rolls back. Re-apply 0027 first.
+prep "$ios_schema"
+if PGDATABASE=tower_then_ios psql -X -q -v ON_ERROR_STOP=1 -f "$work/current.sql" >"$work/out" 2>&1; then
+    echo "FAIL: the iOS schema re-applied over 0027's rollback (the runbook says it cannot; update docs/security-migration.md)"; exit 1
+fi
+grep -q "check failed: the traffic_reports view must be a security barrier" "$work/out" || { cat "$work/out"; echo "FAIL: the iOS schema failed over the rollback for another reason"; exit 1; }
+echo "ok - after 0027's rollback the iOS schema refuses to apply (its traffic view check), as the runbook says"
+dropdb tower_then_ios
 
 # Sync order 2 (the main run): the older schema, with no version column, then 0027.
 run_quiet_notices "0027 (first run)" "$repo/supabase/migrations/0027_security_hardening.sql"
@@ -204,20 +259,5 @@ fi
 echo "== staging checks parse (results only meaningful on staging)"
 psql -X -q -v ON_ERROR_STOP=1 -f "$repo/supabase/staging/checks.sql" >/dev/null
 bash -n "$repo/supabase/staging/smoke.sh"
-echo "== owner race (two sessions)"
-bash "$here/0027_owner_race_test.sh"
-echo "== report hidden during its author's delete (two sessions)"
-bash "$here/0027_report_race_test.sh"
-echo "== screenshot quota race (two sessions)"
-bash "$here/0027_screenshot_race_test.sh"
-echo "== three flags at once (three sessions)"
-bash "$here/0027_flag_race_test.sh"
-echo "== coverage racing an install's binding (two sessions)"
-bash "$here/0027_coverage_race_test.sh"
-echo "== MFA approval and admin revocation race (two sessions)"
-bash "$here/0027_mfa_race_test.sh"
-echo "== feedback filed during account deletion (two sessions)"
-bash "$here/0027_feedback_delete_race_test.sh"
-echo "== Apple linked during account deletion (two sessions)"
-bash "$here/0027_apple_delete_race_test.sh"
+races
 echo "All database tests passed."

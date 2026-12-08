@@ -35,6 +35,13 @@ to undo it.
    ceilings with every other signed-out caller, so one script can use them up for all signed-out users.
    Signed-in users have their own ceilings and are not affected.
 8. Do the remaining owner steps in "After applying".
+9. **The iOS `supabase/schema.sql` only after 0027.** On a Tower database, apply the iOS schema (Build 85
+   or later) only once 0027 is in place, never before it. On a pre-0027 Tower database the iOS file's own
+   checks refuse 0008's traffic view (no security barrier, browser grants on the base table) and the whole
+   file rolls back. After a 0027 rollback the database is back in that state, so the iOS schema cannot be
+   re-applied either: re-apply 0027 first, then the iOS schema. `run.sh` tests exactly this order (a clean
+   pre-0027 database, then 0027, then the full iOS schema, then the whole suite and the rollback) and checks
+   that the iOS schema is refused after the rollback.
 
 Release the iOS build with text-only fallback before applying 0027. Older iOS builds can drop the whole
 feedback report after eight retries when Storage refuses the screenshot. Updated iOS also sends proof
@@ -399,9 +406,12 @@ user_agent, user_id)`.
   - The guard also refuses (22023) a message outside 1–4,000 characters, a contact over 254 characters,
     diagnostics over 4 KB and a kind over 40 characters, in case a live table lacks those checks.
   - Limit: 10 an hour per account or IP.
-  - Policy: 0027 drops every inherited insert policy on `feedback` (the iOS schema, applied first, leaves one
-    calling `kova_policy.feedback_screenshot_uploaded_by_caller`, which section 9 would revoke, refusing every
-    signed-in report with a screenshot) and the iOS helper with it, and installs its own "Anyone can send
+  - Policy: 0027 drops every inherited policy on `feedback` that governs inserts, insert-only and `FOR ALL`
+    alike (permissive policies are OR'ed, so one left behind would bypass the ownership check below). A
+    database that already has the iOS schema (a stand-alone iOS project, or a Tower database where it was
+    applied out of order) has one calling `kova_policy.feedback_screenshot_uploaded_by_caller`, which section 9
+    would revoke, refusing every signed-in report with a screenshot. 0027 drops that policy and the iOS helper
+    with it, and installs its own "Anyone can send
     feedback": filed as the caller or anonymously, and a signed-in report names only a screenshot that account
     owns (`kova_policy.feedback_screenshot_owned_by_caller(name, id)`: Storage records it as the uploader, or
     nothing is stored and the name is the report's own `<id>.jpg`). The bind trigger below runs first and
@@ -423,6 +433,11 @@ user_agent, user_id)`.
   names they let go. A tombstoned name cannot be uploaded again, and binding one sets `screenshot_path` to
   null (the feedback is kept). Binding and tombstoning take the same per-name advisory lock, so a late retry
   and a deletion cannot interleave.
+- Lock order: the account row, then the screenshot. Every deletion path (`delete_my_account`,
+  `admin_delete_user`, the `auth.users` delete trigger, iOS `delete_account_queuing_revocation`) locks the
+  account and then tombstones its screenshots. The bind trigger therefore takes a key-share lock on the
+  report's account before the screenshot lock, so a report filed during a deletion waits for it (then loses
+  its screenshot to the tombstone and fails on the foreign key) instead of deadlocking (40P01) against it.
 - Bucket `feedback-screenshots`: private, 5 MB, `image/jpeg` only.
 - The Storage policy helpers live in `kova_policy`, a schema the Data API does not expose, so they cannot be
   called as RPCs. `anon` and `authenticated` have usage on it (the policies run as the caller):
@@ -461,9 +476,12 @@ user_agent, user_id)`.
   `admin_tiles_ok()` (asked with the caller's token) is true, and 429 after 60 checks in any rolling hour
   per admin (`tiles_check_allowed(who)`, service role only; each check is kept with its own time in
   `kova_private.tile_checks` for an hour, so no burst of 120 fits around a clock-hour boundary).
-  `admin_tiles_ok()` is `is_admin()` plus an aal2 token whose live session is aal2 through a verified
-  factor, whatever the two-factor switch says: while two-factor is optional, `is_admin()` alone accepts a
-  first-factor session.
+  `admin_tiles_ok()` is `is_admin()` plus the same test `mfa_ok()` makes when two-factor is required, whatever
+  the two-factor switch says (while two-factor is optional, `is_admin()` alone accepts a first-factor
+  session): an aal2 token, every verified factor on the account approved by an owner
+  (`mfa_factors_approved`), and the live session aal2 through an approved factor
+  (`session_factor_approved`). A factor the account verified but no owner approved does not open it. The
+  earlier helper `session_aal2()`, which accepted any verified factor, is dropped.
 
 ### 7. Roles
 
@@ -782,7 +800,7 @@ New:
 | `kova_policy.feedback_screenshot_owned_by_caller(name, id)` | The feedback insert policy only (not an RPC) | boolean |
 | `push_test_allowed(who uuid)` | service role (`tower-push`) | boolean |
 | `tiles_check_allowed(who uuid)` | service role (`tower-tiles`) | boolean (60 in any rolling hour per admin) |
-| `admin_tiles_ok()` | authenticated (`tower-tiles`, with the caller's token) | boolean: `is_admin()` on an aal2 session |
+| `admin_tiles_ok()` | authenticated (`tower-tiles`, with the caller's token) | boolean: `is_admin()` on an aal2 session through an approved factor |
 | `storage_orphan_screenshots(max_rows int)` | service role | `setof text` |
 | `admin_digest_runs()` | admins (from the feature branch's `digest-cron.sql`; now created and granted by 0027) | json array of the last ten runs `{at, status_code, outcome, detail}` |
 
@@ -949,9 +967,9 @@ with `server_time=<ISO>` in the details. `updated_at` is stored exactly as sent,
 3. Applies every migration in `supabase/migrations` before 0027 (0003–0026b) in C-locale file-name
    order, so 0026 runs before 0026b. Nothing is read from other branches.
 4. Seeds pre-0027 data, then applies 0027 twice (rerunnable).
-5. Runs `0027_security_test.sql`, 424 assertions made as anon, drivers, viewer, editor, owner and
+5. Runs `0027_security_test.sql`, 470 assertions made as anon, drivers, viewer, editor, owner and
    the service role.
-6. Applies the rollback and runs `0027_rollback_test.sql` (17 checks, including the effective function privileges and Moderation for editors only).
+6. Applies the rollback and runs `0027_rollback_test.sql` (19 checks, including the effective function privileges and Moderation for editors only).
 7. Recreates the approvals table as an earlier 0027 revision left it, with two-factor required and stale
    unconfirmed approvals (`fixtures/earlier_0027_mfa_approvals.sql`), re-applies 0027 and checks that the
    stale rows are gone and two-factor stays required. Then gives the only owner an active unconfirmed
@@ -960,13 +978,26 @@ with `server_time=<ISO>` in the details. `updated_at` is stored exactly as sent,
    leaves the column absent; performs break-glass A with the runbook's own SQL (insert and on-conflict paths),
    checks that 0027 then applies with two-factor still required and the waiting editor named; empties the
    approvals with two-factor required (a revision before approvals), checks that applying stops, performs
-   break-glass B and checks that 0027 applies and leaves two-factor off; and runs the 424 assertions again. It also runs `supabase/staging/checks.sql` once to make
+   break-glass B and checks that 0027 applies and leaves two-factor off; and runs the 470 assertions again. It also runs `supabase/staging/checks.sql` once to make
    sure it parses (its results only mean something on staging).
-8. Runs six concurrency tests (eight checks) in separate sessions: two owners leaving at once
+8. Runs nine concurrency tests in separate sessions: two owners leaving at once
    (`0027_owner_race_test.sh`); a report hidden while its author's delete waits, and a decision racing the
    author's account deletion (`0027_report_race_test.sh`); two uploads for the last screenshot slot
    (`0027_screenshot_race_test.sh`); three flags at once, and a flag waiting for the report's row lock
-   (`0027_flag_race_test.sh`); coverage racing an install's binding (`0027_coverage_race_test.sh`); an MFA approval racing revocation (`0027_mfa_race_test.sh`); feedback filed while its account is deleted, on both deletion paths (`0027_feedback_delete_race_test.sh`).
+   (`0027_flag_race_test.sh`); coverage racing an install's binding (`0027_coverage_race_test.sh`); an MFA
+   approval racing revocation (`0027_mfa_race_test.sh`); feedback filed while its account is deleted, on both
+   deletion RPCs (`0027_feedback_delete_race_test.sh`); feedback WITH a screenshot filed while its account is
+   deleted, on every deletion path (`delete_my_account`, `admin_delete_user`, a direct `auth.users` delete and,
+   where installed, iOS `delete_account_queuing_revocation`), checking there is no deadlock
+   (`0027_screenshot_delete_race_test.sh`); Sign in with Apple linked during a deletion
+   (`0027_apple_delete_race_test.sh`). Each test cleans up after itself, so the suite can run again on the
+   same database.
+9. The full iOS schema (`fixtures/ios_schema.sql`, Build 85's `supabase/schema.sql` verbatim) gets two
+   databases of its own, each running the whole suite (security tests, sync contract, every concurrency test,
+   the rollback and its checks): iOS schema, then 0027, then the iOS schema again over 0027; and the
+   documented order, a clean pre-0027 database, then 0027, then the iOS schema. On both the iOS
+   `delete_account_queuing_revocation` race is mandatory. The second also checks that the iOS schema is
+   refused after the rollback (deployment step 9).
 
 `KEEP=1` leaves the cluster running for inspection.
 

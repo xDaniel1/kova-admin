@@ -32,6 +32,9 @@ q "insert into auth.users (id, email) values ('$author', 'race-author@kova.test'
    insert into auth.sessions (id, user_id) values ('00000000-0000-0000-0000-00000000f0b4', '$editor');
    insert into kova_private.traffic_reports (id, user_id, kind, latitude, longitude, created_at, hidden_at, hidden_reason)
    values ('$report', '$author', 'Hazard', 40, -74, now(), now(), 'flags');"
+# The audit log is append-only: count this run's entry against what an earlier run on this database left.
+audited() { q "select count(*) from public.admin_audit_log where target_id = '$report' and action = 'report_flags_confirmed' and details ->> 'held' = 'true'"; }
+audited_before="$(audited)"
 psql -X -q -v ON_ERROR_STOP=1 -c "begin; delete from auth.users where id = '$author'; select pg_sleep(1.5); commit;" >/dev/null 2>&1 &
 a=$!
 sleep 0.4
@@ -43,7 +46,7 @@ psql -X -q -v ON_ERROR_STOP=1 -c "begin;
 wait "$a"
 [ "$(q "select count(*) from kova_private.held_reports where report_id = '$report'")" = 0 ] \
   || { echo "FAIL: the decision reported success but the held record is still waiting"; exit 1; }
-[ "$(q "select count(*) from public.admin_audit_log where target_id = '$report' and action = 'report_flags_confirmed' and details ->> 'held' = 'true'")" = 1 ] \
+[ "$(audited)" = $((audited_before + 1)) ] \
   || { echo "FAIL: the decision was not audited against the held record"; exit 1; }
 echo "ok - a decision racing the author's account deletion closes the held record"
 q "delete from public.admin_users where user_id = '$editor'; delete from auth.users where id = '$editor';"

@@ -422,6 +422,9 @@ select test.ok(true, 'error reports may name the caller');
 -- 4. Screenshots
 -- =====================================================================================================
 select test.as_('postgres');
+-- Start from an empty upload quota: charges are kept for a day, and run.sh runs this file more than once on
+-- the same database (with the concurrency tests in between on the full-iOS databases).
+truncate kova_private.screenshot_uploads;
 insert into storage.buckets (id, name, public) values ('feedback-screenshots', 'feedback-screenshots', true) on conflict (id) do update set public = true, file_size_limit = null, allowed_mime_types = null;
 -- The migration ran before this bucket row existed in the stubs; run its bucket update again here.
 update storage.buckets set public = false, file_size_limit = 5242880, allowed_mime_types = array['image/jpeg'] where id = 'feedback-screenshots';
@@ -1032,6 +1035,18 @@ select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal1');
 select test.ok(public.is_admin() and not public.admin_tiles_ok(), 'tower-tiles: an owner on a first-factor session is an admin but refused');
 select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2');
 select test.ok(public.admin_tiles_ok(), 'tower-tiles: the owner on an aal2 session is allowed');
+-- The same MFA model as the rest of Tower (session_factor_approved): a verified factor no owner approved
+-- opens nothing, neither as the session's factor nor beside an approved one.
+select test.as_('postgres');
+insert into auth.mfa_factors (id, user_id, friendly_name, status) values ('00000000-0000-0000-0000-0000000071e1', '00000000-0000-0000-0000-0000000000a1', 'unapproved tiles phone', 'verified');
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2', '203.0.113.9', '00000000-0000-0000-0000-0000000071e1');
+select test.ok(public.is_admin() and not public.admin_tiles_ok(), 'tower-tiles: an aal2 session through a verified but unapproved factor is refused');
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2');
+select test.ok(not public.admin_tiles_ok(), 'tower-tiles: an aal2 session through an approved factor is refused while another verified factor is unapproved');
+select test.as_('postgres');
+delete from auth.mfa_factors where id = '00000000-0000-0000-0000-0000000071e1';
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2');
+select test.ok(public.admin_tiles_ok(), 'tower-tiles: allowed again once only approved factors remain');
 select test.as_('postgres');
 update auth.sessions set aal = 'aal1' where id = md5('00000000-0000-0000-0000-0000000000a1:session')::uuid;
 select set_config('request.jwt.claims', json_build_object('sub', '00000000-0000-0000-0000-0000000000a1', 'role', 'authenticated', 'aal', 'aal2',
@@ -1042,8 +1057,9 @@ select test.as_('00000000-0000-0000-0000-0000000000b1', 'aal2');
 select test.ok(not public.admin_tiles_ok(), 'tower-tiles: an app user is refused');
 select test.as_('postgres');
 select test.ok(has_function_privilege('authenticated', 'public.admin_tiles_ok()', 'execute') and not has_function_privilege('anon', 'public.admin_tiles_ok()', 'execute')
-               and not has_function_privilege('authenticated', 'kova_private.session_aal2()', 'execute'),
-               'admin_tiles_ok is for signed-in callers only; its helper is internal');
+               and to_regprocedure('kova_private.session_aal2()') is null
+               and pg_get_functiondef('public.admin_tiles_ok()'::regprocedure) like '%kova_private.session_factor_approved()%',
+               'admin_tiles_ok is for signed-in callers only and uses session_factor_approved (the any-factor session_aal2 is gone)');
 select test.ok(not has_function_privilege('authenticated', 'public.tiles_check_allowed(uuid)', 'execute') and not has_function_privilege('anon', 'public.tiles_check_allowed(uuid)', 'execute')
                and has_function_privilege('service_role', 'public.tiles_check_allowed(uuid)', 'execute')
                and not exists (select 1 from kova_private.unreviewed_routines() where routine = 'public.tiles_check_allowed(uuid)'),
@@ -1305,8 +1321,10 @@ select test.ok(not has_function_privilege('authenticated', 'kova_private.forget_
 -- helper that section 9 revokes, refusing every signed-in report with a screenshot).
 select test.ok((select count(*) = 1 and bool_and(polname = 'Anyone can send feedback'
                        and pg_get_expr(polwithcheck, polrelid) like '%kova_policy.feedback_screenshot_owned_by_caller(screenshot_path, id)%')
-                  from pg_policy where polrelid = 'public.feedback'::regclass and polcmd = 'a'),
-               'public.feedback has exactly one insert policy, Tower''s, with the screenshot-ownership check');
+                  from pg_policy where polrelid = 'public.feedback'::regclass and polcmd in ('a', '*')),
+               'public.feedback has exactly one insert-capable policy (insert or FOR ALL), Tower''s, with the screenshot-ownership check');
+select test.ok(not exists (select 1 from pg_policy where polrelid = 'public.feedback'::regclass and polname = 'Legacy feedback access'),
+               'an inherited FOR ALL feedback policy (fixtures/before_0027.sql) is dropped, not OR''ed with Tower''s');
 select test.ok(to_regprocedure('kova_policy.feedback_screenshot_uploaded_by_caller(text)') is null
                and not exists (select 1 from pg_policy where pg_get_expr(polwithcheck, polrelid) like '%uploaded_by_caller%'),
                'the iOS policy helper and any policy calling it are gone');

@@ -921,6 +921,14 @@ as $$ begin
     if new.screenshot_path <> lower(new.id::text) || '.jpg' then
         raise exception 'A screenshot is named <feedback id>.jpg' using errcode = '23514';
     end if;
+    -- Lock order: the account, then the screenshot, as every deletion path takes them (delete_my_account,
+    -- admin_delete_user, the auth.users trigger and iOS delete_account_queuing_revocation lock the account row,
+    -- then tombstone its screenshots). Taking the screenshot lock first and the account's key-share lock later
+    -- (in the foreign-key check) deadlocks against a deletion in progress. Here the insert waits for that
+    -- deletion; the account is then gone, the tombstone below drops the binding and the foreign key refuses it.
+    if new.user_id is not null then
+        perform 1 from auth.users where id = new.user_id for key share;
+    end if;
     perform kova_private.lock_screenshot(new.screenshot_path);
     -- Deleted or cleaned up meanwhile: keep the feedback, drop the dangling screenshot reference.
     if exists (select 1 from kova_private.screenshot_tombstones t where t.name = new.screenshot_path) then new.screenshot_path := null; return new; end if;
@@ -1210,7 +1218,9 @@ begin
 end $$;
 revoke all on function kova_policy.feedback_screenshot_owned_by_caller(text, uuid) from public;
 do $$ declare p record; begin
-    for p in select polname from pg_policy where polrelid = 'public.feedback'::regclass and polcmd = 'a' loop
+    -- Every inherited policy that governs inserts: insert-only ('a') and FOR ALL ('*'). A permissive FOR ALL
+    -- policy left behind would be OR'ed with 0027's and could let a report bind someone else's screenshot.
+    for p in select polname from pg_policy where polrelid = 'public.feedback'::regclass and polcmd in ('a', '*') loop
         execute format('drop policy %I on public.feedback', p.polname);
     end loop;
 end $$;
@@ -2281,19 +2291,17 @@ begin
 end $$;
 
 -- tower-tiles is for Tower admins on a two-factor (aal2) session, whether or not the owner switch requires
--- two-factor for the rest of Tower (is_admin() alone accepts a first-factor session while it is off). The
--- token's aal claim and its live session must both be aal2, through a factor that is still verified. Answers
--- only about the caller; tower-tiles calls it with the caller's token.
-create or replace function kova_private.session_aal2()
-returns boolean language sql stable security definer set search_path = ''
-as $$ select coalesce(kova_private.jwt_claim('aal'), 'aal1') = 'aal2'
-          and exists (select 1 from auth.sessions s
-                        join auth.mfa_factors f on f.id = s.factor_id and f.user_id = s.user_id and f.status::text = 'verified'
-                       where s.id = kova_private.jwt_session_id() and s.user_id = auth.uid() and s.aal::text = 'aal2') $$;
-revoke all on function kova_private.session_aal2() from public, anon, authenticated;
+-- two-factor for the rest of Tower (is_admin() alone accepts a first-factor session while it is off). Same test
+-- as mfa_ok() when two-factor is required: an aal2 token, every verified factor on the account approved, and the
+-- live session aal2 through an approved factor (session_factor_approved). A factor the account verified but no
+-- owner approved does not open it. Answers only about the caller; tower-tiles calls it with the caller's token.
+drop function if exists kova_private.session_aal2();
 create or replace function public.admin_tiles_ok()
 returns boolean language sql stable security definer set search_path = ''
-as $$ select public.is_admin() and kova_private.session_aal2() $$;
+as $$ select public.is_admin()
+          and coalesce(kova_private.jwt_claim('aal'), 'aal1') = 'aal2'
+          and kova_private.mfa_factors_approved(auth.uid())
+          and kova_private.session_factor_approved() $$;
 revoke all on function public.admin_tiles_ok() from public, anon, authenticated;
 grant execute on function public.admin_tiles_ok() to authenticated, service_role;
 

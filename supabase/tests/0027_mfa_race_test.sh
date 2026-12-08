@@ -7,6 +7,11 @@ editor='00000000-0000-0000-0000-00000000f0d2'
 session='00000000-0000-0000-0000-00000000f0d3'
 owner_factor='00000000-0000-0000-0000-00000000f0d4'
 editor_factor='00000000-0000-0000-0000-00000000f0d5'
+# Remove the test's admins afterwards, so the suite can run again on the same database (the full-iOS legs).
+cleanup() { q "delete from kova_private.admin_mfa_approvals where user_id in ('$owner', '$editor');
+               delete from public.admin_users where user_id in ('$owner', '$editor');
+               delete from auth.users where id in ('$owner', '$editor');" >/dev/null 2>&1 || true; }
+trap cleanup EXIT
 q "insert into auth.users (id, email) values ('$owner', 'mfa-owner@kova.test'), ('$editor', 'mfa-editor@kova.test');
    insert into public.admin_users (user_id, role) values ('$owner', 'owner'), ('$editor', 'editor');
    insert into auth.mfa_factors (id, user_id, status) values ('$owner_factor', '$owner', 'verified'), ('$editor_factor', '$editor', 'verified');

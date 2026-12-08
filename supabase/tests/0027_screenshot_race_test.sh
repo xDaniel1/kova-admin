@@ -5,6 +5,10 @@ set -euo pipefail
 q() { psql -X -q -t -A -v ON_ERROR_STOP=1 -c "$1"; }
 first='00000000-0000-4000-8000-00000000f0c1.jpg'
 second='00000000-0000-4000-8000-00000000f0c2.jpg'
+# Leave the quota as it was found (empty), so the suite can run again on the same database afterwards.
+cleanup() { q "truncate kova_private.screenshot_uploads;" >/dev/null
+            q "delete from storage.objects where bucket_id = 'feedback-screenshots' and name in ('$first', '$second');" >/dev/null 2>&1 || true; }
+trap cleanup EXIT
 q "insert into storage.buckets (id, name) values ('feedback-screenshots', 'feedback-screenshots') on conflict do nothing;
    truncate kova_private.screenshot_uploads;
    insert into kova_private.screenshot_uploads (object_id, uploaded_at, owner_id)

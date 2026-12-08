@@ -51,3 +51,7 @@ as $$ begin delete from public.feedback f where f.user_id = target; end $$;
 -- A feedback delete the 0004 audit trigger logged with a preview of the message (0027 removes the preview).
 insert into public.admin_audit_log (actor, action, target_type, target_id, details)
 values ('00000000-0000-0000-0000-0000000000d1', 'feedback_deleted', 'feedback', 'dddddddd-0000-0000-0000-0000000000f1', '{"kind": "bug", "preview": "pre-0027 private feedback text"}');
+-- An inherited FOR ALL policy on feedback (polcmd '*'). It governs inserts too, and permissive policies are
+-- OR'ed, so left in place it would let a report through without 0027's screenshot-ownership check. 0027 drops
+-- every inherited insert-capable policy, this one included.
+create policy "Legacy feedback access" on public.feedback for all to anon, authenticated using (true) with check (true);
