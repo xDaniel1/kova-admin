@@ -76,7 +76,7 @@ export async function auditList(el, type, id, ctx) {
   el.innerHTML = rows.length ? html`<ul class="timeline">${rows.map(r => html`<li class="ev">${actionIcon(r.action)}<span class="what"><strong>${actionText(r.action)}</strong> <span class="muted">by ${label(r.actor)?.email || 'an admin'}</span>${detailText(r.details)}</span><span class="when" title="${fmtDate(r.at)}">${rel(r.at)}</span></li>`)}</ul>`.s : empty('No admin actions recorded for this record.').s;
 }
 export const actionKind = a => ['signup', 'signin', 'report', 'feedback'].includes(a) ? a : a?.startsWith('note') ? 'note' : a?.startsWith('tag') ? 'tag' : a?.startsWith('user') ? 'user' : a?.startsWith('admin') ? 'admins' : a?.startsWith('venue') ? 'venues' : a?.startsWith('feed') ? 'feeds' : a?.startsWith('message') ? 'message' : a?.startsWith('config') ? 'controls' : a?.startsWith('report') ? 'report' : 'dot';
-export const actionIcon = a => { const k = actionKind(a); return html`<span class="ico tone-${k}">${raw(icon(k))}</span>`; };
+export const actionIcon = a => { const k = actionKind(a); return html`<span class="ico tone-${k}">${icon(k)}</span>`; };
 export const actionText = a => ({
   signup: 'Signed up', signin: 'Signed in', report: 'Reported', feedback: 'Sent feedback',
   note_added: 'Note added', note_edited: 'Note edited', note_deleted: 'Note deleted', tag_added: 'Tag added', tag_removed: 'Tag removed',

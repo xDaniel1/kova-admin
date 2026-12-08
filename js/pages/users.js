@@ -1,7 +1,7 @@
 // The user directory and per-user profile pages. Account actions call the admin_* functions,
 // which refuse to act on the signed-in admin's own account.
 'use strict';
-import { html, raw, qs, qsa, fmtDate, fmtNum, rel, href, badge, table, initials, mapsLink, kindLabel, statusTone, copy, upgradeCard, empty, downloadCSV } from '../util.js';
+import { html, raw, qs, qsa, fmtDate, fmtNum, rel, href, badge, table, initials, mapsLink, kindLabel, statusTone, copy, upgradeCard, empty, downloadCSV, safeImageURL } from '../util.js';
 import { platformUsersCard } from '../platform-users.js';
 import * as api from '../api.js';
 import { annotations, auditList } from '../records.js';
@@ -39,8 +39,8 @@ export default async function users(ctx) {
       html`${userLabel(u)}<br><span class="mono muted">${u.user_id.slice(0, 8)}</span>`, u.provider || '—', html`<span title="${fmtDate(u.created_at)}">${rel(u.created_at)}</span>`,
       html`<span title="${fmtDate(u.last_sign_in_at)}">${u.last_sign_in_at ? rel(u.last_sign_in_at) : 'Never'}</span>`, fmtNum(u.reports_count), u.feedback_count != null ? fmtNum(u.feedback_count) : '—',
       u.has_sync ? html`<span title="${fmtDate(u.sync_updated_at)}">${u.favorites_count != null ? `${u.favorites_count} fav · ${u.recents_count} recent` : 'Saved'}</span>` : html`<span class="muted">None</span>`, flags(u),
-    ]), { clickable: true, rowAttr: i => `data-user="${rows[i].user_id}"`, emptyText: 'No users match.' }).s;
-    qsa('tr[data-user]', list).forEach(tr => tr.onclick = e => { if (e.target.closest('a')) return; location.hash = '/users/' + tr.dataset.user; });
+    ]), { clickable: true, rowId: i => rows[i].user_id, emptyText: 'No users match.' }).s;
+    qsa('tr[data-id]', list).forEach(tr => tr.onclick = e => { if (e.target.closest('a')) return; location.hash = '/users/' + encodeURIComponent(tr.dataset.id); });
     more.hidden = page.length < api.PAGE; more.disabled = false;
     status.textContent = `${rows.length} shown`;
   }
@@ -56,21 +56,21 @@ export async function userProfile(ctx) {
   if (!u) { ctx.el.innerHTML = '<section class="card"><h2>User not found</h2><p class="muted">This account may have been deleted. <a href="#/users">Back to users</a>.</p></section>'; return; }
   ctx.title(u.display_name || u.email || 'User');
   const self = u.user_id === ctx.user.id, banned = isBanned(u);
-  const tabs = [['overview', 'Overview'], ['places', 'Saved places'], ['reports', `Reports (${fmtNum(u.reports_count)})`], ['feedback', `Feedback (${fmtNum(u.feedback_count)})`], ['notes', 'Notes & tags'], ['history', 'Admin history']];
-  const tab = ctx.query.tab || 'overview';
+  const tabs = [['overview', 'Overview'], ...(u.pii === false ? [] : [['places', 'Saved places']]), ['reports', `Reports (${fmtNum(u.reports_count)})`], ['feedback', `Feedback (${fmtNum(u.feedback_count)})`], ['notes', 'Notes & tags'], ['history', 'Admin history']];
+  const tab = tabs.some(([k]) => k === ctx.query.tab) ? ctx.query.tab : 'overview';
   ctx.el.innerHTML = html`
     <p class="breadcrumb"><a href="#/users">Users</a> / ${u.email || u.user_id}</p>
     <section class="card">
       <div class="profile-head">
-        <div class="avatar">${u.avatar_url ? html`<img src="${u.avatar_url}" alt="" referrerpolicy="no-referrer">` : initials(u.display_name, u.email)}</div>
+        <div class="avatar">${safeImageURL(u.avatar_url) ? html`<img src="${safeImageURL(u.avatar_url)}" alt="" referrerpolicy="no-referrer">` : initials(u.display_name, u.email)}</div>
         <div class="who"><h2>${u.display_name || u.email || 'No email'}</h2><p class="muted" style="margin:0">${u.display_name ? u.email + ' · ' : ''}<span class="mono">${u.user_id}</span> <button type="button" class="sm ghost" data-copy="${u.user_id}">Copy ID</button></p>
           <div class="chips" style="margin-top:6px">${u.is_admin ? badge('Admin', 'accent') : ''}${banned ? badge('Disabled until ' + fmtDate(u.banned_until), 'danger') : badge('Active', 'ok')}${self ? badge('This is you') : ''}${u.email_confirmed_at ? '' : badge('Email unconfirmed', 'tone-seen')}</div></div>
         <div class="actions row">
           ${banned ? html`<button type="button" data-act="enable" ${raw(self ? 'disabled' : '')}>Enable account</button>` : html`<button type="button" data-act="disable" ${raw(self ? 'disabled' : '')}>Disable account</button>`}
-          ${u.is_admin ? html`<button type="button" data-act="revoke" ${raw(self ? 'disabled' : '')}>Revoke admin</button>` : html`<button type="button" data-act="grant">Make admin</button>`}
+          ${u.is_admin ? html`<button type="button" class="owner-only" data-act="revoke" ${raw(self ? 'disabled' : '')}>Revoke admin</button>` : html`<button type="button" class="owner-only" data-act="grant">Make admin</button>`}
           <a class="btn" href="${href('/messages', { to: u.user_id })}">Send message</a>
-          <button type="button" data-act="signout" ${raw(self ? 'disabled' : '')} title="Revoke every session on every device">Sign out everywhere</button>
-          <button type="button" class="danger" data-act="delete" ${raw(self ? 'disabled' : '')}>Delete account</button>
+          <button type="button" class="owner-only" data-act="signout" ${raw(self ? 'disabled' : '')} title="Revoke every session on every device (owners only)">Sign out everywhere</button>
+          <button type="button" class="danger owner-only" data-act="delete" ${raw(self ? 'disabled' : '')}>Delete account</button>
         </div>
       </div>
       <div class="tiles" style="margin-top:16px">
@@ -111,7 +111,7 @@ export async function userProfile(ctx) {
         panel.innerHTML = table(['Kind', 'When', 'Location', ''], rows.map(r => [r.kind, fmtDate(r.created_at), mapsLink(r.latitude, r.longitude), html`<a href="${href('/reports/' + r.id)}">Open</a>`]), { emptyText: 'No traffic reports from this user.' }).s;
       } else if (which === 'feedback') {
         const rows = await api.userFeedback(id); if (!ctx.alive()) return;
-        panel.innerHTML = rows.length ? rows.map(r => html`<a class="feedback-item" href="${href('/feedback/' + r.id)}"><div class="top">${badge(kindLabel[r.kind] || r.kind)}${badge(r.status, statusTone[r.status])}<span>${fmtDate(r.created_at)}</span></div><p class="text">${r.message}</p></a>`).join('') : empty('No feedback from this user.').s;
+        panel.innerHTML = rows.length ? html`${rows.map(r => html`<a class="feedback-item" href="${href('/feedback/' + r.id)}"><div class="top">${badge(kindLabel[r.kind] || r.kind)}${badge(r.status, statusTone[r.status])}<span>${fmtDate(r.created_at)}</span></div><p class="text">${r.message}</p></a>`)}` : empty('No feedback from this user.').s;
       } else if (which === 'notes') {
         await annotations(panel, 'user', id, ctx);
       } else if (which === 'history') {
@@ -131,7 +131,7 @@ export async function userProfile(ctx) {
         await api.setBanned(id, until); ctx.notice('Account disabled.');
       } else if (kind === 'enable') { await api.setBanned(id, null); ctx.notice('Account enabled.'); }
       else if (kind === 'signout') { if (!confirm(`Sign ${who} out on every device? They will need to sign in again.`)) return; const n = await api.signOutUser(id); ctx.notice(`${n} session${n === 1 ? '' : 's'} revoked.`); }
-      else if (kind === 'grant') { if (!confirm(`Give ${who} full admin access to Tower?`)) return; await api.grantAdmin(id); ctx.notice('Admin access granted.'); }
+      else if (kind === 'grant') { if (!confirm(`Give ${who} read-only (viewer) access to Tower? Change the role on the Admins page.`)) return; await api.grantAdmin(id, 'viewer'); ctx.notice('Viewer access granted.'); }
       else if (kind === 'revoke') { if (!confirm(`Remove admin access from ${who}?`)) return; await api.revokeAdmin(id); ctx.notice('Admin access revoked.'); }
       else if (kind === 'delete') {
         const typed = prompt(`Permanently delete ${who}?\n\nThis removes the account, its sync snapshot and its traffic reports. Feedback they sent is kept anonymously. This cannot be undone.\n\nType the email address (or user ID if there is no email) to confirm:`);
@@ -151,5 +151,5 @@ async function legacyProfile(ctx, id) {
   const rows = await api.users({ offset: 0 }); const u = rows.find(r => r.user_id === id);
   if (!ctx.alive()) return;
   ctx.el.innerHTML = html`<p class="breadcrumb"><a href="#/users">Users</a> / ${u?.email || id}</p>
-    <section class="card"><h2>${u?.email || 'User'}</h2><dl class="kv"><dt>ID</dt><dd class="mono">${id}</dd>${u ? html`<dt>Provider</dt><dd>${u.provider || '—'}</dd><dt>Joined</dt><dd>${fmtDate(u.created_at)}</dd><dt>Last sign-in</dt><dd>${fmtDate(u.last_sign_in_at)}</dd><dt>Reports</dt><dd>${fmtNum(u.reports_count)}</dd>` : ''}</dl></section>${raw(upgradeCard())}`.s;
+    <section class="card"><h2>${u?.email || 'User'}</h2><dl class="kv"><dt>ID</dt><dd class="mono">${id}</dd>${u ? html`<dt>Provider</dt><dd>${u.provider || '—'}</dd><dt>Joined</dt><dd>${fmtDate(u.created_at)}</dd><dt>Last sign-in</dt><dd>${fmtDate(u.last_sign_in_at)}</dd><dt>Reports</dt><dd>${fmtNum(u.reports_count)}</dd>` : ''}</dl></section>${upgradeCard()}`.s;
 }

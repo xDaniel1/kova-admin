@@ -1,0 +1,30 @@
+-- Rows that exist before 0027 and that the migration must clean up or keep. Checked in 0027_security_test.sql.
+insert into auth.users (id, email, created_at) values
+    ('00000000-0000-0000-0000-0000000000d1', 'legacy-admin@kova.test', now() - interval '90 days'),
+    ('00000000-0000-0000-0000-0000000000d2', 'former-admin@kova.test', now() - interval '90 days');
+insert into public.admin_users (user_id, role) values ('00000000-0000-0000-0000-0000000000d1', 'owner');
+-- An audit row with a deleted account's full e-mail (0005's admin_delete_user wrote these).
+insert into public.admin_audit_log (actor, action, target_type, target_id, details)
+values ('00000000-0000-0000-0000-0000000000d1', 'user_deleted', 'user', '00000000-0000-0000-0000-0000000000e9', '{"email": "gone.user@example.org"}');
+-- Push devices: one fine, one on an unknown host, one whose owner is no longer an admin.
+insert into public.push_subscriptions (user_id, endpoint, p256dh, auth) values
+    ('00000000-0000-0000-0000-0000000000d1', 'https://fcm.googleapis.com/fcm/send/legacy-ok', 'k', 'a'),
+    ('00000000-0000-0000-0000-0000000000d1', 'https://push.example.net/legacy-bad-host', 'k', 'a'),
+    ('00000000-0000-0000-0000-0000000000d2', 'https://fcm.googleapis.com/fcm/send/legacy-orphan', 'k', 'a');
+-- A feedback row whose screenshot does not follow the '<id>.jpg' rule (kept: the check is NOT VALID).
+insert into public.feedback (id, kind, message, screenshot_path)
+values ('dddddddd-0000-0000-0000-000000000001', 'bug', 'legacy', 'Legacy-Name.JPG');
+-- A SECURITY DEFINER function written without a search_path (0027 must pin one).
+create or replace function public.legacy_definer_probe() returns integer language sql security definer as $$ select 1 $$;
+-- An admin_* function added live that never checks the caller's role (0027 must not grant it to authenticated).
+create or replace function public.admin_ungated_probe() returns integer language sql security definer as $$ select 1 $$;
+-- One whose only role check is in a comment, and an extra overload of a reviewed name: neither is granted.
+create or replace function public.admin_comment_probe() returns integer language plpgsql security definer as $$
+begin
+    -- if not public.is_admin() then raise exception 'Not an admin'; end if;
+    return 1;
+end $$;
+create or replace function public.admin_list(extra integer) returns integer language sql security definer as $$ select extra $$;
+-- A report filed with a clock far in the future (the old trigger trusted the client's time).
+insert into kova_private.traffic_reports (id, user_id, kind, latitude, longitude, created_at)
+values ('dddddddd-0000-0000-0000-00000000f001', '00000000-0000-0000-0000-0000000000d2', 'Hazard', 40.7, -74.0, now() + interval '30 days');

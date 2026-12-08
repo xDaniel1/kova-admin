@@ -1,10 +1,21 @@
 -- Schedules the tower-digest Edge Function every day at 13:00 UTC (8 or 9 AM New York).
--- Requires pg_cron and pg_net, the function deployed with "Verify JWT" off, and its DIGEST_SECRET also
--- stored in kova_private.settings (key 'digest_secret'), so the secret is never written into cron.job:
---   insert into kova_private.settings (key, value) values ('digest_secret', '<DIGEST_SECRET>')
---   on conflict (key) do update set value = excluded.value;
--- After switching from the old schedule (secret inline in the command): rotate DIGEST_SECRET and run
---   delete from cron.job_run_details where command like '%x-digest-secret%';
+-- Requires pg_cron, pg_net and Vault (Database -> Extensions), migration 0027 (kova_private.run_digest),
+-- and the function deployed with DIGEST_SECRET set.
+--
+-- The secret lives in Vault, not in the job: cron.job and cron.job_run_details are readable by anyone with
+-- SQL access and keep every command they ran. Store it once (same value as the function's DIGEST_SECRET),
+-- typing the value in the SQL editor rather than saving it in a file:
+--   select vault.create_secret('<DIGEST_SECRET>', 'digest_secret');
+-- To rotate: set the new DIGEST_SECRET on the function, then
+--   select vault.update_secret((select id from vault.secrets where name = 'digest_secret'), '<new secret>');
+--
+-- Run history (Admins -> Daily digest -> Recent sends): kova_private.digest_runs, the settle job and
+-- admin_digest_runs below come from the feature branch, where the job was kova_private.run_tower_digest()
+-- with the secret in kova_private.settings ('digest_secret'). 0027's run_digest() replaces that job and
+-- does not record runs yet, so Recent sends shows only runs from before 0027 until a follow-up wires it in.
+-- After 0027, remove the old copy of the secret:
+--   delete from kova_private.settings where key = 'digest_secret';
+--   drop function if exists kova_private.run_tower_digest();
 -- Rerunnable.
 create extension if not exists pg_cron;
 create extension if not exists pg_net;
@@ -88,26 +99,11 @@ do $$ begin
     end if;
 end $$;
 
-create or replace function kova_private.run_tower_digest()
-returns void language plpgsql security definer set search_path = ''
-as $$
-declare s text; u text; rid bigint;
-begin
-    select value into s from kova_private.settings where key = 'digest_secret';
-    select coalesce((select value from kova_private.settings where key = 'digest_url'),
-                    'https://fbumdslhguoytlhlrkyr.supabase.co/functions/v1/tower-digest') into u;
-    if coalesce(trim(s), '') = '' then
-        insert into kova_private.digest_runs (outcome, detail, settled_at) values ('not_sent', 'digest_secret is not set in kova_private.settings', now());
-        return;
-    end if;
-    select net.http_post(url := u, body := '{}'::jsonb, timeout_milliseconds := 20000,
-        headers := jsonb_build_object('Content-Type', 'application/json', 'x-digest-secret', s)) into rid;
-    insert into kova_private.digest_runs (request_id) values (rid);
-end $$;
-revoke all on function kova_private.run_tower_digest() from public, anon, authenticated;
 
 select cron.unschedule('tower-digest') where exists (select 1 from cron.job where jobname = 'tower-digest');
-select cron.schedule('tower-digest', '0 13 * * *', 'select kova_private.run_tower_digest()');
+select cron.schedule('tower-digest', '0 13 * * *', 'select kova_private.run_digest()');
+-- Old runs from before 0027 carried the secret in their command text:
+delete from cron.job_run_details where command like '%x-digest-secret%';
 select cron.unschedule('tower-digest-settle') where exists (select 1 from cron.job where jobname = 'tower-digest-settle');
 select cron.schedule('tower-digest-settle', '*/10 * * * *', 'select kova_private.settle_digest_runs()');
 

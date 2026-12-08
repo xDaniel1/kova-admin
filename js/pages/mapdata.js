@@ -4,7 +4,7 @@
 import { html, raw, qsa, fmtNum, fmtDate, rel, href, table, badge, upgradeCard, barChart, mapsLink } from '../util.js';
 import * as api from '../api.js';
 
-const tile = (v, l, sub, to) => html`<${raw(to ? 'a' : 'div')} class="tile" ${raw(to ? `href="${to}"` : '')}><strong>${v}</strong><span>${l}</span>${sub ? html`<em class="delta muted" style="color:var(--muted)">${sub}</em>` : ''}</${raw(to ? 'a' : 'div')}>`;
+const tile = (v, l, sub, to) => html`<${raw(to ? 'a' : 'div')} class="tile" ${to ? html`href="${to}"` : ''}><strong>${v}</strong><span>${l}</span>${sub ? html`<em class="delta muted" style="color:var(--muted)">${sub}</em>` : ''}</${raw(to ? 'a' : 'div')}>`;
 const regionSwitch = (dataset, r) => html`<button type="button" class="sm ${r.enabled ? 'ghost' : 'danger'}" data-region="${dataset}|${r.region}" data-enabled="${r.enabled ? '1' : ''}">${r.enabled ? 'Turn off' : 'Turn on'}</button>`;
 const state = on => on ? badge('Serving', 'ok') : badge('Off · hidden from apps', 'danger');
 

@@ -279,3 +279,7 @@ tbody tr{transition:background .1s}tbody tr:hover td{background:color-mix(in srg
 :root:not([data-theme=dark]) .badge.tone-new{color:#1d4fae}
 :root:not([data-theme=dark]) .badge.tone-seen{color:#7a5100}
 @media (prefers-color-scheme:dark){:root:not([data-theme=light]) .badge.tone-new{color:var(--accent)}:root:not([data-theme=light]) .badge.tone-seen{color:var(--warn)}}
+/* Security (0027): editor decisions on flagged reports; owner-only actions (signing users out, admin access, deleting accounts, the MFA rule). */
+body.role-viewer main [data-resolve]{pointer-events:none;opacity:.4}
+body:not(.role-owner) .owner-only{display:none!important}
+.mfa-qr{display:block;width:180px;height:180px;margin:8px 0;background:#fff;border-radius:10px;padding:8px}

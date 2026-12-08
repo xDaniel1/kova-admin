@@ -12,7 +12,7 @@ const inflight = new Set();
 let onClearSettled = null;
 let clearRev = 0;            // bumped whenever a Clear settles; a first read that overlaps one is repeated
 const settled = outcome => { clearRev++; onClearSettled?.(outcome); };
-const NEEDS_UPGRADE = html`<section class="card setup"><h2>Database update needed</h2><p>The Errors page needs <code>supabase/migrations/0022_error_filters.sql</code> (and <code>0023_clear_window.sql</code> for Clear).</p></section>`.s;
+const NEEDS_UPGRADE = html`<section class="card setup"><h2>Database update needed</h2><p>The Errors page needs <code>supabase/migrations/0022_error_filters.sql</code> (and <code>0023_clear_window.sql</code> for Clear).</p></section>`;
 
 export default async function errors(ctx) {
   const days = +ctx.query.days || 7;
@@ -20,7 +20,7 @@ export default async function errors(ctx) {
   if (typeof ctx.query.app === 'string' && !ctx.query.app.trim()) ctx.query.app = undefined; // non-blank values stay verbatim
   const canWrite = state.role !== 'viewer';
   let d;
-  try { let rev; do { rev = clearRev; d = await api.clientErrors(days, ctx.query.app || null, ctx.query.q || null); } while (rev !== clearRev && ctx.alive()); } catch (e) { if (!ctx.alive()) return; if (e.needsUpgrade) { ctx.el.innerHTML = NEEDS_UPGRADE; return; } throw e; }
+  try { let rev; do { rev = clearRev; d = await api.clientErrors(days, ctx.query.app || null, ctx.query.q || null); } while (rev !== clearRev && ctx.alive()); } catch (e) { if (!ctx.alive()) return; if (e.needsUpgrade) { ctx.el.innerHTML = NEEDS_UPGRADE.s; return; } throw e; }
   if (!ctx.alive()) return;
   ctx.el.innerHTML = html`
     <section class="card"><div class="card-head"><h2 data-total></h2>
@@ -85,7 +85,7 @@ export default async function errors(ctx) {
   const refetch = async gen => { const snap = { app: ctx.query.app || null, q: ctx.query.q || null };
     try { const r = await api.clientErrors(days, snap.app, snap.q); if (!ctx.alive() || gen !== seq) return; renderedGen = gen; render(r, snap);
       try { history.replaceState(null, '', '#/errors?' + new URLSearchParams({ days, ...(snap.q ? { q: snap.q } : {}), ...(snap.app ? { app: snap.app } : {}) })); } catch {} }
-    catch (e) { if (!ctx.alive() || gen !== seq) return; if (e.needsUpgrade) { ctx.el.innerHTML = NEEDS_UPGRADE; return; }
+    catch (e) { if (!ctx.alive() || gen !== seq) return; if (e.needsUpgrade) { ctx.el.innerHTML = NEEDS_UPGRADE.s; return; }
       // Keep the old list visible but inert, and offer to retry the read.
       qs('[data-retry-row]', list)?.remove();
       list.insertAdjacentHTML('afterbegin', html`<p class="alert alert-warn" data-retry-row style="margin:0 0 10px">Couldn't refresh: ${e.message || e} <button type="button" class="sm" data-retry>Retry</button></p>`.s);

@@ -2,10 +2,14 @@
   "name": "kova-tower",
   "private": true,
   "type": "module",
+  "description": "Kova Tower admin console. No build step; this file only lists the test tools.",
   "scripts": {
-    "test": "node tests/util.test.mjs && node tests/errors.test.mjs && node tests/controls.test.mjs && node tests/live-status.test.mjs && node tests/mapdata.test.mjs"
+    "lint": "node scripts/lint-html.mjs",
+    "test": "node scripts/lint-html.mjs && node tests/security.test.mjs && node tests/util.test.mjs && node tests/errors.test.mjs && node tests/controls.test.mjs && node tests/live-status.test.mjs && node tests/mapdata.test.mjs && node tests/pages-smoke.test.mjs && node tests/smoke-guard.test.mjs && node tests/mfa-flow.test.mjs && node scripts/test-edge-helpers.mjs",
+    "test:db": "bash supabase/tests/run.sh"
   },
   "devDependencies": {
-    "jsdom": "^25.0.1"
-  }
+    "jsdom": "25.0.1"
+  },
+  "engines": { "node": ">=22.15" }
 }
