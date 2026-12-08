@@ -24,9 +24,11 @@ to undo it.
 4. **Set the digest URL on production** (0027 has no default, so a staging project can never post its
    secret to production's function). In production's SQL editor, before applying:
    `insert into kova_private.settings (key, value) values ('digest_url', 'https://fbumdslhguoytlhlrkyr.supabase.co/functions/v1/tower-digest') on conflict (key) do update set value = excluded.value;`
-   Without it 0027 applies but does not schedule the digest, warns, and Recent sends shows "no digest URL".
+   Without it 0027 applies but unschedules any existing `tower-digest` job (whatever it runs: an inherited
+   command may carry production's URL and the secret), warns, and Recent sends shows why.
 5. Apply 0027 in the SQL editor as `postgres`. Read its WARNINGs: a digest secret that was not moved, or
-   that differs from Vault's, keeps the old digest job until resolved (see "11. Digest cron").
+   that differs from Vault's, keeps the old digest job only if it posts to `digest_url`; otherwise the job is
+   unscheduled until resolved (see "11. Digest cron").
 6. Deploy the `tower-push` and `tower-digest` Edge Functions from this branch.
 7. **Choose the IP header** the same day (owner step 3): until then, signed-out apps share their global
    ceilings with every other signed-out caller, so one script can use them up for all signed-out users.
@@ -245,7 +247,8 @@ refusals happen before any request.
 1. Point the digest at the **staging** function first, in the staging project's SQL editor:
    `insert into kova_private.settings (key, value) values ('digest_url', 'https://<staging ref>.supabase.co/functions/v1/tower-digest') on conflict (key) do update set value = excluded.value;`
    Never copy production's URL here: 0027 has no default and posts only to this setting. `checks.sql`
-   fails unless it names a `*.supabase.co` tower-digest function that is not production's.
+   fails unless it is exactly this project's tower-digest function (`staging_ref`, step 7), not production's.
+   0027 unschedules an inherited `tower-digest` job that posts anywhere else (see "11. Digest cron").
    Apply 0027. Confirm the migration role could replace the Storage policies and create the object trigger
    (`select tgname from pg_trigger where tgrelid = 'storage.objects'::regclass;` lists `kova_screenshot_upload`).
 2. Upload a screenshot signed in (iOS) and file the feedback: the row keeps `screenshot_path`. Run the owner
@@ -259,9 +262,10 @@ refusals happen before any request.
    using a `USER_JWT` account that uploaded nothing in the past hour and an owner who sent no test push in the
    past hour (wait an hour between runs, or use fresh accounts). It requires exactly 10 stored uploads and
    then Storage's refusal carrying `Screenshot upload limit reached` (any other refusal fails and prints its
-   body), five test pushes then a 429. It prints two lines starting `for checks.sql:`; paste them over the
-   `smoke_uploader` and `smoke_objects` placeholder lines at the top of `supabase/staging/checks.sql`, then run
-   it. It checks ten distinct names, those exact objects (stored, uploader, quota row), and that the account's
+   body), five test pushes then a 429. It prints three lines starting `for checks.sql:`; paste them over the
+   `smoke_uploader`, `smoke_objects` and `staging_ref` placeholder lines at the top of
+   `supabase/staging/checks.sql`, then run it. Its digest check requires `digest_url` to be exactly
+   `https://<staging_ref>.supabase.co/functions/v1/tower-digest` for this project's ref (not production's). It checks ten distinct names, those exact objects (stored, uploader, quota row), and that the account's
    quota rows in the last hour are exactly those object ids, both ways. Every check must pass.
 8. Run the rollback, check the apps and Tower still work, then apply 0027 again.
 
@@ -469,6 +473,16 @@ user_agent, user_id)`.
   only) for the delete-account function to remove through the Storage API. Before 0027 Tower's
   `admin_delete_user` deleted only the `auth.users` row, so the feedback stayed with `user_id` set to null.
   The table and function match the iOS repo's `supabase/schema.sql`; 0027 creates them only when missing.
+- Both 0027 deletion paths lock the account row (`select … from auth.users … for update`) before sweeping its
+  feedback. A feedback insert for that account (its foreign-key check takes a key-share lock on the row)
+  waits for the deletion and then fails, so nothing filed between the sweep and the account delete survives
+  with `user_id` nulled (`0027_feedback_delete_race_test.sh`). The iOS `delete_account_queuing_revocation`
+  should take the same lock; that function lives in the iOS repo.
+- Where the iOS delete-account function is installed, Tower's `admin_delete_user` refuses Sign in with Apple
+  accounts (42501, "delete it from the app"). Revoking Kova's Apple grant needs the refresh token that only
+  the app's sign-in supplies (`pending_apple_revocations.refresh_token` is not null), so Tower cannot queue a
+  revocation; the person deletes the account in the app (Settings → Delete account). Without that function
+  installed there is no revocation path to bypass and Tower deletes as before.
 - The digest e-mails aggregate counts to each opted-in admin separately. The job resolves the
   recipient's current confirmed email and checks their eligibility immediately before dispatch.
   Feedback text, contact details and individual sign-ups remain in Tower.
@@ -647,13 +661,23 @@ The Tower feature branch's schedule kept the secret in `kova_private.settings` (
 - If the copy cannot run (Vault missing, `create_secret` failing, or the value not reading back), the
   plaintext row and `run_tower_digest()` stay, the migration raises a WARNING naming the reason, and
   Recent sends shows a "Not sent" entry saying the secret is still in plaintext.
-- `kova_private.schedule_digest()` never points the `tower-digest` job at the Vault-only `run_digest()`
-  while a plaintext `digest_secret` exists: the old job keeps running, so the plaintext secret never sits
-  beside the Vault-only runner. Fix Vault and re-run 0027 to finish the move.
+- `kova_private.schedule_digest()` always inspects an existing `tower-digest` job before anything else.
+  It is unscheduled, with a WARNING and a "Not sent" entry on Recent sends naming the reason, when:
+  - `digest_url` is not set, whatever the job runs (an inherited inline command often carries production's
+    URL and the secret, and the feature branch's `run_tower_digest()` fell back to production's URL);
+  - a plaintext `digest_secret` remains and the job is the Vault-only `run_digest()` (never beside it);
+  - a plaintext `digest_secret` remains and the job does not post to this environment's `digest_url`.
+    `kova_private.legacy_digest_url(command)` reads where it posts: an https URL written in the command, or,
+    for `run_tower_digest()`, `digest_url` when that function reads the setting (else a URL in its source).
+    When it cannot tell, the job counts as posting elsewhere.
+  A legacy job is kept only while the plaintext secret remains and it posts to `digest_url`; with no
+  plaintext left (and `digest_url` set) any other command is replaced by `run_digest()`. With a plaintext
+  secret and no job, nothing is scheduled (recorded). Fix Vault and re-run 0027 to finish the move.
 - **No default URL.** `run_digest()` posts only to `kova_private.settings` `digest_url` (https;
   `kova_private.digest_url()`), with no fallback to production's function, so a staging project's cron
   cannot send its secret to production. Without it, `run_digest()` sends nothing and records "Not sent · no
-  digest URL", and `schedule_digest()` does not schedule the job (it warns and records the same). Set it
+  digest URL", and `schedule_digest()` unschedules any `tower-digest` job and schedules none (it warns and
+  records the same). Set it
   before 0027 on every environment (Order of deployment step 4; staging rehearsal step 1).
 
 Run history for Tower's Admins page (Daily digest → Recent sends), folded in from the feature branch:
@@ -864,7 +888,7 @@ its own clock.
 3. Applies every migration in `supabase/migrations` before 0027 (0003–0026b) in C-locale file-name
    order, so 0026 runs before 0026b. Nothing is read from other branches.
 4. Seeds pre-0027 data, then applies 0027 twice (rerunnable).
-5. Runs `0027_security_test.sql`, 386 assertions made as anon, drivers, viewer, editor, owner and
+5. Runs `0027_security_test.sql`, 417 assertions made as anon, drivers, viewer, editor, owner and
    the service role.
 6. Applies the rollback and runs `0027_rollback_test.sql` (17 checks, including the effective function privileges and Moderation for editors only).
 7. Recreates the approvals table as an earlier 0027 revision left it, with two-factor required and stale
@@ -875,13 +899,13 @@ its own clock.
    leaves the column absent; performs break-glass A with the runbook's own SQL (insert and on-conflict paths),
    checks that 0027 then applies with two-factor still required and the waiting editor named; empties the
    approvals with two-factor required (a revision before approvals), checks that applying stops, performs
-   break-glass B and checks that 0027 applies and leaves two-factor off; and runs the 386 assertions again. It also runs `supabase/staging/checks.sql` once to make
+   break-glass B and checks that 0027 applies and leaves two-factor off; and runs the 417 assertions again. It also runs `supabase/staging/checks.sql` once to make
    sure it parses (its results only mean something on staging).
 8. Runs six concurrency tests (eight checks) in separate sessions: two owners leaving at once
    (`0027_owner_race_test.sh`); a report hidden while its author's delete waits, and a decision racing the
    author's account deletion (`0027_report_race_test.sh`); two uploads for the last screenshot slot
    (`0027_screenshot_race_test.sh`); three flags at once, and a flag waiting for the report's row lock
-   (`0027_flag_race_test.sh`); coverage racing an install's binding (`0027_coverage_race_test.sh`); an MFA approval racing revocation (`0027_mfa_race_test.sh`).
+   (`0027_flag_race_test.sh`); coverage racing an install's binding (`0027_coverage_race_test.sh`); an MFA approval racing revocation (`0027_mfa_race_test.sh`); feedback filed while its account is deleted, on both deletion paths (`0027_feedback_delete_race_test.sh`).
 
 `KEEP=1` leaves the cluster running for inspection.
 

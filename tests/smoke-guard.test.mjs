@@ -102,7 +102,8 @@ for (const [label, stub] of [['no marker row', { STUB_CODE: '200', STUB_BODY: '[
   const uploaded = r.calls.filter(c => c.includes('/storage/v1/object/')).map(c => /(5a0e5a0e-[0-9a-f-]+\.jpg)/.exec(c)[1]);
   assert.deepEqual(names, uploaded.slice(0, 10), 'the printed names are the ten stored objects, in order');
   assert.match(r.out, /with smoke_uploader\(id\) as \(values \('00000000-0000-0000-0000-0000000000aa'::uuid\)\),/);
-  console.log('ok - ten stored uploads then the quota error pass, and exactly those object names are printed for checks.sql'); n++;
+  assert.ok(r.out.includes(`for checks.sql: staging_ref(ref) as (values ('${STAGING}')),`), 'the staging project ref is printed for checks.sql');
+  console.log('ok - ten stored uploads then the quota error pass, and exactly those object names and the project ref are printed for checks.sql'); n++;
 }
 // A quota refusal from the first upload (account already used this hour) fails, with a hint.
 {

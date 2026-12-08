@@ -16,8 +16,10 @@
 -- A run with no secret in Vault is recorded as "Not sent" on Recent sends. Rerunnable.
 create extension if not exists pg_cron;
 create extension if not exists pg_net;
--- Schedules both jobs (and clears old runs that carried the secret). It refuses, with a WARNING, while a
--- plaintext digest_secret is still in kova_private.settings or while digest_url is not set:
+-- Schedules both jobs (and clears old runs that carried the secret). It first inspects any existing
+-- tower-digest job and unschedules it, with a WARNING and a "Not sent" entry, when digest_url is not set,
+-- or, while a plaintext digest_secret remains, when the job does not post to digest_url. It schedules the
+-- Vault-only runner only once the plaintext secret is gone and digest_url is set:
 --   insert into kova_private.settings (key, value) values ('digest_url', 'https://<this project ref>.supabase.co/functions/v1/tower-digest')
 --   on conflict (key) do update set value = excluded.value;
 select kova_private.schedule_digest();

@@ -1397,6 +1397,16 @@ as $$ declare target_email text; n integer; begin
     if target = auth.uid() then raise exception 'You cannot delete your own account from the console' using errcode = '42501'; end if;
     select email into target_email from auth.users where id = target;
     if not exists (select 1 from auth.users where id = target) then raise exception 'User not found' using errcode = 'P0002'; end if;
+    -- Where the iOS delete-account function is installed, a Sign in with Apple account must go through it: it
+    -- revokes Kova's Apple grant with the refresh token only the app's sign-in can supply. Tower has no token.
+    if to_regprocedure('public.delete_account_queuing_revocation(uuid,uuid,text,text,text)') is not null
+       and exists (select 1 from auth.identities where user_id = target and provider = 'apple') then
+        raise exception 'This account signs in with Apple. Delete it from the app (Settings, Delete account), which also revokes Kova''s access to the Apple ID; Tower cannot revoke it.'
+            using errcode = '42501';
+    end if;
+    -- Lock the account first: a feedback insert for it (its foreign-key check takes a key-share lock on this
+    -- row) waits until the deletion commits and then fails, so nothing filed during the sweep survives.
+    perform 1 from auth.users where id = target for update;
     select count(*) into n from public.feedback where user_id = target;
     perform public.admin_log('user_deleted', 'user', target::text, jsonb_build_object('email', kova_private.mask_email(target_email), 'feedback', n));
     perform kova_private.forget_account_feedback(target);
@@ -1913,6 +1923,8 @@ as $$ begin
        and exists (select 1 from auth.identities where user_id = auth.uid() and provider = 'apple') then
         raise exception 'Sign in with Apple accounts are deleted through the delete-account function' using errcode = '42501';
     end if;
+    -- Lock the account before sweeping its feedback (see admin_delete_user).
+    perform 1 from auth.users where id = auth.uid() for update;
     perform kova_private.forget_account_feedback(auth.uid());
     delete from auth.users where id = auth.uid();
 end $$;
@@ -2294,9 +2306,9 @@ begin
     end if;
     if kova_private.vault_secret('digest_secret') is not null then
         if kova_private.vault_secret('digest_secret') is distinct from legacy then
-            raise warning 'digest_secret differs between Vault and kova_private.settings. Nothing was removed and the digest keeps its old schedule (the settings value). Update Vault to the working secret, or delete the stale Vault entry, then re-run 0027 (see docs/security-migration.md).';
+            raise warning 'digest_secret differs between Vault and kova_private.settings. Nothing was removed; the old digest job stays only if it posts to this environment''s digest_url (see schedule_digest). Update Vault to the working secret, or delete the stale Vault entry, then re-run 0027 (see docs/security-migration.md).';
             insert into kova_private.digest_runs (outcome, detail, settled_at)
-            values ('not_sent', 'secrets differ: digest_secret in Vault is not the one in kova_private.settings. The digest stays on its old schedule until they match; then re-run 0027.', now());
+            values ('not_sent', 'secrets differ: digest_secret in Vault is not the one in kova_private.settings. Only an old job posting to digest_url keeps running until they match; then re-run 0027.', now());
             return 'conflict';
         end if;
         delete from kova_private.settings where key = 'digest_secret';
@@ -2318,22 +2330,48 @@ begin
         drop function if exists kova_private.run_tower_digest();
         return 'moved';
     end if;
-    raise warning 'digest_secret was NOT moved into Vault (%). It stays in kova_private.settings and the digest keeps its old schedule; store it in Vault and re-run 0027 (see docs/security-migration.md).', why;
+    raise warning 'digest_secret was NOT moved into Vault (%). It stays in kova_private.settings; the old digest job stays only if it posts to this environment''s digest_url. Store it in Vault and re-run 0027 (see docs/security-migration.md).', why;
     insert into kova_private.digest_runs (outcome, detail, settled_at)
-    values ('not_sent', left('digest_secret is still in plaintext settings, not Vault: ' || why || '. The digest stays on its old schedule until it is moved; then re-run 0027.', 300), now());
+    values ('not_sent', left('digest_secret is still in plaintext settings, not Vault: ' || why || '. Only an old job posting to digest_url keeps running until it is moved; then re-run 0027.', 300), now());
     return 'kept';
 end $$;
 revoke all on function kova_private.digest_secret_to_vault() from public, anon, authenticated;
 
--- Schedules the digest (Vault-only runner) and the settle job. While a plaintext digest_secret is still in
--- settings (the move above failed or the values differ), the 'tower-digest' job is left as it is (the old
--- runner), so the plaintext secret never sits beside the Vault-only runner. Without an explicit digest_url
--- it is not scheduled either (left as it is), with a WARNING and a not_sent entry.
--- Returns 'scheduled', 'kept old schedule', 'no digest url' or 'no pg_cron'.
+-- Where an inherited 'tower-digest' command posts: an https URL written into the command (old schedules
+-- carried the URL and the secret inline), else, for the feature branch's run_tower_digest(), the digest_url
+-- setting when that function reads it (its fallback was production's URL, so without the setting the answer
+-- is unknown), else a URL written into that function. Null when it cannot be told.
+create or replace function kova_private.legacy_digest_url(command text)
+returns text language plpgsql stable security definer set search_path = ''
+as $$
+declare src text;
+begin
+    if command ~ 'https://' then return substring(command from 'https://[^''"\s)]+'); end if;
+    if command ~ 'run_tower_digest' and to_regprocedure('kova_private.run_tower_digest()') is not null then
+        select p.prosrc into src from pg_proc p where p.oid = to_regprocedure('kova_private.run_tower_digest()');
+        if src ~ 'digest_url' then return kova_private.digest_url(); end if;
+        return substring(src from 'https://[^''"\s)]+');
+    end if;
+    return null;
+end $$;
+revoke all on function kova_private.legacy_digest_url(text) from public, anon, authenticated;
+
+-- Schedules the digest (Vault-only runner) and the settle job, and always inspects an existing 'tower-digest'
+-- job first. It is unscheduled when digest_url is not set (whatever it runs: an inherited command may carry
+-- production's URL and the secret), and, while a plaintext digest_secret remains, when it is the Vault-only
+-- runner or when the URL it posts to is not this environment's digest_url. A legacy job is kept only while
+-- the plaintext secret remains and it posts to digest_url; otherwise it is replaced by run_digest(). Each
+-- unscheduling or refusal raises a WARNING and records a not_sent run with the reason.
+-- Returns 'scheduled', 'kept old schedule', 'unscheduled', 'not scheduled', 'no digest url' or 'no pg_cron'.
 create or replace function kova_private.schedule_digest()
 returns text language plpgsql security definer set search_path = ''
 as $$
-declare plaintext boolean := exists (select 1 from kova_private.settings where key = 'digest_secret');
+declare
+    plaintext boolean := exists (select 1 from kova_private.settings where key = 'digest_secret');
+    u text := kova_private.digest_url();
+    vault_runner constant text := 'select kova_private.run_digest()';
+    job text;
+    why text;
 begin
     if to_regclass('cron.job') is null then
         raise notice 'pg_cron is not installed; schedule kova_private.run_digest() and kova_private.settle_digest_runs() once it is (see docs/security-migration.md).';
@@ -2348,18 +2386,43 @@ begin
     exception when insufficient_privilege then
         raise notice 'Could not clear old digest runs from cron.job_run_details; delete them by hand (see docs/security-migration.md).';
     end;
-    if plaintext then
-        raise warning 'tower-digest was not moved to kova_private.run_digest(): digest_secret is still in kova_private.settings.';
-        return 'kept old schedule';
+
+    select c.command into job from cron.job c where c.jobname = 'tower-digest';
+    if job is not null then
+        if u is null then
+            why := 'no digest URL is set for this environment (kova_private.settings digest_url)';
+        elsif plaintext and trim(job) = vault_runner then
+            why := 'the Vault-only runner cannot run while digest_secret is still in plaintext settings';
+        elsif plaintext and kova_private.legacy_digest_url(job) is distinct from u then
+            why := 'it posts to ' || coalesce(kova_private.legacy_digest_url(job), 'an unknown URL') || ', not this environment''s digest_url';
+        end if;
+        if why is not null then
+            perform cron.unschedule('tower-digest');
+            raise warning 'tower-digest was unscheduled: %. Fix it and re-run 0027 (see docs/security-migration.md).', why;
+            insert into kova_private.digest_runs (outcome, detail, settled_at)
+            values ('not_sent', left('tower-digest unscheduled: ' || why || '. Fix it, then re-run 0027.', 300), now());
+            return case when u is null then 'no digest url' else 'unscheduled' end;
+        end if;
     end if;
-    if kova_private.digest_url() is null then
+
+    if plaintext then
+        if job is not null then
+            raise warning 'tower-digest keeps its old runner: digest_secret is still in kova_private.settings (it posts to digest_url).';
+            return 'kept old schedule';
+        end if;
+        raise warning 'tower-digest was not scheduled: digest_secret is still in kova_private.settings, and the Vault-only runner never runs beside it.';
+        insert into kova_private.digest_runs (outcome, detail, settled_at)
+        values ('not_sent', 'tower-digest not scheduled: digest_secret is still in plaintext settings. Move it into Vault, then re-run 0027.', now());
+        return 'not scheduled';
+    end if;
+    if u is null then
         raise warning 'tower-digest was not scheduled: kova_private.settings digest_url is not set (an https URL of this project''s tower-digest function). Set it and re-run 0027 or supabase/digest-cron.sql.';
         insert into kova_private.digest_runs (outcome, detail, settled_at)
         values ('not_sent', 'no digest URL: the digest is not scheduled until kova_private.settings digest_url is set; then re-run 0027', now());
         return 'no digest url';
     end if;
-    if exists (select 1 from cron.job where jobname = 'tower-digest') then perform cron.unschedule('tower-digest'); end if;
-    perform cron.schedule('tower-digest', '0 13 * * *', 'select kova_private.run_digest()');
+    if job is not null then perform cron.unschedule('tower-digest'); end if;
+    perform cron.schedule('tower-digest', '0 13 * * *', vault_runner);
     return 'scheduled';
 end $$;
 revoke all on function kova_private.schedule_digest() from public, anon, authenticated;

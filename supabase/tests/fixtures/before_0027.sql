@@ -31,12 +31,13 @@ values ('dddddddd-0000-0000-0000-00000000f001', '00000000-0000-0000-0000-0000000
 -- The Tower feature branch's digest schedule (supabase/digest-cron.sql before 0027), as production has it:
 -- the run-history table in its first shape with a run whose response never got settled, the secret in
 -- kova_private.settings, the old job function and both cron jobs. 0027 must keep the history, move the
--- secret into Vault, drop the old function and point the job at run_digest().
+-- secret into Vault, drop the old function and point the job at run_digest(). The old function posted to
+-- the digest_url setting (falling back to production's URL); the stub reads that setting the same way.
 create table kova_private.digest_runs (request_id bigint primary key, at timestamptz not null default now());
 insert into kova_private.digest_runs (request_id, at) values (900001, now() - interval '2 days');
 insert into kova_private.settings (key, value) values ('digest_secret', 'digest-from-settings')
 on conflict (key) do update set value = excluded.value;
-create function kova_private.run_tower_digest() returns void language plpgsql as $$ begin end $$;
+create function kova_private.run_tower_digest() returns void language plpgsql as $$ declare u text; begin select value into u from kova_private.settings where key = 'digest_url'; end $$;
 select cron.schedule('tower-digest', '0 13 * * *', 'select kova_private.run_tower_digest()');
 select cron.schedule('tower-digest-settle', '*/10 * * * *', 'select kova_private.settle_digest_runs()');
 -- The documented pre-0027 step: this environment's digest URL (0027 has no default).

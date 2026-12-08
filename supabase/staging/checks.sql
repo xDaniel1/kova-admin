@@ -1,11 +1,13 @@
 -- Staging assertions for migration 0027. Read-only. Run in the STAGING project's SQL editor (as postgres)
 -- after applying 0027 and running supabase/staging/smoke.sh. Every row must say ok = true. See docs/security-migration.md, "Staging rehearsal".
 --
--- Before running: replace the two placeholder lines below (smoke_uploader, smoke_objects) with the two
--- "for checks.sql:" lines smoke.sh printed: the smoke account's id and the exact names of the 10 objects it stored.
+-- Before running: replace the three placeholder lines below (smoke_uploader, smoke_objects, staging_ref) with
+-- the three "for checks.sql:" lines smoke.sh printed: the smoke account's id, the exact names of the 10 objects
+-- it stored, and this staging project's ref (STAGING_PROJECT_REF).
 
 with smoke_uploader(id) as (values (null::uuid)),
 smoke_objects(name) as (values (null::text)),
+staging_ref(ref) as (values (null::text)),
 smoke as (
     select s.name, o.id, kova_private.storage_owner(to_jsonb(o)) as stored_owner, u.object_id as quota_object, u.owner_id as quota_owner
       from smoke_objects s
@@ -110,11 +112,12 @@ checks(name, ok, detail) as (
                     or not exists (select 1 from kova_private.admin_mfa_approvals where confirmed_at is null), false),
            (select string_agg(user_id::text, ', ') from kova_private.admin_mfa_approvals where confirmed_at is null)
     union all
-    -- 0027 has no default digest URL: staging must name its own function, never production's.
+    -- 0027 has no default digest URL: staging must name its own function (this project's ref, as smoke.sh
+    -- printed it), never production's or another project's.
     select 'the digest posts to this staging project, not production',
-           coalesce(kova_private.digest_url() ~ '^https://[a-z0-9]+\.supabase\.co/functions/v1/tower-digest$'
-                    and kova_private.digest_url() !~ 'fbumdslhguoytlhlrkyr', false),
-           coalesce(kova_private.digest_url(), 'digest_url is not set')
+           coalesce((select ref from staging_ref) ~ '^[a-z0-9]{20}$' and (select ref from staging_ref) <> 'fbumdslhguoytlhlrkyr'
+                    and kova_private.digest_url() = 'https://' || (select ref from staging_ref) || '.supabase.co/functions/v1/tower-digest', false),
+           coalesce(kova_private.digest_url(), 'digest_url is not set') || ' (this project: ' || coalesce((select ref from staging_ref), 'staging_ref placeholder not replaced') || ')'
     union all
     -- The smoke script refuses any project without this marker. It must exist here and nowhere else.
     select 'this project is marked as staging',

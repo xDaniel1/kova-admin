@@ -1200,7 +1200,21 @@ select test.err($$select public.delete_my_account()$$, '42501', 'a Sign in with 
 select test.as_('postgres');
 select test.ok(exists (select 1 from auth.users where id = '00000000-0000-0000-0000-0000000000f9') and exists (select 1 from public.feedback where id = 'f9f9f9f9-0000-0000-0000-000000000001'),
                'and nothing of it is deleted');
+select test.as_('00000000-0000-0000-0000-0000000000a1');
+select test.err($$select public.admin_delete_user('00000000-0000-0000-0000-0000000000f9')$$, '42501', 'Tower refuses to delete a Sign in with Apple account (it cannot revoke the Apple grant)');
+select test.as_('postgres');
+select test.ok(exists (select 1 from auth.users where id = '00000000-0000-0000-0000-0000000000f9') and exists (select 1 from public.feedback where id = 'f9f9f9f9-0000-0000-0000-000000000001')
+               and not exists (select 1 from public.admin_audit_log where action = 'user_deleted' and target_id = '00000000-0000-0000-0000-0000000000f9'),
+               'and nothing of it is deleted or logged as deleted');
 drop function public.delete_account_queuing_revocation(uuid, uuid, text, text, text);
+select test.as_('00000000-0000-0000-0000-0000000000a1');
+select public.admin_delete_user('00000000-0000-0000-0000-0000000000f9');
+select test.as_('postgres');
+select test.ok(not exists (select 1 from auth.users where id = '00000000-0000-0000-0000-0000000000f9') and not exists (select 1 from public.feedback where id = 'f9f9f9f9-0000-0000-0000-000000000001'),
+               'without the iOS delete-account function (no Apple revocation to bypass) Tower deletes it');
+select test.ok(exists (select 1 from pg_proc where proname = 'admin_delete_user' and prosrc like '%from auth.users where id = target for update%')
+               and exists (select 1 from pg_proc where proname = 'delete_my_account' and prosrc like '%from auth.users where id = auth.uid() for update%'),
+               'both deletions lock the account before sweeping its feedback (0027_feedback_delete_race_test.sh races it)');
 select test.ok(not has_table_privilege('authenticated', 'public.pending_screenshot_deletions', 'select') and not has_table_privilege('anon', 'public.pending_screenshot_deletions', 'insert')
                and has_table_privilege('service_role', 'public.pending_screenshot_deletions', 'select,insert,update,delete'),
                'the screenshot deletion queue is service-role only');
@@ -1281,7 +1295,7 @@ select test.ok(not has_function_privilege('authenticated', 'kova_private.digest_
 -- the Vault-only runner is not scheduled, and the gap is recorded. (The stub has Vault 0.3's four-argument
 -- create_secret, so the successful move in fixtures/before_0027.sql above went through it.)
 insert into kova_private.settings (key, value) values ('digest_secret', 'plain-again');
-create function kova_private.run_tower_digest() returns void language plpgsql as $$ begin end $$;
+create function kova_private.run_tower_digest() returns void language plpgsql as $$ declare u text; begin select value into u from kova_private.settings where key = 'digest_url'; end $$;
 select cron.schedule('tower-digest', '0 13 * * *', 'select kova_private.run_tower_digest()');
 alter function vault.create_secret(text, text, text, uuid) rename to create_secret_off;
 select test.ok(kova_private.digest_secret_to_vault() = 'kept', 'without vault.create_secret the secret is not moved');
@@ -1316,7 +1330,7 @@ select test.ok((select command from cron.job where jobname = 'tower-digest') = '
 -- Vault and settings both hold a secret and they differ: the working plaintext one (the old job's) is not
 -- thrown away for a possibly stale Vault entry. Nothing is removed or rescheduled until they match.
 insert into kova_private.settings (key, value) values ('digest_secret', 'working-plaintext');
-create function kova_private.run_tower_digest() returns void language plpgsql as $$ begin end $$;
+create function kova_private.run_tower_digest() returns void language plpgsql as $$ declare u text; begin select value into u from kova_private.settings where key = 'digest_url'; end $$;
 select cron.schedule('tower-digest', '0 13 * * *', 'select kova_private.run_tower_digest()');
 select test.ok(kova_private.digest_secret_to_vault() = 'conflict', 'differing Vault and settings secrets are a conflict');
 select test.ok((select value from kova_private.settings where key = 'digest_secret') = 'working-plaintext' and to_regprocedure('kova_private.run_tower_digest()') is not null
@@ -1335,21 +1349,89 @@ select test.ok((select command from cron.job where jobname = 'tower-digest') = '
 
 -- No default digest URL: without an explicit https digest_url nothing is sent or scheduled.
 delete from kova_private.settings where key = 'digest_url';
-select cron.unschedule('tower-digest');
 delete from net.calls;
 select kova_private.run_digest();
 select test.ok(not exists (select 1 from net.calls), 'without digest_url the digest is not sent anywhere (no production fallback)');
 select test.ok((select outcome = 'not_sent' and detail like 'no digest URL%' from kova_private.digest_runs order by id desc limit 1), 'and Recent sends says the URL is missing');
+select test.ok((select command from cron.job where jobname = 'tower-digest') = 'select kova_private.run_digest()', 'the Vault-only runner is still scheduled before re-running');
 select test.ok(kova_private.schedule_digest() = 'no digest url', 'without digest_url the digest is not scheduled');
 select test.ok(not exists (select 1 from cron.job where jobname = 'tower-digest')
-               and (select command from cron.job where jobname = 'tower-digest-settle') = 'select kova_private.settle_digest_runs()', 'only the settle job is scheduled');
-select test.ok((select outcome = 'not_sent' and detail like 'no digest URL: the digest is not scheduled%' from kova_private.digest_runs order by id desc limit 1), 'and the missing URL is recorded');
+               and (select command from cron.job where jobname = 'tower-digest-settle') = 'select kova_private.settle_digest_runs()', 'the existing digest job is unscheduled; only the settle job is left');
+select test.ok((select outcome = 'not_sent' and detail like 'tower-digest unscheduled: no digest URL is set%' from kova_private.digest_runs order by id desc limit 1), 'and the missing URL is recorded');
+select test.ok(kova_private.schedule_digest() = 'no digest url', 're-running returns no digest url');
+select test.ok((select outcome = 'not_sent' and detail like 'no digest URL: the digest is not scheduled%' from kova_private.digest_runs order by id desc limit 1),
+               'with no job left, re-running records that nothing is scheduled');
 insert into kova_private.settings (key, value) values ('digest_url', 'http://digest.example.test/functions/v1/tower-digest');
 select kova_private.run_digest();
 select test.ok(not exists (select 1 from net.calls) and kova_private.digest_url() is null, 'a non-https digest_url counts as missing');
 update kova_private.settings set value = 'https://digest.example.test/functions/v1/tower-digest' where key = 'digest_url';
 select test.ok(kova_private.schedule_digest() = 'scheduled', 'once digest_url is set the digest is scheduled');
 select test.ok(not has_function_privilege('authenticated', 'kova_private.digest_url()', 'execute'), 'the API roles cannot read the digest URL');
+select test.ok(not has_function_privilege('authenticated', 'kova_private.legacy_digest_url(text)', 'execute'), 'the API roles cannot call the legacy-URL helper');
+
+-- An inherited job is always inspected. Here, an old inline schedule (URL and secret in the command, as
+-- before the feature branch) still points at production, and this environment has no digest_url.
+delete from kova_private.settings where key = 'digest_url';
+select cron.schedule('tower-digest', '0 13 * * *',
+    $c$select net.http_post(url := 'https://fbumdslhguoytlhlrkyr.supabase.co/functions/v1/tower-digest', body := '{}'::jsonb, headers := '{"Content-Type": "application/json", "x-digest-secret": "inline-secret"}'::jsonb)$c$);
+select test.ok(kova_private.legacy_digest_url((select command from cron.job where jobname = 'tower-digest')) = 'https://fbumdslhguoytlhlrkyr.supabase.co/functions/v1/tower-digest',
+               'the URL written into a legacy command is read');
+select test.ok(kova_private.schedule_digest() = 'no digest url', 'a legacy production job without digest_url is refused');
+select test.ok(not exists (select 1 from cron.job where jobname = 'tower-digest'), 'and it ends unscheduled, so nothing posts to production');
+select test.ok((select outcome = 'not_sent' and detail like 'tower-digest unscheduled: no digest URL%' from kova_private.digest_runs order by id desc limit 1), 'with the reason recorded');
+-- The same job with digest_url set and no plaintext secret: replaced by the Vault-only runner.
+insert into kova_private.settings (key, value) values ('digest_url', 'https://staging.example.test/functions/v1/tower-digest');
+select cron.schedule('tower-digest', '0 13 * * *',
+    $c$select net.http_post(url := 'https://fbumdslhguoytlhlrkyr.supabase.co/functions/v1/tower-digest', body := '{}'::jsonb, headers := '{"x-digest-secret": "inline-secret"}'::jsonb)$c$);
+select test.ok(kova_private.schedule_digest() = 'scheduled', 're-running returns scheduled');
+select test.ok((select command from cron.job where jobname = 'tower-digest') = 'select kova_private.run_digest()',
+               'without a plaintext secret a legacy job is replaced by the Vault-only runner');
+-- While a plaintext secret remains, a legacy job is kept only when it posts to this environment's digest_url.
+insert into kova_private.settings (key, value) values ('digest_secret', 'still-plain');
+select cron.schedule('tower-digest', '0 13 * * *',
+    $c$select net.http_post(url := 'https://fbumdslhguoytlhlrkyr.supabase.co/functions/v1/tower-digest', body := '{}'::jsonb, headers := '{"x-digest-secret": "inline-secret"}'::jsonb)$c$);
+select test.ok(kova_private.schedule_digest() = 'unscheduled', 'with plaintext left, a legacy job posting elsewhere is refused');
+select test.ok(not exists (select 1 from cron.job where jobname = 'tower-digest'), 'and unscheduled');
+select test.ok((select detail from kova_private.digest_runs order by id desc limit 1) like 'tower-digest unscheduled: it posts to https://fbumdslhguoytlhlrkyr.supabase.co/functions/v1/tower-digest, not this environment''s digest_url%',
+               'with the URL it posted to recorded');
+select cron.schedule('tower-digest', '0 13 * * *',
+    $c$select net.http_post(url := 'https://staging.example.test/functions/v1/tower-digest', body := '{}'::jsonb, headers := '{"x-digest-secret": "inline-secret"}'::jsonb)$c$);
+select test.ok(kova_private.schedule_digest() = 'kept old schedule', 're-running returns kept old schedule');
+select test.ok((select command from cron.job where jobname = 'tower-digest') like '%https://staging.example.test/functions/v1/tower-digest%',
+               'a legacy job posting to digest_url is kept while the plaintext secret remains');
+-- The feature branch's runner reads digest_url: kept while it is set, unscheduled once it is not.
+create function kova_private.run_tower_digest() returns void language plpgsql as $$ declare u text; begin select value into u from kova_private.settings where key = 'digest_url'; end $$;
+select cron.schedule('tower-digest', '0 13 * * *', 'select kova_private.run_tower_digest()');
+select test.ok(kova_private.legacy_digest_url('select kova_private.run_tower_digest()') = 'https://staging.example.test/functions/v1/tower-digest',
+               'the feature-branch runner posts to digest_url');
+select test.ok(kova_private.schedule_digest() = 'kept old schedule', 'so it is kept while digest_url is set');
+delete from kova_private.settings where key = 'digest_url';
+select test.ok(kova_private.schedule_digest() = 'no digest url', 're-running returns no digest url');
+select test.ok(not exists (select 1 from cron.job where jobname = 'tower-digest'),
+               'and unscheduled without digest_url (its fallback was production)');
+-- A runner whose source names neither digest_url nor a URL: unknown, so unscheduled.
+insert into kova_private.settings (key, value) values ('digest_url', 'https://staging.example.test/functions/v1/tower-digest');
+create or replace function kova_private.run_tower_digest() returns void language plpgsql as $$ begin end $$;
+select cron.schedule('tower-digest', '0 13 * * *', 'select kova_private.run_tower_digest()');
+select test.ok(kova_private.schedule_digest() = 'unscheduled', 're-running returns unscheduled');
+select test.ok((select detail from kova_private.digest_runs order by id desc limit 1) like '%posts to an unknown URL%',
+               'a legacy job whose URL cannot be told is unscheduled');
+-- The Vault-only runner is never left beside a plaintext secret, and nothing new is scheduled while it remains.
+select cron.schedule('tower-digest', '0 13 * * *', 'select kova_private.run_digest()');
+select test.ok(kova_private.schedule_digest() = 'unscheduled', 're-running returns unscheduled');
+select test.ok(not exists (select 1 from cron.job where jobname = 'tower-digest'),
+               'the Vault-only runner is unscheduled while a plaintext secret remains');
+select test.ok(kova_private.schedule_digest() = 'not scheduled', 're-running returns not scheduled');
+select test.ok(not exists (select 1 from cron.job where jobname = 'tower-digest')
+               and (select detail from kova_private.digest_runs order by id desc limit 1) like 'tower-digest not scheduled: digest_secret is still in plaintext%',
+               'with no job and the secret in plaintext, nothing is scheduled and the reason is recorded');
+-- Clean up: back to the Vault-only runner on this environment's URL.
+drop function kova_private.run_tower_digest();
+delete from kova_private.settings where key = 'digest_secret';
+update kova_private.settings set value = 'https://digest.example.test/functions/v1/tower-digest' where key = 'digest_url';
+select test.ok(kova_private.schedule_digest() = 'scheduled', 're-running returns scheduled');
+select test.ok((select command from cron.job where jobname = 'tower-digest') = 'select kova_private.run_digest()',
+               'then the digest is scheduled again');
 
 -- =====================================================================================================
 select test.as_('postgres');

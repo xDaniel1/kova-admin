@@ -104,9 +104,10 @@ echo "   upload codes:$codes"
 n_stored=${#stored[@]}
 check "exactly 10 uploads stored, then refused by the screenshot quota" "$n_stored:$quota:${other:-none}" "10:1:none"
 [ "$n_stored" = 0 ] && [ "$quota" -gt 0 ] && echo "   note: refused from the first upload: this account already uploaded this hour; wait an hour or use a fresh account"
-# The two lines that replace checks.sql's placeholders, as they are to be pasted.
+# The three lines that replace checks.sql's placeholders, as they are to be pasted.
 echo "   for checks.sql: with smoke_uploader(id) as (values ('$uploader'::uuid)),"
 echo "   for checks.sql: smoke_objects(name) as (values $(printf "('%s'), " ${stored[@]+"${stored[@]}"} | sed 's/, $//')),"
+echo "   for checks.sql: staging_ref(ref) as (values ('$STAGING_PROJECT_REF')),"
 
 # 6. tower-push: unauthenticated, revoked, password-only and over-limit callers are turned away; an owner's
 # first five test pushes in an hour go through (run at most once an hour).
