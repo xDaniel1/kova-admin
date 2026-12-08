@@ -1154,6 +1154,59 @@ select public.delete_my_account();
 select test.as_('postgres');
 select test.ok(not exists (select 1 from auth.users where id = '00000000-0000-0000-0000-0000000000b5'), 'delete_my_account still works');
 
+-- A deleted account's feedback goes with it (text, contact, screenshot), on Tower's path and the app's.
+select test.as_('postgres');
+insert into auth.users (id, email, created_at) values
+    ('00000000-0000-0000-0000-0000000000f7', 'gone-by-owner@example.com', now() - interval '20 days'),
+    ('00000000-0000-0000-0000-0000000000f8', 'gone-by-self@example.com', now() - interval '20 days'),
+    ('00000000-0000-0000-0000-0000000000f9', 'apple-user@example.com', now() - interval '20 days');
+-- Rows as the apps leave them (screenshot already bound); the bind trigger is not under test here.
+set local session_replication_role = replica;
+insert into public.feedback (id, user_id, kind, message, contact, screenshot_path) values
+    ('f7f7f7f7-0000-0000-0000-000000000001', '00000000-0000-0000-0000-0000000000f7', 'bug', 'owner-deleted secret text', 'gone-by-owner@example.com', 'f7f7f7f7-0000-0000-0000-000000000001.jpg'),
+    ('f7f7f7f7-0000-0000-0000-000000000002', '00000000-0000-0000-0000-0000000000f7', 'idea', 'owner-deleted second text', null, null),
+    ('f8f8f8f8-0000-0000-0000-000000000001', '00000000-0000-0000-0000-0000000000f8', 'bug', 'self-deleted secret text', 'gone-by-self@example.com', 'f8f8f8f8-0000-0000-0000-000000000001.jpg'),
+    ('f9f9f9f9-0000-0000-0000-000000000001', '00000000-0000-0000-0000-0000000000f9', 'bug', 'apple user text', null, null);
+set local session_replication_role = origin;
+select test.as_('00000000-0000-0000-0000-0000000000a2');
+select test.err($$select public.admin_delete_user('00000000-0000-0000-0000-0000000000f7')$$, '42501', 'only owners delete accounts');
+select test.as_('00000000-0000-0000-0000-0000000000a1');
+select public.admin_delete_user('00000000-0000-0000-0000-0000000000f7');
+select test.as_('postgres');
+select test.ok(not exists (select 1 from auth.users where id = '00000000-0000-0000-0000-0000000000f7'), 'admin_delete_user deletes the account');
+select test.ok(not exists (select 1 from public.feedback where id::text like 'f7f7f7f7-%') and not exists (select 1 from public.feedback where message like 'owner-deleted%' or contact = 'gone-by-owner@example.com'),
+               'admin_delete_user deletes the account''s feedback (text and contact), not just its user_id');
+select test.ok(exists (select 1 from public.pending_screenshot_deletions where name = 'f7f7f7f7-0000-0000-0000-000000000001.jpg')
+               and exists (select 1 from kova_private.screenshot_tombstones where name = 'f7f7f7f7-0000-0000-0000-000000000001.jpg'),
+               'its screenshot is tombstoned and queued for removal from Storage');
+select test.ok(not exists (select 1 from public.admin_audit_log where action = 'feedback_deleted' and target_id like 'f7f7f7f7-%')
+               and not exists (select 1 from public.admin_audit_log where details::text like '%owner-deleted%'),
+               'the audit log keeps no copy of the deleted messages');
+select test.ok((select details ->> 'feedback' = '2' and details ->> 'email' like '%•••@%' from public.admin_audit_log where action = 'user_deleted' and target_id = '00000000-0000-0000-0000-0000000000f7'),
+               'the deletion is audited with the feedback count and a masked e-mail');
+select test.as_('00000000-0000-0000-0000-0000000000f8');
+select public.delete_my_account();
+select test.as_('postgres');
+select test.ok(not exists (select 1 from public.feedback where id::text like 'f8f8f8f8-%' or contact = 'gone-by-self@example.com')
+               and exists (select 1 from public.pending_screenshot_deletions where name = 'f8f8f8f8-0000-0000-0000-000000000001.jpg')
+               and exists (select 1 from kova_private.screenshot_tombstones where name = 'f8f8f8f8-0000-0000-0000-000000000001.jpg'),
+               'delete_my_account deletes the feedback too and queues its screenshot');
+-- Where the iOS delete-account function is installed, Sign in with Apple accounts must use it.
+insert into auth.identities (user_id, provider) values ('00000000-0000-0000-0000-0000000000f9', 'apple');
+create function public.delete_account_queuing_revocation(target uuid, caller_session_id uuid, caller_aal text, apple_client_id text default null, apple_refresh_token text default null)
+returns uuid language sql security definer set search_path = '' as $$ select null::uuid $$;
+select test.as_('00000000-0000-0000-0000-0000000000f9');
+select test.err($$select public.delete_my_account()$$, '42501', 'a Sign in with Apple account is sent to the delete-account function');
+select test.as_('postgres');
+select test.ok(exists (select 1 from auth.users where id = '00000000-0000-0000-0000-0000000000f9') and exists (select 1 from public.feedback where id = 'f9f9f9f9-0000-0000-0000-000000000001'),
+               'and nothing of it is deleted');
+drop function public.delete_account_queuing_revocation(uuid, uuid, text, text, text);
+select test.ok(not has_table_privilege('authenticated', 'public.pending_screenshot_deletions', 'select') and not has_table_privilege('anon', 'public.pending_screenshot_deletions', 'insert')
+               and has_table_privilege('service_role', 'public.pending_screenshot_deletions', 'select,insert,update,delete'),
+               'the screenshot deletion queue is service-role only');
+select test.ok(not has_function_privilege('authenticated', 'kova_private.forget_account_feedback(uuid)', 'execute') and not has_function_privilege('anon', 'kova_private.forget_account_feedback(uuid)', 'execute'),
+               'the API roles cannot call forget_account_feedback');
+
 -- =====================================================================================================
 -- 10. Digest cron
 -- =====================================================================================================

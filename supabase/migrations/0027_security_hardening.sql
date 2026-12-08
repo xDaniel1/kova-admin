@@ -1000,6 +1000,56 @@ begin
     return shots;
 end $$;
 
+-- A deleted account's feedback goes with it, on every deletion path (the app's delete_my_account, the iOS
+-- delete-account function's delete_account_queuing_revocation, and Tower's admin_delete_user): the rows are
+-- deleted, and their screenshots tombstoned and queued in public.pending_screenshot_deletions for the
+-- delete-account function to remove through the Storage API. Table and function as in the iOS repo's
+-- supabase/schema.sql (kova-maps), created here only when missing so a database without the iOS schema
+-- update gets them too and one with it keeps the iOS definitions.
+create table if not exists public.pending_screenshot_deletions (
+    name text primary key,
+    queued_at timestamptz not null default now(),
+    -- The Storage API's last refusal, if a removal failed; tried again on the next run.
+    last_error text
+);
+alter table public.pending_screenshot_deletions enable row level security;
+revoke all on public.pending_screenshot_deletions from public, anon, authenticated;
+grant all on public.pending_screenshot_deletions to service_role;
+
+-- Runs with the request's claims cleared, so the audit trigger (which logs an admin caller's feedback deletes
+-- with a preview of the message) keeps no copy of the deleted messages.
+do $do$ begin
+    if to_regprocedure('kova_private.forget_account_feedback(uuid)') is null then
+        execute $fn$
+create function kova_private.forget_account_feedback(target uuid)
+returns void
+language plpgsql
+security definer
+set search_path = ''
+set request.jwt.claims = ''
+set request.jwt.claim = ''
+set request.jwt.claim.sub = ''
+as $$
+declare
+    shots text[];
+    shot text;
+begin
+    with gone as (delete from public.feedback f where f.user_id = target returning f.screenshot_path)
+    select coalesce(array_agg(distinct g.screenshot_path) filter (where g.screenshot_path is not null), '{}')
+      into shots from gone g;
+    foreach shot in array shots loop
+        if to_regprocedure('kova_private.tombstone_screenshot(text)') is not null then
+            perform kova_private.tombstone_screenshot(shot);
+        end if;
+        insert into public.pending_screenshot_deletions (name) values (shot) on conflict (name) do nothing;
+    end loop;
+end;
+$$
+        $fn$;
+    end if;
+end $do$;
+revoke all on function kova_private.forget_account_feedback(uuid) from public, anon, authenticated;
+
 -- Storage policy helpers (run as owner: the uploader cannot read feedback). They live in kova_policy, a schema
 -- the Data API does not expose, so they are not callable as RPCs; the API roles have usage on it only so the
 -- Storage policies, which run as the caller, can call them.
@@ -1338,15 +1388,18 @@ as $$ begin
         case when until_at is null then null else jsonb_build_object('until', until_at) end);
 end $$;
 
--- The audit trail keeps a deleted account's e-mail masked, not in full.
+-- The audit trail keeps a deleted account's e-mail masked, not in full. The account's feedback (text, contact,
+-- screenshots) is deleted with it, as on the app's own deletion paths, not left behind with user_id nulled.
 create or replace function public.admin_delete_user(target uuid)
 returns void language plpgsql security definer set search_path = ''
-as $$ declare target_email text; begin
+as $$ declare target_email text; n integer; begin
     if not public.admin_is_owner() then raise exception 'Owners only' using errcode = '42501'; end if;
     if target = auth.uid() then raise exception 'You cannot delete your own account from the console' using errcode = '42501'; end if;
     select email into target_email from auth.users where id = target;
     if not exists (select 1 from auth.users where id = target) then raise exception 'User not found' using errcode = 'P0002'; end if;
-    perform public.admin_log('user_deleted', 'user', target::text, jsonb_build_object('email', kova_private.mask_email(target_email)));
+    select count(*) into n from public.feedback where user_id = target;
+    perform public.admin_log('user_deleted', 'user', target::text, jsonb_build_object('email', kova_private.mask_email(target_email), 'feedback', n));
+    perform kova_private.forget_account_feedback(target);
     delete from auth.users where id = target;
 end $$;
 
@@ -1854,6 +1907,13 @@ as $$ begin
     if exists (select 1 from public.admin_users a where a.user_id = auth.uid()) and not kova_private.mfa_ok() then
         raise exception 'Enter your two-factor code in Tower before deleting an admin account' using errcode = '42501';
     end if;
+    -- As in the iOS schema: where the delete-account function is installed, a Sign in with Apple account goes
+    -- through it (it revokes Kova's Apple grant in the same transaction), never through this RPC.
+    if to_regprocedure('public.delete_account_queuing_revocation(uuid,uuid,text,text,text)') is not null
+       and exists (select 1 from auth.identities where user_id = auth.uid() and provider = 'apple') then
+        raise exception 'Sign in with Apple accounts are deleted through the delete-account function' using errcode = '42501';
+    end if;
+    perform kova_private.forget_account_feedback(auth.uid());
     delete from auth.users where id = auth.uid();
 end $$;
 

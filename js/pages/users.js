@@ -134,7 +134,7 @@ export async function userProfile(ctx) {
       else if (kind === 'grant') { if (!confirm(`Give ${who} read-only (viewer) access to Tower? Change the role on the Admins page.`)) return; await api.grantAdmin(id, 'viewer'); ctx.notice('Viewer access granted.'); }
       else if (kind === 'revoke') { if (!confirm(`Remove admin access from ${who}?`)) return; await api.revokeAdmin(id); ctx.notice('Admin access revoked.'); }
       else if (kind === 'delete') {
-        const typed = prompt(`Permanently delete ${who}?\n\nThis removes the account, its sync snapshot and its traffic reports. Feedback they sent is kept anonymously. This cannot be undone.\n\nType the email address (or user ID if there is no email) to confirm:`);
+        const typed = prompt(`Permanently delete ${who}?\n\nThis removes the account, its sync snapshot, its traffic reports and the feedback it sent (text, contact and screenshots). This cannot be undone.\n\nType the email address (or user ID if there is no email) to confirm:`);
         if (typed === null) return;
         if (typed.trim().toLowerCase() !== who.toLowerCase()) { ctx.notice('Confirmation did not match. Nothing was deleted.'); return; }
         await api.deleteUser(id); ctx.notice('Account deleted.'); await ctx.refreshStats(); location.hash = '/users'; return;

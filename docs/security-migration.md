@@ -459,7 +459,16 @@ user_agent, user_id)`.
   owners leaving at the same moment cannot both succeed (`0027_owner_race_test.sh` runs that race).
 - `delete_my_account()` needs a live session (the token's `session_id` still in `auth.sessions`), for every
   account: a token from a session that was signed out cannot delete the account before it expires. By a
-  listed admin it also needs the two-factor rule (section 8).
+  listed admin it also needs the two-factor rule (section 8). Where the iOS delete-account function is
+  installed (`delete_account_queuing_revocation`), a Sign in with Apple account is refused here and must use
+  that function, as in the iOS schema (it revokes Kova's Apple grant in the same transaction).
+- Deleting an account deletes its feedback, on every path: `delete_my_account`, `admin_delete_user` and the
+  iOS function all call `kova_private.forget_account_feedback(target)`. It deletes the feedback rows (text,
+  contact, diagnostics) with the request's claims cleared, so the audit trigger keeps no message preview,
+  then tombstones each screenshot and queues it in `public.pending_screenshot_deletions` (service role
+  only) for the delete-account function to remove through the Storage API. Before 0027 Tower's
+  `admin_delete_user` deleted only the `auth.users` row, so the feedback stayed with `user_id` set to null.
+  The table and function match the iOS repo's `supabase/schema.sql`; 0027 creates them only when missing.
 - The digest e-mails aggregate counts to each opted-in admin separately. The job resolves the
   recipient's current confirmed email and checks their eligibility immediately before dispatch.
   Feedback text, contact details and individual sign-ups remain in Tower.
@@ -474,7 +483,8 @@ user_agent, user_id)`.
     `admin_activity` (whose audit details drop `email`), `admin_user_labels`, `admin_list`,
     `admin_messages` and `admin_digest`;
   - cannot search users by e-mail.
-- `admin_delete_user` logs a masked e-mail. Existing audit rows have their e-mail masked too.
+- `admin_delete_user` logs a masked e-mail and the number of feedback rows deleted with the account. Existing
+  audit rows have their e-mail masked too.
 
 ### 8. MFA
 
@@ -698,7 +708,8 @@ Changed:
 |---|---|
 | `admin_user_reports` | Now returns an explicit table and adds `hidden_at`. |
 | `admin_moderation` | Now `admin_moderation(pending_offset int default 0, page_size int default 100)`. Adds `threshold` (3), `hides` (true), `hidden_count`, `pending_offset` and `pending` (the paged queue, see section 2); `flagged` now lists only live reports. Editors and owners only (viewers get 42501). |
-| `delete_my_account` | Needs a live session. |
+| `delete_my_account` | Needs a live session. Deletes the account's feedback and queues its screenshots; refuses Sign in with Apple accounts where the iOS delete-account function is installed. |
+| `admin_delete_user` | Also deletes the account's feedback and queues its screenshots (`forget_account_feedback`); the audit row adds `feedback` (count). |
 | `admin_whoami` | Adds `mfa_required` and `aal`. |
 | `admin_user_detail` | Adds `pii`; `phone` is null for viewers. |
 | `admin_users_page`, `admin_search` | E-mail search only for editors; id search added. |
@@ -853,7 +864,7 @@ its own clock.
 3. Applies every migration in `supabase/migrations` before 0027 (0003–0026b) in C-locale file-name
    order, so 0026 runs before 0026b. Nothing is read from other branches.
 4. Seeds pre-0027 data, then applies 0027 twice (rerunnable).
-5. Runs `0027_security_test.sql`, 375 assertions made as anon, drivers, viewer, editor, owner and
+5. Runs `0027_security_test.sql`, 386 assertions made as anon, drivers, viewer, editor, owner and
    the service role.
 6. Applies the rollback and runs `0027_rollback_test.sql` (17 checks, including the effective function privileges and Moderation for editors only).
 7. Recreates the approvals table as an earlier 0027 revision left it, with two-factor required and stale
@@ -864,7 +875,7 @@ its own clock.
    leaves the column absent; performs break-glass A with the runbook's own SQL (insert and on-conflict paths),
    checks that 0027 then applies with two-factor still required and the waiting editor named; empties the
    approvals with two-factor required (a revision before approvals), checks that applying stops, performs
-   break-glass B and checks that 0027 applies and leaves two-factor off; and runs the 375 assertions again. It also runs `supabase/staging/checks.sql` once to make
+   break-glass B and checks that 0027 applies and leaves two-factor off; and runs the 386 assertions again. It also runs `supabase/staging/checks.sql` once to make
    sure it parses (its results only mean something on staging).
 8. Runs six concurrency tests (eight checks) in separate sessions: two owners leaving at once
    (`0027_owner_race_test.sh`); a report hidden while its author's delete waits, and a decision racing the
