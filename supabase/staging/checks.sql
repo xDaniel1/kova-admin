@@ -110,6 +110,12 @@ checks(name, ok, detail) as (
                     or not exists (select 1 from kova_private.admin_mfa_approvals where confirmed_at is null), false),
            (select string_agg(user_id::text, ', ') from kova_private.admin_mfa_approvals where confirmed_at is null)
     union all
+    -- 0027 has no default digest URL: staging must name its own function, never production's.
+    select 'the digest posts to this staging project, not production',
+           coalesce(kova_private.digest_url() ~ '^https://[a-z0-9]+\.supabase\.co/functions/v1/tower-digest$'
+                    and kova_private.digest_url() !~ 'fbumdslhguoytlhlrkyr', false),
+           coalesce(kova_private.digest_url(), 'digest_url is not set')
+    union all
     -- The smoke script refuses any project without this marker. It must exist here and nowhere else.
     select 'this project is marked as staging',
            coalesce((select value #>> '{}' from public.app_config where key = 'kova_environment') = 'staging', false),

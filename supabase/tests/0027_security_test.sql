@@ -1167,6 +1167,7 @@ update vault.secrets set secret = 'digest-from-vault' where name = 'digest_secre
 delete from net.calls;
 select kova_private.run_digest();
 select test.ok((select headers ->> 'x-digest-secret' from net.calls order by id desc limit 1) = 'digest-from-vault', 'the digest secret is read from Vault at run time');
+select test.ok((select url from net.calls order by id desc limit 1) = 'https://digest.example.test/functions/v1/tower-digest', 'the digest posts to this environment''s digest_url');
 
 -- Run history (Recent sends).
 select test.ok((select command from cron.job where jobname = 'tower-digest-settle') = 'select kova_private.settle_digest_runs()', 'the settle job runs every 10 minutes');
@@ -1259,11 +1260,43 @@ select test.ok((select decrypted_secret from vault.decrypted_secrets where name 
                'then the plaintext row and the old runner are removed');
 select test.ok(kova_private.schedule_digest() = 'scheduled', 'with the plaintext gone the digest is rescheduled');
 select test.ok((select command from cron.job where jobname = 'tower-digest') = 'select kova_private.run_digest()', 'and the job runs the Vault-only runner');
--- Vault already holds a secret: a stale plaintext copy is just removed, Vault's value wins.
-insert into kova_private.settings (key, value) values ('digest_secret', 'stale-plaintext');
-select test.ok(kova_private.digest_secret_to_vault() = 'vault', 'Vault already holding the secret is recognised');
-select test.ok(not exists (select 1 from kova_private.settings where key = 'digest_secret')
-               and (select decrypted_secret from vault.decrypted_secrets where name = 'digest_secret') = 'plain-again', 'a stale plaintext copy is removed when Vault has the secret');
+-- Vault and settings both hold a secret and they differ: the working plaintext one (the old job's) is not
+-- thrown away for a possibly stale Vault entry. Nothing is removed or rescheduled until they match.
+insert into kova_private.settings (key, value) values ('digest_secret', 'working-plaintext');
+create function kova_private.run_tower_digest() returns void language plpgsql as $$ begin end $$;
+select cron.schedule('tower-digest', '0 13 * * *', 'select kova_private.run_tower_digest()');
+select test.ok(kova_private.digest_secret_to_vault() = 'conflict', 'differing Vault and settings secrets are a conflict');
+select test.ok((select value from kova_private.settings where key = 'digest_secret') = 'working-plaintext' and to_regprocedure('kova_private.run_tower_digest()') is not null
+               and (select decrypted_secret from vault.decrypted_secrets where name = 'digest_secret') = 'plain-again',
+               'on a conflict the plaintext secret, the old runner and the Vault entry are all kept');
+select test.ok((select outcome = 'not_sent' and detail like 'secrets differ:%' from kova_private.digest_runs order by id desc limit 1), 'Recent sends shows that the secrets differ');
+select test.ok(kova_private.schedule_digest() = 'kept old schedule', 'a conflict does not reschedule the digest');
+select test.ok((select command from cron.job where jobname = 'tower-digest') = 'select kova_private.run_tower_digest()', 'the old job keeps running on a conflict');
+-- The owner's documented fix: make Vault hold the working secret, then re-run (the values now match).
+update vault.secrets set secret = 'working-plaintext' where name = 'digest_secret';
+select test.ok(kova_private.digest_secret_to_vault() = 'vault', 'with matching values the plaintext copy is cleaned up');
+select test.ok(not exists (select 1 from kova_private.settings where key = 'digest_secret') and to_regprocedure('kova_private.run_tower_digest()') is null,
+               'the plaintext row and the old runner are removed once Vault holds the same value');
+select test.ok(kova_private.schedule_digest() = 'scheduled', 'and the digest is rescheduled');
+select test.ok((select command from cron.job where jobname = 'tower-digest') = 'select kova_private.run_digest()', 'onto the Vault-only runner');
+
+-- No default digest URL: without an explicit https digest_url nothing is sent or scheduled.
+delete from kova_private.settings where key = 'digest_url';
+select cron.unschedule('tower-digest');
+delete from net.calls;
+select kova_private.run_digest();
+select test.ok(not exists (select 1 from net.calls), 'without digest_url the digest is not sent anywhere (no production fallback)');
+select test.ok((select outcome = 'not_sent' and detail like 'no digest URL%' from kova_private.digest_runs order by id desc limit 1), 'and Recent sends says the URL is missing');
+select test.ok(kova_private.schedule_digest() = 'no digest url', 'without digest_url the digest is not scheduled');
+select test.ok(not exists (select 1 from cron.job where jobname = 'tower-digest')
+               and (select command from cron.job where jobname = 'tower-digest-settle') = 'select kova_private.settle_digest_runs()', 'only the settle job is scheduled');
+select test.ok((select outcome = 'not_sent' and detail like 'no digest URL: the digest is not scheduled%' from kova_private.digest_runs order by id desc limit 1), 'and the missing URL is recorded');
+insert into kova_private.settings (key, value) values ('digest_url', 'http://digest.example.test/functions/v1/tower-digest');
+select kova_private.run_digest();
+select test.ok(not exists (select 1 from net.calls) and kova_private.digest_url() is null, 'a non-https digest_url counts as missing');
+update kova_private.settings set value = 'https://digest.example.test/functions/v1/tower-digest' where key = 'digest_url';
+select test.ok(kova_private.schedule_digest() = 'scheduled', 'once digest_url is set the digest is scheduled');
+select test.ok(not has_function_privilege('authenticated', 'kova_private.digest_url()', 'execute'), 'the API roles cannot read the digest URL');
 
 -- =====================================================================================================
 select test.as_('postgres');

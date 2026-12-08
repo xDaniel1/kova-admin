@@ -21,12 +21,17 @@ to undo it.
    the same Auth and Storage versions, and run the flows listed at the end of "Before applying". The local
    tests use stand-ins for Supabase Auth and Storage; only staging shows how the hosted services behave. Do
    not apply to production until every rehearsal step passes.
-4. Apply 0027 in the SQL editor as `postgres`.
-5. Deploy the `tower-push` and `tower-digest` Edge Functions from this branch.
-6. **Choose the IP header** the same day (owner step 3): until then, signed-out apps share their global
+4. **Set the digest URL on production** (0027 has no default, so a staging project can never post its
+   secret to production's function). In production's SQL editor, before applying:
+   `insert into kova_private.settings (key, value) values ('digest_url', 'https://fbumdslhguoytlhlrkyr.supabase.co/functions/v1/tower-digest') on conflict (key) do update set value = excluded.value;`
+   Without it 0027 applies but does not schedule the digest, warns, and Recent sends shows "no digest URL".
+5. Apply 0027 in the SQL editor as `postgres`. Read its WARNINGs: a digest secret that was not moved, or
+   that differs from Vault's, keeps the old digest job until resolved (see "11. Digest cron").
+6. Deploy the `tower-push` and `tower-digest` Edge Functions from this branch.
+7. **Choose the IP header** the same day (owner step 3): until then, signed-out apps share their global
    ceilings with every other signed-out caller, so one script can use them up for all signed-out users.
    Signed-in users have their own ceilings and are not affected.
-7. Do the remaining owner steps in "After applying".
+8. Do the remaining owner steps in "After applying".
 
 Release the iOS build with text-only fallback before applying 0027. Older iOS builds can drop the whole
 feedback report after eight retries when Storage refuses the screenshot. Updated iOS also sends proof
@@ -237,7 +242,11 @@ on conflict (key) do update set value = excluded.value;
 `tests/smoke-guard.test.mjs` (part of `npm test`) runs the script with a recording stub `curl` to prove the
 refusals happen before any request.
 
-1. Apply 0027. Confirm the migration role could replace the Storage policies and create the object trigger
+1. Point the digest at the **staging** function first, in the staging project's SQL editor:
+   `insert into kova_private.settings (key, value) values ('digest_url', 'https://<staging ref>.supabase.co/functions/v1/tower-digest') on conflict (key) do update set value = excluded.value;`
+   Never copy production's URL here: 0027 has no default and posts only to this setting. `checks.sql`
+   fails unless it names a `*.supabase.co` tower-digest function that is not production's.
+   Apply 0027. Confirm the migration role could replace the Storage policies and create the object trigger
    (`select tgname from pg_trigger where tgrelid = 'storage.objects'::regclass;` lists `kova_screenshot_upload`).
 2. Upload a screenshot signed in (iOS) and file the feedback: the row keeps `screenshot_path`. Run the owner
    query above: `owner` or `owner_id` holds the account id.
@@ -615,19 +624,33 @@ The Tower feature branch's schedule kept the secret in `kova_private.settings` (
 - `vault.create_secret` is found by name and called with named arguments (`new_secret`, `new_name`), so
   Supabase Vault 0.3's four-argument version works (the test stub has that signature).
 - The copy must read back from `vault.decrypted_secrets` before anything is deleted. Only then are the
-  settings row and `run_tower_digest()` removed. If Vault already holds `digest_secret`, Vault's value
-  wins and the plaintext copy is removed.
+  settings row and `run_tower_digest()` removed.
+- If Vault already holds `digest_secret`, the plaintext copy is removed only when the two values match.
+  When they differ, nothing is removed or rescheduled: the old job keeps the working plaintext secret, the
+  migration raises a WARNING, and Recent sends shows "Not sent · secrets differ". To resolve it, decide
+  which value the `tower-digest` function's `DIGEST_SECRET` matches, then either update Vault to it:
+  `select vault.update_secret((select id from vault.secrets where name = 'digest_secret'), '<working secret>');`
+  or, if the Vault entry is stale, delete it (`delete from vault.secrets where name = 'digest_secret';`)
+  so the next run moves the plaintext one in. Then re-run 0027 (or `select kova_private.digest_secret_to_vault();
+  select kova_private.schedule_digest();`). If you want the Vault value instead, set it as the function's
+  `DIGEST_SECRET` and update the settings row to match before re-running.
 - If the copy cannot run (Vault missing, `create_secret` failing, or the value not reading back), the
   plaintext row and `run_tower_digest()` stay, the migration raises a WARNING naming the reason, and
   Recent sends shows a "Not sent" entry saying the secret is still in plaintext.
 - `kova_private.schedule_digest()` never points the `tower-digest` job at the Vault-only `run_digest()`
   while a plaintext `digest_secret` exists: the old job keeps running, so the plaintext secret never sits
   beside the Vault-only runner. Fix Vault and re-run 0027 to finish the move.
+- **No default URL.** `run_digest()` posts only to `kova_private.settings` `digest_url` (https;
+  `kova_private.digest_url()`), with no fallback to production's function, so a staging project's cron
+  cannot send its secret to production. Without it, `run_digest()` sends nothing and records "Not sent · no
+  digest URL", and `schedule_digest()` does not schedule the job (it warns and records the same). Set it
+  before 0027 on every environment (Order of deployment step 4; staging rehearsal step 1).
 
 Run history for Tower's Admins page (Daily digest → Recent sends), folded in from the feature branch:
 
 - `run_digest()` records every run in `kova_private.digest_runs`: the pg_net request id, or, when
-  `digest_secret` is missing from Vault, a settled `not_sent` row with that reason (nothing is sent).
+  `digest_url` is not set or `digest_secret` is missing from Vault, a settled `not_sent` row with that
+  reason (nothing is sent).
 - pg_net answers asynchronously and keeps responses for about six hours. The `tower-digest-settle` job
   (`kova_private.settle_digest_runs()`, every 10 minutes) copies each response into its row, closes rows
   whose response expired as `failed`, and deletes rows older than 60 days. This is not redundant with the
@@ -830,7 +853,7 @@ its own clock.
 3. Applies every migration in `supabase/migrations` before 0027 (0003–0026b) in C-locale file-name
    order, so 0026 runs before 0026b. Nothing is read from other branches.
 4. Seeds pre-0027 data, then applies 0027 twice (rerunnable).
-5. Runs `0027_security_test.sql`, 359 assertions made as anon, drivers, viewer, editor, owner and
+5. Runs `0027_security_test.sql`, 375 assertions made as anon, drivers, viewer, editor, owner and
    the service role.
 6. Applies the rollback and runs `0027_rollback_test.sql` (17 checks, including the effective function privileges and Moderation for editors only).
 7. Recreates the approvals table as an earlier 0027 revision left it, with two-factor required and stale
@@ -841,7 +864,7 @@ its own clock.
    leaves the column absent; performs break-glass A with the runbook's own SQL (insert and on-conflict paths),
    checks that 0027 then applies with two-factor still required and the waiting editor named; empties the
    approvals with two-factor required (a revision before approvals), checks that applying stops, performs
-   break-glass B and checks that 0027 applies and leaves two-factor off; and runs the 359 assertions again. It also runs `supabase/staging/checks.sql` once to make
+   break-glass B and checks that 0027 applies and leaves two-factor off; and runs the 375 assertions again. It also runs `supabase/staging/checks.sql` once to make
    sure it parses (its results only mean something on staging).
 8. Runs six concurrency tests (eight checks) in separate sessions: two owners leaving at once
    (`0027_owner_race_test.sh`); a report hidden while its author's delete waits, and a decision racing the

@@ -2147,18 +2147,31 @@ do $$ begin
     end if;
 end $$;
 
+-- This environment's tower-digest function, from kova_private.settings 'digest_url' (https only), or null.
+-- There is deliberately no default: production and staging each set their own before 0027.
+create or replace function kova_private.digest_url()
+returns text language sql stable security definer set search_path = ''
+as $$ select nullif(trim(value), '') from kova_private.settings where key = 'digest_url' and trim(value) ~ '^https://[^/\s]+/\S*$' $$;
+revoke all on function kova_private.digest_url() from public, anon, authenticated;
+
 create or replace function kova_private.run_digest()
 returns void language plpgsql security definer set search_path = ''
 as $$
-declare s text := kova_private.vault_secret('digest_secret'); u text; rid bigint;
+declare s text; u text := kova_private.digest_url(); rid bigint;
 begin
+    -- No default URL: a staging project must never post its secret to production's function.
+    if u is null then
+        insert into kova_private.digest_runs (outcome, detail, settled_at)
+        values ('not_sent', 'no digest URL: set kova_private.settings digest_url to this project''s tower-digest function', now());
+        raise warning 'digest_url is not set in kova_private.settings; digest not sent';
+        return;
+    end if;
+    s := kova_private.vault_secret('digest_secret');
     if s is null then
         insert into kova_private.digest_runs (outcome, detail, settled_at) values ('not_sent', 'digest_secret is not in Vault', now());
         raise notice 'digest_secret is not in Vault; digest skipped';
         return;
     end if;
-    u := coalesce((select value from kova_private.settings where key = 'digest_url'),
-                  'https://fbumdslhguoytlhlrkyr.supabase.co/functions/v1/tower-digest');
     select net.http_post(url := u, body := '{}'::jsonb,
         headers := jsonb_build_object('Content-Type', 'application/json', 'x-digest-secret', s), timeout_milliseconds := 10000) into rid;
     insert into kova_private.digest_runs (request_id) values (rid);
@@ -2203,7 +2216,11 @@ grant execute on function public.admin_digest_runs() to authenticated, service_r
 -- one work. If the copy cannot run, the plaintext row and run_tower_digest() stay, the 'tower-digest' job
 -- keeps running the old function (schedule_digest below never points it at the Vault-only runner while
 -- the plaintext row exists), a WARNING is raised and a not_sent run says so on Recent sends.
--- Returns 'moved', 'vault' (Vault already had one; plaintext removed), 'none' (nothing to move) or 'kept'.
+-- Vault already holding digest_secret: the plaintext copy is removed only when the two values match. When they
+-- differ, nothing is removed or rescheduled (the old job keeps the working plaintext secret), a WARNING is
+-- raised and Recent sends shows "secrets differ"; the owner resolves it (docs/security-migration.md).
+-- Returns 'moved', 'vault' (Vault already had the same value; plaintext removed), 'none' (nothing to move),
+-- 'conflict' (Vault and settings differ; both kept) or 'kept' (the copy could not run; plaintext kept).
 create or replace function kova_private.digest_secret_to_vault()
 returns text language plpgsql security definer set search_path = ''
 as $$
@@ -2216,6 +2233,12 @@ begin
         return 'none';
     end if;
     if kova_private.vault_secret('digest_secret') is not null then
+        if kova_private.vault_secret('digest_secret') is distinct from legacy then
+            raise warning 'digest_secret differs between Vault and kova_private.settings. Nothing was removed and the digest keeps its old schedule (the settings value). Update Vault to the working secret, or delete the stale Vault entry, then re-run 0027 (see docs/security-migration.md).';
+            insert into kova_private.digest_runs (outcome, detail, settled_at)
+            values ('not_sent', 'secrets differ: digest_secret in Vault is not the one in kova_private.settings. The digest stays on its old schedule until they match; then re-run 0027.', now());
+            return 'conflict';
+        end if;
         delete from kova_private.settings where key = 'digest_secret';
         drop function if exists kova_private.run_tower_digest();
         return 'vault';
@@ -2243,8 +2266,10 @@ end $$;
 revoke all on function kova_private.digest_secret_to_vault() from public, anon, authenticated;
 
 -- Schedules the digest (Vault-only runner) and the settle job. While a plaintext digest_secret is still in
--- settings (the move above failed), the 'tower-digest' job is left as it is (the old runner), so the
--- plaintext secret never sits beside the Vault-only runner.
+-- settings (the move above failed or the values differ), the 'tower-digest' job is left as it is (the old
+-- runner), so the plaintext secret never sits beside the Vault-only runner. Without an explicit digest_url
+-- it is not scheduled either (left as it is), with a WARNING and a not_sent entry.
+-- Returns 'scheduled', 'kept old schedule', 'no digest url' or 'no pg_cron'.
 create or replace function kova_private.schedule_digest()
 returns text language plpgsql security definer set search_path = ''
 as $$
@@ -2266,6 +2291,12 @@ begin
     if plaintext then
         raise warning 'tower-digest was not moved to kova_private.run_digest(): digest_secret is still in kova_private.settings.';
         return 'kept old schedule';
+    end if;
+    if kova_private.digest_url() is null then
+        raise warning 'tower-digest was not scheduled: kova_private.settings digest_url is not set (an https URL of this project''s tower-digest function). Set it and re-run 0027 or supabase/digest-cron.sql.';
+        insert into kova_private.digest_runs (outcome, detail, settled_at)
+        values ('not_sent', 'no digest URL: the digest is not scheduled until kova_private.settings digest_url is set; then re-run 0027', now());
+        return 'no digest url';
     end if;
     if exists (select 1 from cron.job where jobname = 'tower-digest') then perform cron.unschedule('tower-digest'); end if;
     perform cron.schedule('tower-digest', '0 13 * * *', 'select kova_private.run_digest()');

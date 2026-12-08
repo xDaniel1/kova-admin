@@ -39,3 +39,6 @@ on conflict (key) do update set value = excluded.value;
 create function kova_private.run_tower_digest() returns void language plpgsql as $$ begin end $$;
 select cron.schedule('tower-digest', '0 13 * * *', 'select kova_private.run_tower_digest()');
 select cron.schedule('tower-digest-settle', '*/10 * * * *', 'select kova_private.settle_digest_runs()');
+-- The documented pre-0027 step: this environment's digest URL (0027 has no default).
+insert into kova_private.settings (key, value) values ('digest_url', 'https://digest.example.test/functions/v1/tower-digest')
+on conflict (key) do update set value = excluded.value;

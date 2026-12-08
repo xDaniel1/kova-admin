@@ -3,7 +3,8 @@
 -- Migration 0027 already does this when pg_cron is installed; run this file only if pg_cron was enabled
 -- after 0027, or to put the jobs back. Requires pg_cron, pg_net and Vault (Database -> Extensions),
 -- migration 0027 (kova_private.run_digest, kova_private.settle_digest_runs, kova_private.digest_runs), and
--- the function deployed with DIGEST_SECRET set.
+-- the function deployed with DIGEST_SECRET set, and kova_private.settings 'digest_url' naming THIS project's
+-- tower-digest function (there is no default, so a staging project never posts to production).
 --
 -- The secret lives in Vault, not in the job: cron.job and cron.job_run_details are readable by anyone with
 -- SQL access and keep every command they ran. 0027 moves a secret the old schedule kept in
@@ -15,9 +16,8 @@
 -- A run with no secret in Vault is recorded as "Not sent" on Recent sends. Rerunnable.
 create extension if not exists pg_cron;
 create extension if not exists pg_net;
-select cron.unschedule('tower-digest') where exists (select 1 from cron.job where jobname = 'tower-digest');
-select cron.schedule('tower-digest', '0 13 * * *', 'select kova_private.run_digest()');
-select cron.unschedule('tower-digest-settle') where exists (select 1 from cron.job where jobname = 'tower-digest-settle');
-select cron.schedule('tower-digest-settle', '*/10 * * * *', 'select kova_private.settle_digest_runs()');
--- Old runs from before 0027 carried the secret in their command text:
-delete from cron.job_run_details where command like '%x-digest-secret%';
+-- Schedules both jobs (and clears old runs that carried the secret). It refuses, with a WARNING, while a
+-- plaintext digest_secret is still in kova_private.settings or while digest_url is not set:
+--   insert into kova_private.settings (key, value) values ('digest_url', 'https://<this project ref>.supabase.co/functions/v1/tower-digest')
+--   on conflict (key) do update set value = excluded.value;
+select kova_private.schedule_digest();
