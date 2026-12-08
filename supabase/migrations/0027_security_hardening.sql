@@ -1055,13 +1055,17 @@ update public.admin_audit_log set details = details - 'preview'
  where action = 'feedback_deleted' and target_type = 'feedback' and details ? 'preview';
 
 -- A deleted account's feedback goes with it, on every deletion path (the app's delete_my_account, the iOS
--- delete-account function's delete_account_queuing_revocation, and Tower's admin_delete_user): the rows are
--- deleted, and their screenshots tombstoned and queued in public.pending_screenshot_deletions for the
+-- delete-account function's delete_account_queuing_revocation, Tower's admin_delete_user, and a deletion made
+-- directly through Supabase Auth or the dashboard, which the auth.users trigger below covers): the rows are
+-- deleted, and the account's screenshots tombstoned and queued in public.pending_screenshot_deletions for the
 -- delete-account function to remove through the Storage API. Table and function as in the iOS repo's
--- supabase/schema.sql (kova-maps). The table is created only when missing. The function is (re)created when
--- it is missing or when the copy in the database does not clear the request's claims (an older or edited
--- copy would let the audit trigger keep a preview of every deleted message); a copy that clears them is the
--- iOS definition and is kept. One with another return type stops the migration.
+-- supabase/schema.sql (kova-maps), byte for byte, so the result is the same whichever applies last; 0027
+-- always installs it (an older or edited copy would let the audit trigger keep a preview of every deleted
+-- message, or queue screenshots that belong to someone else). Only the account's own screenshots are queued:
+-- every object Storage records it as uploading (including an upload whose feedback row never arrived), and a
+-- name its own feedback is bound to (`<that row's id>.jpg`) unless Storage records another uploader for it.
+-- A path its feedback names that someone else uploaded is left alone. One with another return type stops the
+-- migration.
 create table if not exists public.pending_screenshot_deletions (
     name text primary key,
     queued_at timestamptz not null default now(),
@@ -1072,19 +1076,19 @@ alter table public.pending_screenshot_deletions enable row level security;
 revoke all on public.pending_screenshot_deletions from public, anon, authenticated;
 grant all on public.pending_screenshot_deletions to service_role;
 
--- Runs with the request's claims cleared, so the audit trigger (which logs an admin caller's feedback deletes
--- with a preview of the message) keeps no copy of the deleted messages.
 do $do$
 declare f regprocedure := to_regprocedure('kova_private.forget_account_feedback(uuid)');
 begin
     if f is not null and (select p.prorettype <> 'void'::regtype from pg_proc p where p.oid = f) then
         raise exception 'kova_private.forget_account_feedback(uuid) exists with a return type other than void. Compare it with 0027 and the iOS supabase/schema.sql, drop it, then re-run 0027.';
     end if;
-    if f is null or not exists (select 1 from pg_proc p where p.oid = f and 'request.jwt.claims=' = any(coalesce(p.proconfig, '{}'))) then
-        if f is not null then
-            raise warning 'kova_private.forget_account_feedback(uuid) did not clear the request''s claims; replaced with 0027''s definition (the iOS one).';
-        end if;
-        execute $fn$
+    -- An edited copy with another parameter name cannot be replaced in place; nothing depends on it by oid.
+    if f is not null and (select p.proargnames is distinct from array['target'] from pg_proc p where p.oid = f) then
+        drop function kova_private.forget_account_feedback(uuid);
+    end if;
+end $do$;
+-- Runs with the request's claims cleared, so the audit trigger (which logs an admin caller's feedback deletes)
+-- keeps no copy of the deleted messages.
 create or replace function kova_private.forget_account_feedback(target uuid)
 returns void
 language plpgsql
@@ -1095,12 +1099,30 @@ set request.jwt.claim = ''
 set request.jwt.claim.sub = ''
 as $$
 declare
-    shots text[];
+    bound text[];
+    shots text[] := '{}';
+    tower boolean := to_regprocedure('kova_private.tombstone_screenshot(text)') is not null;
     shot text;
 begin
-    with gone as (delete from public.feedback f where f.user_id = target returning f.screenshot_path)
-    select coalesce(array_agg(distinct g.screenshot_path) filter (where g.screenshot_path is not null), '{}')
-      into shots from gone g;
+    -- Under Tower, the reports' own `<id>.jpg` names (what its bind trigger allows); stand-alone, none.
+    with gone as (delete from public.feedback f where f.user_id = target returning f.id, f.screenshot_path)
+    select coalesce(array_agg(distinct g.screenshot_path)
+                    filter (where tower and g.screenshot_path = g.id::text || '.jpg'), '{}')
+      into bound from gone g;
+    if to_regclass('storage.objects') is not null then
+        -- The account's own uploads, and a bound name only where Storage records no other uploader.
+        execute $q$select coalesce(array_agg(distinct o.name::text), '{}') from storage.objects o
+                    where o.bucket_id = 'feedback-screenshots'
+                      and coalesce(nullif(to_jsonb(o) ->> 'owner_id', ''), nullif(to_jsonb(o) ->> 'owner', '')) = $1$q$
+            into strict shots using target::text;
+        execute $q$select coalesce(array_agg(b.name), '{}') from unnest($1) as b(name)
+                    where not exists (select 1 from storage.objects o
+                                       where o.bucket_id = 'feedback-screenshots' and o.name = b.name
+                                         and coalesce(nullif(to_jsonb(o) ->> 'owner_id', ''), nullif(to_jsonb(o) ->> 'owner', ''))
+                                             is distinct from $2)$q$
+            into strict bound using bound, target::text;
+    end if;
+    shots := array(select distinct unnest(shots || bound));
     foreach shot in array shots loop
         if to_regprocedure('kova_private.tombstone_screenshot(text)') is not null then
             perform kova_private.tombstone_screenshot(shot);
@@ -1108,11 +1130,29 @@ begin
         insert into public.pending_screenshot_deletions (name) values (shot) on conflict (name) do nothing;
     end loop;
 end;
-$$
-        $fn$;
-    end if;
-end $do$;
+$$;
 revoke all on function kova_private.forget_account_feedback(uuid) from public, anon, authenticated;
+
+-- A deletion that skips every RPC (Supabase Auth's admin API, the dashboard's Delete user, a service-role
+-- script) used to leave the account's feedback behind with user_id nulled by the foreign key, message and
+-- contact included. This trigger sweeps it in the same statement, before the row goes. The row is already
+-- locked when a BEFORE trigger runs, so a feedback insert for the account (whose foreign-key check needs a
+-- key-share lock on it) waits and then fails. On the RPC paths the sweep has already run and finds nothing
+-- new. Runs as the owner, whoever deletes the user (supabase_auth_admin for Auth).
+create or replace function kova_private.forget_deleted_account_feedback()
+returns trigger language plpgsql security definer set search_path = ''
+as $$ begin
+    perform kova_private.forget_account_feedback(old.id);
+    return old;
+end $$;
+revoke all on function kova_private.forget_deleted_account_feedback() from public, anon, authenticated;
+do $$ begin
+    if to_regclass('auth.users') is not null then
+        execute 'drop trigger if exists kova_forget_feedback on auth.users';
+        execute 'create trigger kova_forget_feedback before delete on auth.users
+                 for each row execute function kova_private.forget_deleted_account_feedback()';
+    end if;
+end $$;
 
 -- Storage policy helpers (run as owner: the uploader cannot read feedback). They live in kova_policy, a schema
 -- the Data API does not expose, so they are not callable as RPCs; the API roles have usage on it only so the
@@ -1143,6 +1183,47 @@ as $$ select exists (select 1 from kova_private.screenshot_tombstones t where t.
 create or replace function kova_policy.feedback_screenshot_referenced(object_name text)
 returns boolean language sql stable security definer set search_path = ''
 as $$ select exists (select 1 from public.feedback f where f.screenshot_path = object_name) $$;
+
+-- Feedback is filed through Tower's insert policy, whatever an earlier schema left. The iOS schema, applied
+-- before 0027, installs its own "Anyone can send feedback" policy calling kova_policy.feedback_screenshot_
+-- uploaded_by_caller(text); section 9 revokes execute on everything in kova_policy that is not on the reviewed
+-- list, so that policy would refuse every signed-in report with a screenshot (42501). Every inherited insert
+-- policy on public.feedback is dropped and replaced by this one, and the iOS helper with it. Same rules: a
+-- report is filed as yourself or anonymously, and one attributed to an account names only a screenshot that
+-- account owns: Storage records it as the uploader (owner_id, or the older owner), or the name is the report's
+-- own '<id>.jpg' with no other uploader recorded. feedback_screenshot_bind (a BEFORE trigger, so it runs before
+-- this check) already drops any other binding, so a report never fails over its screenshot; the policy is the
+-- backstop if that trigger is ever missing.
+create or replace function kova_policy.feedback_screenshot_owned_by_caller(object_name text, feedback_id uuid)
+returns boolean language plpgsql stable security definer set search_path = ''
+as $$
+declare uploader text; stored boolean := false;
+begin
+    if auth.uid() is null or object_name is null then return false; end if;
+    if to_regclass('storage.objects') is not null then
+        execute $q$select true, kova_private.storage_owner(to_jsonb(o)) from storage.objects o
+                    where o.bucket_id = 'feedback-screenshots' and o.name = $1$q$
+            into stored, uploader using object_name;
+    end if;
+    if coalesce(stored, false) then return uploader is not distinct from auth.uid()::text; end if;
+    return feedback_id is not null and object_name = lower(feedback_id::text) || '.jpg';
+end $$;
+revoke all on function kova_policy.feedback_screenshot_owned_by_caller(text, uuid) from public;
+do $$ declare p record; begin
+    for p in select polname from pg_policy where polrelid = 'public.feedback'::regclass and polcmd = 'a' loop
+        execute format('drop policy %I on public.feedback', p.polname);
+    end loop;
+end $$;
+create policy "Anyone can send feedback" on public.feedback for insert to anon, authenticated
+    with check ((user_id is null or user_id = (select auth.uid()))
+                and (user_id is null or screenshot_path is null
+                     or kova_policy.feedback_screenshot_owned_by_caller(screenshot_path, id)));
+-- The iOS helper, once no policy uses it (one still in use is left, revoked, and named by section 9).
+do $$ declare f regprocedure := to_regprocedure('kova_policy.feedback_screenshot_uploaded_by_caller(text)'); begin
+    if f is not null and not exists (select 1 from pg_depend d where d.refclassid = 'pg_proc'::regclass and d.refobjid = f) then
+        drop function kova_policy.feedback_screenshot_uploaded_by_caller(text);
+    end if;
+end $$;
 
 -- The Storage API probes RLS in a rolled-back transaction and writes the actual object later.
 -- Enforce at the object write too, where the quota record commits with the object. Keep the hit
@@ -1459,8 +1540,13 @@ returns void language plpgsql security definer set search_path = ''
 as $$ declare target_email text; n integer; begin
     if not public.admin_is_owner() then raise exception 'Owners only' using errcode = '42501'; end if;
     if target = auth.uid() then raise exception 'You cannot delete your own account from the console' using errcode = '42501'; end if;
-    select email into target_email from auth.users where id = target;
-    if not exists (select 1 from auth.users where id = target) then raise exception 'User not found' using errcode = 'P0002'; end if;
+    -- Lock the account before reading anything about it. A feedback insert for it (its foreign-key check takes a
+    -- key-share lock on this row) waits until the deletion commits and then fails, so nothing filed during the
+    -- sweep survives. Linking Sign in with Apple to it (the identity's foreign key takes the same key-share lock)
+    -- waits for this lock too, and one that committed first is seen by the identity check below, so that check
+    -- sees every identity the deletion removes.
+    select email into target_email from auth.users where id = target for update;
+    if not found then raise exception 'User not found' using errcode = 'P0002'; end if;
     -- Where the iOS delete-account function is installed, a Sign in with Apple account must go through it: it
     -- revokes Kova's Apple grant with the refresh token only the app's sign-in can supply. Tower has no token.
     if to_regprocedure('public.delete_account_queuing_revocation(uuid,uuid,text,text,text)') is not null
@@ -1468,9 +1554,6 @@ as $$ declare target_email text; n integer; begin
         raise exception 'This account signs in with Apple. Delete it from the app (Settings, Delete account), which also revokes Kova''s access to the Apple ID; Tower cannot revoke it.'
             using errcode = '42501';
     end if;
-    -- Lock the account first: a feedback insert for it (its foreign-key check takes a key-share lock on this
-    -- row) waits until the deletion commits and then fails, so nothing filed during the sweep survives.
-    perform 1 from auth.users where id = target for update;
     select count(*) into n from public.feedback where user_id = target;
     perform public.admin_log('user_deleted', 'user', target::text, jsonb_build_object('email', kova_private.mask_email(target_email), 'feedback', n));
     perform kova_private.forget_account_feedback(target);
@@ -1981,14 +2064,15 @@ as $$ begin
     if exists (select 1 from public.admin_users a where a.user_id = auth.uid()) and not kova_private.mfa_ok() then
         raise exception 'Enter your two-factor code in Tower before deleting an admin account' using errcode = '42501';
     end if;
+    -- Lock the account before reading its identities or sweeping its feedback (see admin_delete_user): linking
+    -- Apple to it waits on this lock, so the check below sees every identity the deletion will remove.
+    perform 1 from auth.users where id = auth.uid() for update;
     -- As in the iOS schema: where the delete-account function is installed, a Sign in with Apple account goes
     -- through it (it revokes Kova's Apple grant in the same transaction), never through this RPC.
     if to_regprocedure('public.delete_account_queuing_revocation(uuid,uuid,text,text,text)') is not null
        and exists (select 1 from auth.identities where user_id = auth.uid() and provider = 'apple') then
         raise exception 'Sign in with Apple accounts are deleted through the delete-account function' using errcode = '42501';
     end if;
-    -- Lock the account before sweeping its feedback (see admin_delete_user).
-    perform 1 from auth.users where id = auth.uid() for update;
     perform kova_private.forget_account_feedback(auth.uid());
     delete from auth.users where id = auth.uid();
 end $$;
@@ -2079,6 +2163,8 @@ as $$ values
     ('kova_policy.feedback_screenshot_slot_open(text)', 'anon, authenticated'),
     ('kova_policy.feedback_screenshot_referenced(text)', 'authenticated'),
     ('kova_policy.feedback_screenshot_deletable(text)', 'authenticated'),
+    -- The feedback insert policy (section 4) runs as the caller, signed in or not.
+    ('kova_policy.feedback_screenshot_owned_by_caller(text,uuid)', 'anon, authenticated'),
     -- Apps, signed in.
     ('public.delete_my_account()', 'authenticated'),
     -- Tower.
@@ -2517,6 +2603,24 @@ begin
 end $$;
 revoke all on function kova_private.legacy_digest_url(text) from public, anon, authenticated;
 
+-- A cron command (or a recorded run of one) that carries the digest secret inline: an x-digest-secret header
+-- in any case, or the value of the secret itself (from Vault or a plaintext setting, 8 characters or more).
+-- Never returns or logs the secret.
+create or replace function kova_private.carries_digest_secret(command text)
+returns boolean language plpgsql stable security definer set search_path = ''
+as $$
+declare secret text;
+begin
+    if command is null then return false; end if;
+    if command ilike '%x-digest-secret%' then return true; end if;
+    foreach secret in array array[(select s.value from kova_private.settings s where s.key = 'digest_secret'),
+                                  kova_private.vault_secret('digest_secret')] loop
+        if length(secret) >= 8 and strpos(command, secret) > 0 then return true; end if;
+    end loop;
+    return false;
+end $$;
+revoke all on function kova_private.carries_digest_secret(text) from public, anon, authenticated;
+
 -- Schedules the digest (Vault-only runner) and the settle job, and always inspects an existing 'tower-digest'
 -- job first. A job that carries the secret in its own command (an old inline schedule with an x-digest-secret
 -- header, or any command that is neither runner) is always unscheduled, with a WARNING: its secret sits in
@@ -2537,6 +2641,7 @@ declare
     vault_runner constant text := 'select kova_private.run_digest()';
     job text;
     why text;
+    stale record;
 begin
     if to_regclass('cron.job') is null then
         raise notice 'pg_cron is not installed; schedule kova_private.run_digest() and kova_private.settle_digest_runs() once it is (see docs/security-migration.md).';
@@ -2544,9 +2649,21 @@ begin
     end if;
     if exists (select 1 from cron.job where jobname = 'tower-digest-settle') then perform cron.unschedule('tower-digest-settle'); end if;
     perform cron.schedule('tower-digest-settle', '*/10 * * * *', 'select kova_private.settle_digest_runs()');
+    -- Any job, whatever its name, whose command carries the digest secret inline (an x-digest-secret header in
+    -- any case, or the secret's value itself) is unscheduled: cron.job keeps the command and job_run_details
+    -- copies it on every run. 'tower-digest' is inspected below, with the reason recorded.
+    for stale in select c.jobid, c.jobname from cron.job c
+                  where c.jobname is distinct from 'tower-digest' and kova_private.carries_digest_secret(c.command) loop
+        if stale.jobname is not null then perform cron.unschedule(stale.jobname);
+        else execute 'select cron.unschedule($1)' using stale.jobid; end if;
+        raise warning 'cron job % (id %) was unscheduled: its command carried the digest secret inline. Only the Vault-backed runner (kova_private.run_digest()) may send the digest (see docs/security-migration.md).',
+            coalesce(quote_literal(stale.jobname), 'without a name'), stale.jobid;
+        insert into kova_private.digest_runs (outcome, detail, settled_at)
+        values ('not_sent', left('cron job ' || coalesce(stale.jobname, '#' || stale.jobid) || ' unscheduled: it carried the digest secret inline.', 300), now());
+    end loop;
     begin
         if to_regclass('cron.job_run_details') is not null then
-            delete from cron.job_run_details where command like '%x-digest-secret%';
+            delete from cron.job_run_details d where kova_private.carries_digest_secret(d.command);
         end if;
     exception when insufficient_privilege then
         raise notice 'Could not clear old digest runs from cron.job_run_details; delete them by hand (see docs/security-migration.md).';

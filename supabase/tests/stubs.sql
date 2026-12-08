@@ -66,6 +66,9 @@ as $$ insert into cron.job (jobname, schedule, command) values (job_name, schedu
       on conflict (jobname) do update set schedule = excluded.schedule, command = excluded.command returning jobid $$;
 create function cron.unschedule(job_name text) returns boolean language sql
 as $$ with d as (delete from cron.job where jobname = job_name returning 1) select exists (select 1 from d) $$;
+-- pg_cron's other overload, for a job scheduled without a name.
+create function cron.unschedule(job_id bigint) returns boolean language sql
+as $$ with d as (delete from cron.job where jobid = job_id returning 1) select exists (select 1 from d) $$;
 
 create publication supabase_realtime;
 

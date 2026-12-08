@@ -11,7 +11,8 @@
 # then the rollback, the tests' "rolled back" checks, 0027 again and the tests again. The sync_snapshots
 # contract (0027_sync_contract_test.sql) is checked in every schema order: the iOS schema then 0027 (a
 # database of its own), the older schema then 0027, 0027 then the iOS schema, the iOS schema plus an earlier
-# 0027 revision's clamp then 0027, and after the rollback and a re-apply.
+# 0027 revision's clamp then 0027, and after the rollback and a re-apply. The full iOS schema (fixtures/ios_schema.sql)
+# then 0027 gets a database of its own and the whole 0027 suite, then the iOS schema over 0027 and the suite again.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
@@ -59,6 +60,32 @@ PGDATABASE=ios_first run_quiet_notices "sync contract: iOS schema, then 0027" "$
 [ "$(PGDATABASE=ios_first newest_wins_src)" = "$ios_src" ] || { echo "FAIL: 0027 changed the iOS newest-wins trigger"; exit 1; }
 echo "ok - 0027 over the iOS schema keeps the iOS newest-wins trigger exactly"
 dropdb ios_first
+
+# The FULL iOS schema first (Build 85's supabase/schema.sql: its feedback policy and kova_policy helper, its
+# deletion RPCs, orphan sweep, traffic masking and newest-wins), over Tower's migrations and the pre-0027 data,
+# then 0027, then every 0027 test: the security suite, the sync contract and the deletion races. Then the iOS
+# schema once more over 0027 (the other order) and the suite again. IOS_SCHEMA=<path> runs another copy.
+ios_schema="${IOS_SCHEMA:-$here/fixtures/ios_schema.sql}"
+forget_src() { q1 "select md5(prosrc) from pg_proc where oid = 'kova_private.forget_account_feedback(uuid)'::regprocedure"; }
+createdb ios_full_first
+stubs="$work/stubs_no_roles.sql" PGDATABASE=ios_full_first before_0027
+PGDATABASE=ios_full_first run "0008's traffic view as the iOS checks require" "$here/fixtures/ios_first_traffic_reports.sql"
+PGDATABASE=ios_full_first run "full iOS schema (before 0027)" "$ios_schema"
+ios_forget="$(PGDATABASE=ios_full_first forget_src)"
+PGDATABASE=ios_full_first run_quiet_notices "0027 over the full iOS schema" "$repo/supabase/migrations/0027_security_hardening.sql"
+[ "$(PGDATABASE=ios_full_first forget_src)" = "$ios_forget" ] || { echo "FAIL: 0027's forget_account_feedback differs from the iOS one"; exit 1; }
+echo "ok - 0027's forget_account_feedback is the iOS one, byte for byte"
+PGDATABASE=ios_full_first run_quiet_notices "0027 tests: full iOS schema, then 0027" "$here/0027_security_test.sql"
+PGDATABASE=ios_full_first run_quiet_notices "sync contract: full iOS schema, then 0027" "$here/0027_sync_contract_test.sql"
+echo "== full iOS schema, then 0027: Apple linked during account deletion (two sessions)"
+PGDATABASE=ios_full_first bash "$here/0027_apple_delete_race_test.sh"
+echo "== full iOS schema, then 0027: feedback filed during account deletion (two sessions)"
+PGDATABASE=ios_full_first bash "$here/0027_feedback_delete_race_test.sh"
+PGDATABASE=ios_full_first run "full iOS schema again (after 0027)" "$ios_schema"
+[ "$(PGDATABASE=ios_full_first forget_src)" = "$ios_forget" ] || { echo "FAIL: the iOS schema over 0027 changed forget_account_feedback"; exit 1; }
+PGDATABASE=ios_full_first run_quiet_notices "0027 tests: 0027, then the full iOS schema" "$here/0027_security_test.sql"
+PGDATABASE=ios_full_first run_quiet_notices "sync contract: 0027, then the full iOS schema" "$here/0027_sync_contract_test.sql"
+dropdb ios_full_first
 
 # Sync order 2 (the main run): the older schema, with no version column, then 0027.
 run_quiet_notices "0027 (first run)" "$repo/supabase/migrations/0027_security_hardening.sql"
@@ -191,4 +218,6 @@ echo "== MFA approval and admin revocation race (two sessions)"
 bash "$here/0027_mfa_race_test.sh"
 echo "== feedback filed during account deletion (two sessions)"
 bash "$here/0027_feedback_delete_race_test.sh"
+echo "== Apple linked during account deletion (two sessions)"
+bash "$here/0027_apple_delete_race_test.sh"
 echo "All database tests passed."

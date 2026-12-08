@@ -74,6 +74,15 @@ do $$ declare i integer; begin for i in 1..15 loop insert into public.feedback (
 insert into public.client_errors (app, message) values ('something-else', 'boom');
 insert into storage.objects (bucket_id, name) values ('feedback-screenshots', 'any-name.png');
 select rbtest.ok(true, 'feedback, error reports and screenshot uploads accept what they did before');
+select rbtest.as_('00000000-0000-0000-0000-0000000000c1');
+insert into public.feedback (id, user_id, kind, message) values (gen_random_uuid(), '00000000-0000-0000-0000-0000000000c1', 'bug', 'rb signed in');
+select rbtest.as_('postgres');
+select rbtest.ok((select count(*) = 1 and bool_and(pg_get_expr(polwithcheck, polrelid) not like '%kova_policy%')
+                    from pg_policy where polrelid = 'public.feedback'::regclass and polcmd = 'a'),
+                 'feedback keeps one insert policy, the pre-0027 one, so signed-in reports still file');
+select rbtest.ok(exists (select 1 from pg_trigger where tgrelid = 'auth.users'::regclass and tgname = 'kova_forget_feedback'),
+                 'the auth.users feedback sweep is kept');
+select rbtest.as_('anon');
 select rbtest.ok((select count(*) from public.app_config where description is not null or description is null) > 0, 'anon reads every app_config column again');
 select rbtest.ok(public.speed_limits_in_box(20, -90, 30, -80) is not null, 'large speed-limit boxes work again');
 select rbtest.ok(public.is_blocked_reporter() is not null, 'the legacy app RPCs are callable again');

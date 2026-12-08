@@ -1242,17 +1242,29 @@ select test.ok(not exists (select 1 from public.feedback where id::text like 'f8
                'delete_my_account deletes the feedback too and queues its screenshot');
 -- Where the iOS delete-account function is installed, Sign in with Apple accounts must use it.
 insert into auth.identities (user_id, provider) values ('00000000-0000-0000-0000-0000000000f9', 'apple');
-create function public.delete_account_queuing_revocation(target uuid, caller_session_id uuid, caller_aal text, apple_client_id text default null, apple_refresh_token text default null)
-returns uuid language sql security definer set search_path = '' as $$ select null::uuid $$;
-create function public.authorize_account_deletion(target uuid, caller_session_id uuid, caller_aal text)
-returns void language plpgsql security definer set search_path = '' as $$ begin end $$;
+-- Stand-ins only where the iOS schema has not installed the real ones (run.sh also runs this file over the full
+-- iOS schema, where they exist already and are what is tested).
+do $$ begin
+    if to_regprocedure('public.delete_account_queuing_revocation(uuid,uuid,text,text,text)') is null then
+        create function public.delete_account_queuing_revocation(target uuid, caller_session_id uuid, caller_aal text, apple_client_id text default null, apple_refresh_token text default null)
+        returns uuid language sql security definer set search_path = '' as $f$ select null::uuid $f$;
+    end if;
+    if to_regprocedure('public.authorize_account_deletion(uuid,uuid,text)') is null then
+        create function public.authorize_account_deletion(target uuid, caller_session_id uuid, caller_aal text)
+        returns void language plpgsql security definer set search_path = '' as $f$ begin end $f$;
+    end if;
+end $$;
 revoke all on function public.authorize_account_deletion(uuid, uuid, text) from public, anon, authenticated;
 revoke all on function public.delete_account_queuing_revocation(uuid, uuid, text, text, text) from public, anon, authenticated;
 select test.ok(not exists (select 1 from kova_private.unreviewed_routines() where routine in
                    ('public.authorize_account_deletion(uuid,uuid,text)', 'public.delete_account_queuing_revocation(uuid,uuid,text,text,text)')),
                'the iOS delete-account routines are on the reviewed service-role list (no production warning)');
 create function public.authorize_account_deletion(target uuid) returns void language sql as $$ select $$;
-create function public.queue_orphan_screenshots(max_rows integer default 500) returns integer language sql security definer set search_path = '' as $$ select 0 $$;
+do $$ begin
+    if to_regprocedure('public.queue_orphan_screenshots(integer)') is null then
+        create function public.queue_orphan_screenshots(max_rows integer default 500) returns integer language sql security definer set search_path = '' as $f$ select 0 $f$;
+    end if;
+end $$;
 revoke all on function public.queue_orphan_screenshots(integer) from public, anon, authenticated;
 select test.ok(not exists (select 1 from kova_private.unreviewed_routines() where routine = 'public.queue_orphan_screenshots(integer)'),
                'the iOS orphan-screenshot sweep (queue_orphan_screenshots) is on the reviewed service-role list');
@@ -1289,11 +1301,130 @@ select test.ok((select 'request.jwt.claims=' = any(proconfig) and prosrc like '%
 select test.ok(not has_function_privilege('authenticated', 'kova_private.forget_account_feedback(uuid)', 'execute') and not has_function_privilege('anon', 'kova_private.forget_account_feedback(uuid)', 'execute'),
                'the API roles cannot call forget_account_feedback');
 
+-- Tower's own feedback insert policy, whatever an earlier schema left (the iOS schema's called a kova_policy
+-- helper that section 9 revokes, refusing every signed-in report with a screenshot).
+select test.ok((select count(*) = 1 and bool_and(polname = 'Anyone can send feedback'
+                       and pg_get_expr(polwithcheck, polrelid) like '%kova_policy.feedback_screenshot_owned_by_caller(screenshot_path, id)%')
+                  from pg_policy where polrelid = 'public.feedback'::regclass and polcmd = 'a'),
+               'public.feedback has exactly one insert policy, Tower''s, with the screenshot-ownership check');
+select test.ok(to_regprocedure('kova_policy.feedback_screenshot_uploaded_by_caller(text)') is null
+               and not exists (select 1 from pg_policy where pg_get_expr(polwithcheck, polrelid) like '%uploaded_by_caller%'),
+               'the iOS policy helper and any policy calling it are gone');
+select test.ok(has_function_privilege('anon', 'kova_policy.feedback_screenshot_owned_by_caller(text,uuid)', 'execute')
+               and has_function_privilege('authenticated', 'kova_policy.feedback_screenshot_owned_by_caller(text,uuid)', 'execute'),
+               'the policy''s helper is executable by the roles the policy runs as');
+set local session_replication_role = replica;
+insert into storage.objects (bucket_id, name, owner_id) values
+    ('feedback-screenshots', 'c0c0c0c0-0000-0000-0000-000000000001.jpg', '00000000-0000-0000-0000-0000000000b3'),
+    ('feedback-screenshots', 'c0c0c0c0-0000-0000-0000-000000000002.jpg', '00000000-0000-0000-0000-0000000000b4');
+insert into storage.objects (bucket_id, name) values ('feedback-screenshots', 'c0c0c0c0-0000-0000-0000-000000000003.jpg');
+set local session_replication_role = origin;
+select test.as_('00000000-0000-0000-0000-0000000000b3');
+select test.ok(kova_policy.feedback_screenshot_owned_by_caller('c0c0c0c0-0000-0000-0000-000000000001.jpg', 'c0c0c0c0-0000-0000-0000-000000000001'),
+               'ownership: Storage records the caller as the uploader');
+select test.ok(not kova_policy.feedback_screenshot_owned_by_caller('c0c0c0c0-0000-0000-0000-000000000002.jpg', 'c0c0c0c0-0000-0000-0000-000000000002'),
+               'ownership: another account''s upload is not the caller''s, even under the report''s own name');
+select test.ok(not kova_policy.feedback_screenshot_owned_by_caller('c0c0c0c0-0000-0000-0000-000000000003.jpg', 'c0c0c0c0-0000-0000-0000-000000000003'),
+               'ownership: a signed-out upload is not the caller''s');
+select test.ok(kova_policy.feedback_screenshot_owned_by_caller('c0c0c0c0-0000-0000-0000-000000000009.jpg', 'c0c0c0c0-0000-0000-0000-000000000009')
+               and not kova_policy.feedback_screenshot_owned_by_caller('c0c0c0c0-0000-0000-0000-000000000009.jpg', 'c0c0c0c0-0000-0000-0000-000000000008'),
+               'ownership: with nothing stored, only the report''s own <id>.jpg name');
+-- The policy itself refuses, with the bind trigger out of the way (it runs first and would drop the binding).
+select test.as_('postgres');
+alter table public.feedback disable trigger feedback_screenshot_bind;
+select test.as_('00000000-0000-0000-0000-0000000000b3');
+select test.err($$insert into public.feedback (id, kind, message, user_id, screenshot_path) values ('c0c0c0c0-0000-0000-0000-000000000002', 'bug', 'not mine', '00000000-0000-0000-0000-0000000000b3', 'c0c0c0c0-0000-0000-0000-000000000002.jpg')$$,
+                '42501', 'the insert policy refuses a report naming another account''s screenshot');
+insert into public.feedback (id, kind, message, user_id, screenshot_path) values ('c0c0c0c0-0000-0000-0000-000000000001', 'bug', 'mine', '00000000-0000-0000-0000-0000000000b3', 'c0c0c0c0-0000-0000-0000-000000000001.jpg');
+select test.as_('postgres');
+alter table public.feedback enable trigger feedback_screenshot_bind;
+select test.ok(exists (select 1 from public.feedback where id = 'c0c0c0c0-0000-0000-0000-000000000001' and screenshot_path = 'c0c0c0c0-0000-0000-0000-000000000001.jpg'),
+               'and files one naming the caller''s own upload');
+
+-- A deleted account's own screenshots are queued, and only those: what Storage records it as uploading
+-- (bound or never bound to a report) and a report's own <id>.jpg with no other uploader. A path its legacy
+-- report names that another account uploaded is left alone.
+insert into auth.users (id, email, created_at) values
+    ('00000000-0000-0000-0000-00000000c0f1', 'sweep-owner@example.com', now() - interval '20 days'),
+    ('00000000-0000-0000-0000-00000000c0f2', 'sweep-other@example.com', now() - interval '20 days'),
+    ('00000000-0000-0000-0000-00000000c0f3', 'auth-deleted@example.com', now() - interval '20 days');
+set local session_replication_role = replica;
+insert into storage.objects (bucket_id, name, owner_id) values
+    ('feedback-screenshots', 'c1c1c1c1-0000-0000-0000-000000000001.jpg', '00000000-0000-0000-0000-00000000c0f1'),  -- bound, own
+    ('feedback-screenshots', 'c1c1c1c1-0000-0000-0000-0000000000aa.jpg', '00000000-0000-0000-0000-00000000c0f1'),  -- own, no report
+    ('feedback-screenshots', 'c1c1c1c1-0000-0000-0000-000000000002.jpg', '00000000-0000-0000-0000-00000000c0f2'),  -- own name, other uploader
+    ('feedback-screenshots', 'someone-elses-legacy.jpg', '00000000-0000-0000-0000-00000000c0f2'),                  -- legacy path, other uploader
+    ('feedback-screenshots', 'c3c3c3c3-0000-0000-0000-000000000001.jpg', '00000000-0000-0000-0000-00000000c0f3');
+insert into public.feedback (id, user_id, kind, message, contact, screenshot_path) values
+    ('c1c1c1c1-0000-0000-0000-000000000001', '00000000-0000-0000-0000-00000000c0f1', 'bug', 'sweep one', null, 'c1c1c1c1-0000-0000-0000-000000000001.jpg'),
+    ('c1c1c1c1-0000-0000-0000-000000000002', '00000000-0000-0000-0000-00000000c0f1', 'bug', 'sweep two', null, 'c1c1c1c1-0000-0000-0000-000000000002.jpg'),
+    ('c1c1c1c1-0000-0000-0000-000000000003', '00000000-0000-0000-0000-00000000c0f1', 'bug', 'sweep three', null, 'someone-elses-legacy.jpg'),
+    ('c3c3c3c3-0000-0000-0000-000000000001', '00000000-0000-0000-0000-00000000c0f3', 'bug', 'auth-deleted secret text', 'auth-deleted@example.com', 'c3c3c3c3-0000-0000-0000-000000000001.jpg');
+set local session_replication_role = origin;
+select test.as_('00000000-0000-0000-0000-0000000000a1');
+select public.admin_delete_user('00000000-0000-0000-0000-00000000c0f1');
+select test.as_('postgres');
+select test.ok(not exists (select 1 from public.feedback where id::text like 'c1c1c1c1-%'), 'the swept account''s reports are deleted');
+select test.ok(exists (select 1 from public.pending_screenshot_deletions where name = 'c1c1c1c1-0000-0000-0000-000000000001.jpg')
+               and exists (select 1 from public.pending_screenshot_deletions where name = 'c1c1c1c1-0000-0000-0000-0000000000aa.jpg')
+               and exists (select 1 from kova_private.screenshot_tombstones where name = 'c1c1c1c1-0000-0000-0000-0000000000aa.jpg'),
+               'its own uploads are tombstoned and queued, including one no report points at');
+select test.ok(not exists (select 1 from public.pending_screenshot_deletions where name in ('c1c1c1c1-0000-0000-0000-000000000002.jpg', 'someone-elses-legacy.jpg'))
+               and not exists (select 1 from kova_private.screenshot_tombstones where name in ('c1c1c1c1-0000-0000-0000-000000000002.jpg', 'someone-elses-legacy.jpg')),
+               'screenshots its reports named but another account uploaded are not queued');
+select test.ok((select prosrc from pg_proc where oid = 'kova_private.forget_account_feedback(uuid)'::regprocedure) like '%is distinct from $2%',
+               'forget_account_feedback is the iOS definition (owner-checked), whatever was there before');
+-- Deleting the user directly (Supabase Auth's admin API, the dashboard) sweeps the feedback too.
+select test.ok(exists (select 1 from pg_trigger where tgrelid = 'auth.users'::regclass and tgname = 'kova_forget_feedback' and not tgisinternal),
+               'auth.users has the feedback sweep trigger');
+-- With an owner's live session in the claims (the audit trigger would log an admin's feedback deletes), as the
+-- owner role that deletes from auth.users.
+select test.as_('00000000-0000-0000-0000-0000000000a1');
+reset role;
+select test.ok(public.is_admin(), 'the deleting session carries an admin''s claims');
+delete from auth.users where id = '00000000-0000-0000-0000-00000000c0f3';
+select test.as_('postgres');
+select test.ok(not exists (select 1 from public.feedback where id = 'c3c3c3c3-0000-0000-0000-000000000001' or message like 'auth-deleted%' or contact = 'auth-deleted@example.com'),
+               'a direct Auth deletion deletes the account''s feedback (message and contact), not just its user_id');
+select test.ok(exists (select 1 from public.pending_screenshot_deletions where name = 'c3c3c3c3-0000-0000-0000-000000000001.jpg')
+               and exists (select 1 from kova_private.screenshot_tombstones where name = 'c3c3c3c3-0000-0000-0000-000000000001.jpg'),
+               'and tombstones and queues its screenshot');
+select test.ok(not exists (select 1 from public.admin_audit_log where target_id = 'c3c3c3c3-0000-0000-0000-000000000001' or details::text like '%auth-deleted secret%'),
+               'with no copy of the message in the audit log, even with an admin''s claims on the deleting session');
+-- Both deletion RPCs lock the account before reading its identities.
+select test.ok((select bool_and(strpos(prosrc, 'for update') > 0 and strpos(prosrc, 'for update') < strpos(prosrc, 'auth.identities'))
+                  from pg_proc where oid in ('public.admin_delete_user(uuid)'::regprocedure, 'public.delete_my_account()'::regprocedure)),
+               'admin_delete_user and delete_my_account lock the account before the Apple check (0027_apple_delete_race_test.sh races it)');
+
 -- =====================================================================================================
 -- 10. Digest cron
 -- =====================================================================================================
 select test.ok((select command from cron.job where jobname = 'tower-digest') = 'select kova_private.run_digest()', 'the digest job carries no secret');
 select test.ok(not exists (select 1 from cron.job_run_details where command like '%x-digest-secret%'), 'old runs with the secret are cleared');
+-- Any job, whatever its name, carrying the secret inline is unscheduled, and its runs cleared, in any case.
+insert into cron.job (jobname, schedule, command) values
+    ('nightly-digest-copy', '0 1 * * *', $c$select net.http_post(url := 'https://x.example.test/d', headers := '{"X-Digest-Secret": "abc"}'::jsonb)$c$),
+    (null, '0 2 * * *', $c$select net.http_post(url := 'https://x.example.test/d', headers := '{"x-digest-secret": "abc"}'::jsonb)$c$),
+    ('value-inline', '0 3 * * *', $c$select net.http_post(url := 'https://x.example.test/d', headers := jsonb_build_object('authorization', 'digest-from-settings'))$c$),
+    ('unrelated', '0 4 * * *', 'select 1');
+insert into cron.job_run_details (jobid, command) values
+    (1, $c$select net.http_post(url := 'https://x.example.test/d', headers := '{"X-Digest-Secret": "abc"}'::jsonb)$c$),
+    (1, $c$select net.http_post(url := 'https://x.example.test/d', headers := jsonb_build_object('a', 'digest-from-settings'))$c$),
+    (1, 'select 1');
+select kova_private.schedule_digest();
+select test.ok(not exists (select 1 from cron.job where command ilike '%x-digest-secret%' or command like '%digest-from-settings%'),
+               'every cron job carrying the digest secret inline is unscheduled, named or not, header in any case or the value itself');
+select test.ok(exists (select 1 from cron.job where jobname = 'unrelated') and exists (select 1 from cron.job where jobname = 'tower-digest-settle'),
+               'other jobs are left alone');
+select test.ok(exists (select 1 from kova_private.digest_runs where detail = 'cron job nightly-digest-copy unscheduled: it carried the digest secret inline.')
+               and not exists (select 1 from kova_private.digest_runs where detail like '%digest-from-settings%'),
+               'each is recorded by name, never with the secret');
+select test.ok(not exists (select 1 from cron.job_run_details where command ilike '%x-digest-secret%' or command like '%digest-from-settings%')
+               and exists (select 1 from cron.job_run_details where command = 'select 1'),
+               'runs carrying the secret are cleared whatever the header''s case; other runs stay');
+delete from cron.job where jobname = 'unrelated';
+-- Those records share this transaction's time with the runs below; keep them out of the Recent sends checks.
+delete from kova_private.digest_runs where detail like 'cron job % unscheduled: it carried the digest secret inline.';
 -- The feature branch kept the secret in kova_private.settings (fixtures/before_0027.sql): it is in Vault now.
 select test.ok((select decrypted_secret from vault.decrypted_secrets where name = 'digest_secret') = 'digest-from-settings', 'a digest secret left in settings is moved into Vault');
 select test.ok(not exists (select 1 from kova_private.settings where key = 'digest_secret'), 'the plaintext copy in settings is deleted');

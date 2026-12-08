@@ -399,6 +399,13 @@ user_agent, user_id)`.
   - The guard also refuses (22023) a message outside 1–4,000 characters, a contact over 254 characters,
     diagnostics over 4 KB and a kind over 40 characters, in case a live table lacks those checks.
   - Limit: 10 an hour per account or IP.
+  - Policy: 0027 drops every inherited insert policy on `feedback` (the iOS schema, applied first, leaves one
+    calling `kova_policy.feedback_screenshot_uploaded_by_caller`, which section 9 would revoke, refusing every
+    signed-in report with a screenshot) and the iOS helper with it, and installs its own "Anyone can send
+    feedback": filed as the caller or anonymously, and a signed-in report names only a screenshot that account
+    owns (`kova_policy.feedback_screenshot_owned_by_caller(name, id)`: Storage records it as the uploader, or
+    nothing is stored and the name is the report's own `<id>.jpg`). The bind trigger below runs first and
+    drops any other binding, so the policy is a backstop and never costs a report its text.
 - `feedback.contact` cannot be selected directly. Tower reads it through `admin_feedback_contacts(ids)`:
   full for editors and owners, masked for viewers.
 - Tower can update only `status` and `admin_note` on a feedback row (column grant).
@@ -483,16 +490,22 @@ user_agent, user_id)`.
 - Deleting an account deletes its feedback, on every path: `delete_my_account`, `admin_delete_user` and the
   iOS function all call `kova_private.forget_account_feedback(target)`. It deletes the feedback rows (text,
   contact, diagnostics) with the request's claims cleared, so the audit trigger keeps no message preview,
-  then tombstones each screenshot and queues it in `public.pending_screenshot_deletions` (service role
-  only) for the delete-account function to remove through the Storage API. Before 0027 Tower's
-  `admin_delete_user` deleted only the `auth.users` row, so the feedback stayed with `user_id` set to null.
-  The table and function match the iOS repo's `supabase/schema.sql`. 0027 creates the table only when
-  missing. It keeps an existing `forget_account_feedback` only if its settings clear the claims
-  (`request.jwt.claims=` in `pg_proc.proconfig`, as the iOS definition does); a copy that does not is
-  replaced with 0027's (the iOS definition) and a WARNING says so, and one with a return type other than
+  then tombstones and queues in `public.pending_screenshot_deletions` (service role only) the account's own
+  screenshots, for the delete-account function to remove through the Storage API: every object Storage
+  records the account as uploading (including one whose feedback row never arrived), and a name its own
+  feedback is bound to (`<that row's id>.jpg`) unless Storage records another uploader. A path its feedback
+  names that another account uploaded is left alone. Before 0027 Tower's `admin_delete_user` deleted only
+  the `auth.users` row, so the feedback stayed with `user_id` set to null. The table and function match the
+  iOS repo's `supabase/schema.sql` byte for byte; 0027 creates the table only when missing and always
+  installs the function, so it ends the same whichever applies last. One with a return type other than
   `void` stops the migration with an error asking to compare and drop it.
-- Both 0027 deletion paths lock the account row (`select … from auth.users … for update`) before sweeping its
-  feedback. A feedback insert for that account (its foreign-key check takes a key-share lock on the row)
+- A deletion that skips every RPC (Supabase Auth's admin API, the dashboard's Delete user, a service-role
+  script) sweeps the feedback too: a `before delete` trigger on `auth.users` (`kova_forget_feedback`, running
+  `kova_private.forget_deleted_account_feedback()` as the owner) calls `forget_account_feedback` for the row.
+  On the RPC paths it finds nothing left. The rollback keeps it.
+- Both 0027 deletion paths lock the account row (`select … from auth.users … for update`) before reading its
+  identities or sweeping its feedback. Linking Sign in with Apple waits on the same lock, so the Apple check
+  sees an identity linked while the deletion waited (`0027_apple_delete_race_test.sh`). A feedback insert for that account (its foreign-key check takes a key-share lock on the row)
   waits for the deletion and then fails, so nothing filed between the sweep and the account delete survives
   with `user_id` nulled (`0027_feedback_delete_race_test.sh`). The iOS `delete_account_queuing_revocation`
   should take the same lock; that function lives in the iOS repo.
@@ -612,7 +625,8 @@ confirmed approval, which does not count) and B (two-factor required with no app
   and `authenticated`, and granted to `service_role`. Then only these are granted back:
   - **anon + authenticated:** `report_client`, `report_coverage`, `speed_limits_in_box`, `cameras_in_box`,
     `disabled_regions`, `is_admin` (the view's helper; answers only about the caller), and
-    `kova_policy.feedback_screenshot_slot_open` (Storage upload policy).
+    `kova_policy.feedback_screenshot_slot_open` (Storage upload policy) and
+    `kova_policy.feedback_screenshot_owned_by_caller` (the feedback insert policy).
   - **authenticated:** `delete_my_account`, `admin_mfa_status`, `kova_policy.feedback_screenshot_referenced`
     and `kova_policy.feedback_screenshot_deletable` (Storage read and delete policies), and the reviewed
     `admin_*` functions.
@@ -672,8 +686,11 @@ confirmed approval, which does not count) and B (two-factor required with no app
 ### 11. Digest cron
 
 `kova_private.run_digest()` reads `digest_secret` from Vault when it runs. The job is rescheduled as
-`select kova_private.run_digest()`, so the secret is no longer in `cron.job`. Old
-`cron.job_run_details` rows that contain it are deleted (or a notice tells you to delete them).
+`select kova_private.run_digest()`, so the secret is no longer in `cron.job`. Any other cron job, whatever
+its name (or none), whose command carries the secret inline (an `x-digest-secret` header in any case, or the
+secret's value itself, `kova_private.carries_digest_secret`) is unscheduled with a WARNING and a "Not sent"
+entry naming the job. Old `cron.job_run_details` rows that carry it are deleted the same way (or a notice
+tells you to delete them).
 
 The Tower feature branch's schedule kept the secret in `kova_private.settings` (`digest_secret`) and ran
 `kova_private.run_tower_digest()`. 0027 moves it (`kova_private.digest_secret_to_vault()`):
@@ -762,6 +779,7 @@ New:
 | `admin_request_ip_source()` | owner | text: `'using <header> · cf-connecting-ip <fingerprint> · x-real-ip <fingerprint>'`, where `<header>` is `none`, `cf-connecting-ip` or `x-real-ip` and a fingerprint is 8 hex characters or `-` when the header is absent |
 | `admin_set_ip_header(header text)` | owner | void; `header` is `none`, `cf-connecting-ip` or `x-real-ip` |
 | `kova_policy.feedback_screenshot_slot_open(name)`, `_referenced(name)`, `_deletable(name)` | Storage policies only (not an RPC) | boolean |
+| `kova_policy.feedback_screenshot_owned_by_caller(name, id)` | The feedback insert policy only (not an RPC) | boolean |
 | `push_test_allowed(who uuid)` | service role (`tower-push`) | boolean |
 | `tiles_check_allowed(who uuid)` | service role (`tower-tiles`) | boolean (60 in any rolling hour per admin) |
 | `admin_tiles_ok()` | authenticated (`tower-tiles`, with the caller's token) | boolean: `is_admin()` on an aal2 session |
@@ -857,7 +875,7 @@ with `server_time=<ISO>` in the details. `updated_at` is stored exactly as sent,
    - Test it with `select kova_private.run_digest();`, then check Admins → Daily digest → Recent sends
      (it shows "Sending…" until the settle job runs, within 10 minutes).
    - If the migration raised the notice about `cron.job_run_details`, run
-     `delete from cron.job_run_details where command like '%x-digest-secret%';`.
+     `delete from cron.job_run_details where kova_private.carries_digest_secret(command);`.
 2. **Push secret.**
    - Run `select vault.create_secret('<TOWER_PUSH_SECRET>', 'tower_push_secret');`.
    - Then remove the old copy: `delete from kova_private.settings where key = 'push_secret';`.

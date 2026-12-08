@@ -22,7 +22,9 @@
 --   push_test_allowed, and revoked TRUNCATE/unused write grants. Also kept: sync_snapshots' version column and
 --   newest-wins trigger (the contract iOS, Android and the web share, also installed by the iOS schema), the
 --   audit trigger that logs deleted feedback without its text, and tower-tiles' aal2 check and rolling window
---   (admin_tiles_ok, tile_checks).
+--   (admin_tiles_ok, tile_checks). Also kept: a deleted account's feedback going with it on every path
+--   (forget_account_feedback, queuing only the account's own screenshots, and the auth.users trigger that sweeps
+--   it when an account is deleted directly through Supabase Auth), and the cron clean-up of inline digest secrets.
 -- Rerunnable. Re-apply 0027 afterwards with supabase/migrations/0027_security_hardening.sql.
 begin;
 
@@ -143,8 +145,12 @@ do $$ begin
                    using (bucket_id = 'feedback-screenshots' and (select public.is_admin()))$p$;
     end if;
 end $$;
--- No policy or trigger uses the Storage policy helpers any more.
+-- No Storage policy or trigger uses the policy helpers any more. 0027's feedback insert policy does, so it goes
+-- with them and the pre-0027 one is put back (filed as yourself or anonymously, no screenshot check).
+drop policy if exists "Anyone can send feedback" on public.feedback;
 drop schema if exists kova_policy cascade;
+create policy "Anyone can send feedback" on public.feedback for insert to anon, authenticated
+    with check (user_id is null or user_id = auth.uid());
 
 -- ---- client_errors (kova-web's policy) -----------------------------------------------------------
 do $$ begin
