@@ -1004,8 +1004,10 @@ end $$;
 -- delete-account function's delete_account_queuing_revocation, and Tower's admin_delete_user): the rows are
 -- deleted, and their screenshots tombstoned and queued in public.pending_screenshot_deletions for the
 -- delete-account function to remove through the Storage API. Table and function as in the iOS repo's
--- supabase/schema.sql (kova-maps), created here only when missing so a database without the iOS schema
--- update gets them too and one with it keeps the iOS definitions.
+-- supabase/schema.sql (kova-maps). The table is created only when missing. The function is (re)created when
+-- it is missing or when the copy in the database does not clear the request's claims (an older or edited
+-- copy would let the audit trigger keep a preview of every deleted message); a copy that clears them is the
+-- iOS definition and is kept. One with another return type stops the migration.
 create table if not exists public.pending_screenshot_deletions (
     name text primary key,
     queued_at timestamptz not null default now(),
@@ -1018,10 +1020,18 @@ grant all on public.pending_screenshot_deletions to service_role;
 
 -- Runs with the request's claims cleared, so the audit trigger (which logs an admin caller's feedback deletes
 -- with a preview of the message) keeps no copy of the deleted messages.
-do $do$ begin
-    if to_regprocedure('kova_private.forget_account_feedback(uuid)') is null then
+do $do$
+declare f regprocedure := to_regprocedure('kova_private.forget_account_feedback(uuid)');
+begin
+    if f is not null and (select p.prorettype <> 'void'::regtype from pg_proc p where p.oid = f) then
+        raise exception 'kova_private.forget_account_feedback(uuid) exists with a return type other than void. Compare it with 0027 and the iOS supabase/schema.sql, drop it, then re-run 0027.';
+    end if;
+    if f is null or not exists (select 1 from pg_proc p where p.oid = f and 'request.jwt.claims=' = any(coalesce(p.proconfig, '{}'))) then
+        if f is not null then
+            raise warning 'kova_private.forget_account_feedback(uuid) did not clear the request''s claims; replaced with 0027''s definition (the iOS one).';
+        end if;
         execute $fn$
-create function kova_private.forget_account_feedback(target uuid)
+create or replace function kova_private.forget_account_feedback(target uuid)
 returns void
 language plpgsql
 security definer
@@ -2040,7 +2050,11 @@ as $$ select p.oid::regprocedure::text from pg_proc p join pg_namespace n on n.o
               'public.admin_log(text, text, text, jsonb)', 'public.is_blocked_reporter()',
               'public.client_counted(text, text, text, text)', 'public.storage_orphan_screenshots(integer)',
               'public.push_test_allowed(uuid)', 'public.push_recipient_now(uuid, text)',
-              'public.digest_recipient_now(uuid)']) r(sig) where to_regprocedure(r.sig) is not null)
+              'public.digest_recipient_now(uuid)', 'public.tiles_check_allowed(uuid)',
+              -- The iOS delete-account function's routines (kova-maps supabase/schema.sql): granted to the
+              -- service role only (the delete-account Edge Function), never to the API roles.
+              'public.authorize_account_deletion(uuid, uuid, text)',
+              'public.delete_account_queuing_revocation(uuid, uuid, text, text, text)']) r(sig) where to_regprocedure(r.sig) is not null)
        order by 1 $$;
 revoke all on function kova_private.unreviewed_routines() from public, anon, authenticated;
 
@@ -2049,6 +2063,12 @@ revoke all on function kova_private.unreviewed_routines() from public, anon, aut
 create or replace function public.push_test_allowed(who uuid)
 returns boolean language sql volatile security definer set search_path = ''
 as $$ select who is not null and kova_private.take('push-test:u:' || who::text, 5, interval '1 hour') $$;
+
+-- tower-tiles (Map data's tile status, fetched server-side from tiles.kovamaps.com): at most 60 checks an hour
+-- per admin, so a stolen admin token cannot turn the function into a request pump. Service role only.
+create or replace function public.tiles_check_allowed(who uuid)
+returns boolean language sql volatile security definer set search_path = ''
+as $$ select who is not null and kova_private.take('tiles-check:u:' || who::text, 60, interval '1 hour') $$;
 
 -- ===========================================================================================
 -- 9. Execute privileges and table grants

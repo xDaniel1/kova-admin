@@ -1,8 +1,13 @@
 // Tile data status for Tower's Map data page. tiles.kovamaps.com (Cloudflare R2) sends no CORS header,
 // so the browser can't read it; this reads the public lane manifest and probes one tree and building
-// tile server-side. Everything it returns is public. Deploy with Verify JWT ON (Tower calls it signed in).
+// tile server-side. Everything it returns is public, but only Tower's admins may call it (is_admin(), asked
+// as the caller, so the two-factor rule applies), at most 60 times an hour each (tiles_check_allowed, a
+// counter in the database), so an app user's token cannot use it to make requests. Deploy with Verify JWT
+// ON, after migration 0027. SUPABASE_URL, SUPABASE_ANON_KEY and SUPABASE_SERVICE_ROLE_KEY are provided by Supabase.
+import { createClient } from "npm:@supabase/supabase-js@2.49.1";
+
 const HOST = "https://tiles.kovamaps.com";
-const cors = { "Access-Control-Allow-Origin": "https://tower.kovamaps.com", "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type", "Vary": "Origin" };
+const cors = { "Access-Control-Allow-Origin": "https://tower.kovamaps.com", "Access-Control-Allow-Headers": "authorization, x-client-info, apikey, content-type", "Access-Control-Allow-Methods": "GET, OPTIONS", "Vary": "Origin" };
 const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json", ...cors } });
 // Lane manifest rows: keys are tile rows (y), values are inclusive runs of x ([from, to]). Checked against
 // the live manifest: populated runs sum to tile_count (10,073 on 2026-11-24).
@@ -20,6 +25,20 @@ async function probe(path: string) {
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response(null, { headers: cors });
+  if (req.method !== "GET") return json(405, { error: "GET only" });
+  const env = (k: string) => Deno.env.get(k) ?? "";
+  const token = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "");
+  const service = createClient(env("SUPABASE_URL"), env("SUPABASE_SERVICE_ROLE_KEY"), { auth: { persistSession: false } });
+  const { data: who } = await service.auth.getUser(token);
+  if (!who?.user) return json(401, { error: "sign in" });
+  const caller = createClient(env("SUPABASE_URL"), env("SUPABASE_ANON_KEY"), {
+    auth: { persistSession: false }, global: { headers: { Authorization: `Bearer ${token}` } },
+  });
+  const { data: isAdmin, error: adminError } = await caller.rpc("is_admin");
+  if (adminError || isAdmin !== true) return json(403, { error: "admins only" });
+  const { data: allowed, error: limitError } = await service.rpc("tiles_check_allowed", { who: who.user.id });
+  if (limitError) return json(500, { error: "rate limit unavailable" });
+  if (allowed !== true) return json(429, { error: "too many tile checks, try again later" });
   const url = new URL(req.url);
   const x = int(url.searchParams.get("x")), y = int(url.searchParams.get("y"));
   let lanes: unknown = null;

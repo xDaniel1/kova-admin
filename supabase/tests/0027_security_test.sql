@@ -1000,7 +1000,14 @@ select test.as_('service');
 select test.ok((select bool_and(public.push_test_allowed('00000000-0000-0000-0000-0000000000a1')) from generate_series(1, 5))
                and not public.push_test_allowed('00000000-0000-0000-0000-0000000000a1')
                and public.push_test_allowed('00000000-0000-0000-0000-0000000000a2'), 'push tests: five an hour per admin');
+select test.ok((select bool_and(public.tiles_check_allowed('00000000-0000-0000-0000-0000000000a1')) from generate_series(1, 60)), 'tile checks: sixty an hour per admin');
+select test.ok(not public.tiles_check_allowed('00000000-0000-0000-0000-0000000000a1'), 'the sixty-first is refused');
+select test.ok(public.tiles_check_allowed('00000000-0000-0000-0000-0000000000a2') and not public.tiles_check_allowed(null), 'counted per admin; no account, no check');
 select test.as_('postgres');
+select test.ok(not has_function_privilege('authenticated', 'public.tiles_check_allowed(uuid)', 'execute') and not has_function_privilege('anon', 'public.tiles_check_allowed(uuid)', 'execute')
+               and has_function_privilege('service_role', 'public.tiles_check_allowed(uuid)', 'execute')
+               and not exists (select 1 from kova_private.unreviewed_routines() where routine = 'public.tiles_check_allowed(uuid)'),
+               'only the service role (tower-tiles) spends tile checks, and it is on the reviewed list');
 create function public.zz_new_function() returns int language sql as 'select 1';
 select test.ok(not has_function_privilege('anon', 'public.zz_new_function()', 'execute') and not has_function_privilege('authenticated', 'public.zz_new_function()', 'execute'),
                'new functions are not executable by API roles by default');
@@ -1195,6 +1202,18 @@ select test.ok(not exists (select 1 from public.feedback where id::text like 'f8
 insert into auth.identities (user_id, provider) values ('00000000-0000-0000-0000-0000000000f9', 'apple');
 create function public.delete_account_queuing_revocation(target uuid, caller_session_id uuid, caller_aal text, apple_client_id text default null, apple_refresh_token text default null)
 returns uuid language sql security definer set search_path = '' as $$ select null::uuid $$;
+create function public.authorize_account_deletion(target uuid, caller_session_id uuid, caller_aal text)
+returns void language plpgsql security definer set search_path = '' as $$ begin end $$;
+revoke all on function public.authorize_account_deletion(uuid, uuid, text) from public, anon, authenticated;
+revoke all on function public.delete_account_queuing_revocation(uuid, uuid, text, text, text) from public, anon, authenticated;
+select test.ok(not exists (select 1 from kova_private.unreviewed_routines() where routine in
+                   ('public.authorize_account_deletion(uuid,uuid,text)', 'public.delete_account_queuing_revocation(uuid,uuid,text,text,text)')),
+               'the iOS delete-account routines are on the reviewed service-role list (no production warning)');
+create function public.authorize_account_deletion(target uuid) returns void language sql as $$ select $$;
+select test.ok(exists (select 1 from kova_private.unreviewed_routines() where routine = 'public.authorize_account_deletion(uuid)'),
+               'a different overload of them is still reported');
+drop function public.authorize_account_deletion(uuid);
+drop function public.authorize_account_deletion(uuid, uuid, text);
 select test.as_('00000000-0000-0000-0000-0000000000f9');
 select test.err($$select public.delete_my_account()$$, '42501', 'a Sign in with Apple account is sent to the delete-account function');
 select test.as_('postgres');
@@ -1218,6 +1237,8 @@ select test.ok(exists (select 1 from pg_proc where proname = 'admin_delete_user'
 select test.ok(not has_table_privilege('authenticated', 'public.pending_screenshot_deletions', 'select') and not has_table_privilege('anon', 'public.pending_screenshot_deletions', 'insert')
                and has_table_privilege('service_role', 'public.pending_screenshot_deletions', 'select,insert,update,delete'),
                'the screenshot deletion queue is service-role only');
+select test.ok((select 'request.jwt.claims=' = any(proconfig) and prosrc like '%pending_screenshot_deletions%' from pg_proc where oid = 'kova_private.forget_account_feedback(uuid)'::regprocedure),
+               'an inherited forget_account_feedback that kept the claims (fixtures/before_0027.sql) is replaced by the one that clears them');
 select test.ok(not has_function_privilege('authenticated', 'kova_private.forget_account_feedback(uuid)', 'execute') and not has_function_privilege('anon', 'kova_private.forget_account_feedback(uuid)', 'execute'),
                'the API roles cannot call forget_account_feedback');
 

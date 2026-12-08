@@ -29,7 +29,8 @@ to undo it.
 5. Apply 0027 in the SQL editor as `postgres`. Read its WARNINGs: a digest secret that was not moved, or
    that differs from Vault's, keeps the old digest job only if it posts to `digest_url`; otherwise the job is
    unscheduled until resolved (see "11. Digest cron").
-6. Deploy the `tower-push` and `tower-digest` Edge Functions from this branch.
+6. Deploy the `tower-push`, `tower-digest` and `tower-tiles` Edge Functions from this branch (`tower-tiles`
+   needs 0027's `tiles_check_allowed`; deployed before it, Map data's tile status answers 500).
 7. **Choose the IP header** the same day (owner step 3): until then, signed-out apps share their global
    ceilings with every other signed-out caller, so one script can use them up for all signed-out users.
    Signed-in users have their own ceilings and are not affected.
@@ -448,6 +449,10 @@ user_agent, user_id)`.
   current Tower access, including MFA, and are limited to 5 an hour per admin
   (`push_test_allowed(who)`, service role only; over the limit the function returns 429). Dead-subscription cleanup matches the endpoint and keys so
   a newer subscription is kept.
+- `tower-tiles` (Map data's tile status) is for Tower admins only: before, any signed-in app user could
+  call it and make it fetch from tiles.kovamaps.com. It now answers 401 without a valid token, 403 unless
+  `is_admin()` (asked with the caller's token, so the two-factor rule applies) is true, and 429 after 60
+  checks an hour per admin (`tiles_check_allowed(who)`, service role only).
 
 ### 7. Roles
 
@@ -472,7 +477,11 @@ user_agent, user_id)`.
   then tombstones each screenshot and queues it in `public.pending_screenshot_deletions` (service role
   only) for the delete-account function to remove through the Storage API. Before 0027 Tower's
   `admin_delete_user` deleted only the `auth.users` row, so the feedback stayed with `user_id` set to null.
-  The table and function match the iOS repo's `supabase/schema.sql`; 0027 creates them only when missing.
+  The table and function match the iOS repo's `supabase/schema.sql`. 0027 creates the table only when
+  missing. It keeps an existing `forget_account_feedback` only if its settings clear the claims
+  (`request.jwt.claims=` in `pg_proc.proconfig`, as the iOS definition does); a copy that does not is
+  replaced with 0027's (the iOS definition) and a WARNING says so, and one with a return type other than
+  `void` stops the migration with an error asking to compare and drop it.
 - Both 0027 deletion paths lock the account row (`select … from auth.users … for update`) before sweeping its
   feedback. A feedback insert for that account (its foreign-key check takes a key-share lock on the row)
   waits for the deletion and then fails, so nothing filed between the sweep and the account delete survives
@@ -604,8 +613,12 @@ confirmed approval, which does not count) and B (two-factor required with no app
     ungranted and is reported with a WARNING; `select * from kova_private.unreviewed_routines();` lists
     them after applying. A signature missing from a database (a feature-branch function) is skipped.
   - No longer callable by clients: `admin_log`, `is_blocked_reporter`, `client_counted`,
-    `storage_orphan_screenshots` and `push_test_allowed` (service role only), and trigger functions
-    (triggers do not need EXECUTE).
+    `storage_orphan_screenshots`, `push_test_allowed` and `tiles_check_allowed` (service role only), and
+    trigger functions (triggers do not need EXECUTE).
+  - Also reviewed, so they raise no WARNING in production: the iOS delete-account routines
+    `authorize_account_deletion(uuid, uuid, text)` and
+    `delete_account_queuing_revocation(uuid, uuid, text, text, text)` (service role only, called by the
+    delete-account Edge Function). Other overloads of those names are still reported.
 - Default privileges: new functions get no execute for `PUBLIC`/`anon`/`authenticated` (for `postgres`,
   and for `supabase_admin` when the migration may change it).
 - `app_config`: `anon` may select only `(key, value)`. Tower (authenticated) keeps full rows.
@@ -723,6 +736,7 @@ New:
 | `admin_set_ip_header(header text)` | owner | void; `header` is `none`, `cf-connecting-ip` or `x-real-ip` |
 | `kova_policy.feedback_screenshot_slot_open(name)`, `_referenced(name)`, `_deletable(name)` | Storage policies only (not an RPC) | boolean |
 | `push_test_allowed(who uuid)` | service role (`tower-push`) | boolean |
+| `tiles_check_allowed(who uuid)` | service role (`tower-tiles`) | boolean (60 an hour per admin) |
 | `storage_orphan_screenshots(max_rows int)` | service role | `setof text` |
 | `admin_digest_runs()` | admins (from the feature branch's `digest-cron.sql`; now created and granted by 0027) | json array of the last ten runs `{at, status_code, outcome, detail}` |
 
@@ -888,7 +902,7 @@ its own clock.
 3. Applies every migration in `supabase/migrations` before 0027 (0003–0026b) in C-locale file-name
    order, so 0026 runs before 0026b. Nothing is read from other branches.
 4. Seeds pre-0027 data, then applies 0027 twice (rerunnable).
-5. Runs `0027_security_test.sql`, 417 assertions made as anon, drivers, viewer, editor, owner and
+5. Runs `0027_security_test.sql`, 424 assertions made as anon, drivers, viewer, editor, owner and
    the service role.
 6. Applies the rollback and runs `0027_rollback_test.sql` (17 checks, including the effective function privileges and Moderation for editors only).
 7. Recreates the approvals table as an earlier 0027 revision left it, with two-factor required and stale
@@ -899,7 +913,7 @@ its own clock.
    leaves the column absent; performs break-glass A with the runbook's own SQL (insert and on-conflict paths),
    checks that 0027 then applies with two-factor still required and the waiting editor named; empties the
    approvals with two-factor required (a revision before approvals), checks that applying stops, performs
-   break-glass B and checks that 0027 applies and leaves two-factor off; and runs the 417 assertions again. It also runs `supabase/staging/checks.sql` once to make
+   break-glass B and checks that 0027 applies and leaves two-factor off; and runs the 424 assertions again. It also runs `supabase/staging/checks.sql` once to make
    sure it parses (its results only mean something on staging).
 8. Runs six concurrency tests (eight checks) in separate sessions: two owners leaving at once
    (`0027_owner_race_test.sh`); a report hidden while its author's delete waits, and a decision racing the

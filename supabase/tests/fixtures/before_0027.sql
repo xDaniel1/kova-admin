@@ -43,3 +43,8 @@ select cron.schedule('tower-digest-settle', '*/10 * * * *', 'select kova_private
 -- The documented pre-0027 step: this environment's digest URL (0027 has no default).
 insert into kova_private.settings (key, value) values ('digest_url', 'https://digest.example.test/functions/v1/tower-digest')
 on conflict (key) do update set value = excluded.value;
+-- An older or edited copy of the iOS forget_account_feedback that does not clear the request's claims (the
+-- audit trigger would then log a preview of each deleted message). 0027 must replace it, not keep it.
+create function kova_private.forget_account_feedback(target uuid) returns void
+language plpgsql security definer set search_path = ''
+as $$ begin delete from public.feedback f where f.user_id = target; end $$;

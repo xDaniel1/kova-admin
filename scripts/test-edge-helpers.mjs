@@ -100,6 +100,7 @@ try {
           db.calls.push(name);
           if (name === 'is_admin') return { data: key === 'anon-key' && db.admins.has(token), error: null };
           if (key !== 'service-key') return { data: null, error: { message: 'permission denied' } };
+          if (name === 'tiles_check_allowed') { const n = (db.tileChecks[args.who] ?? 0) + 1; db.tileChecks[args.who] = n; return { data: n <= 60, error: null }; }
           if (name === 'push_test_allowed') { const n = (db.pushTests[args.who] ?? 0) + 1; db.pushTests[args.who] = n; return { data: n <= 5, error: null }; }
           if (name === 'push_recipient_now') { const sub = db.subs.find(x => x.id === args.subscription); return { data: sub ? { id: sub.id, endpoint: sub.endpoint, p256dh: 'k', auth: 'a' } : null, error: null }; }
           if (name === 'storage_orphan_screenshots') return { data: [], error: null };
@@ -163,6 +164,39 @@ try {
         assert.deepEqual(mails.map(m => m.to), [['owner@kova.test'], ['editor@kova.test']], 'one mail each, to that recipient alone; none to a former admin');
         assert.ok(mails.every(m => !/owner@kova|editor@kova/.test(m.html + m.text)), 'no addresses in the body');
         assert.ok(db.calls.includes('storage_orphan_screenshots') && db.calls.includes('digest_recipient_now'));
+      });
+    } finally { globalThis.fetch = realFetch; }
+  }
+  {
+    // tower-tiles: admins only (is_admin() asked with the caller's token), 60 checks an hour each.
+    const db = { calls: [], users: { 'owner-aal2': { id: 'owner' }, 'owner-aal1': { id: 'owner' }, 'app-user': { id: 'driver' } }, admins: new Set(['owner-aal2']), tileChecks: {} };
+    const fetched = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init) => {
+      fetched.push(String(url)); assert.ok(String(url).startsWith('https://tiles.kovamaps.com/'), `only the tile host is fetched: ${url}`);
+      return init?.method === 'HEAD' ? new Response(null, { status: 200, headers: { 'content-length': '10' } })
+                                     : new Response(JSON.stringify({ generation: 7, tile_count: 2, covered: { 1: [[1, 2]] }, populated: { 1: [[1, 1]] }, sources: [] }), { status: 200 });
+    };
+    try {
+      const serve = await handler('tower-tiles', { env, createClient: supabaseStub(db) });
+      const get = (token, method = 'GET') => serve(new Request('https://fn.example/tower-tiles?x=4823&y=6160', { method, headers: token ? { Authorization: `Bearer ${token}` } : {} }));
+      const codes = async (...tokens) => { const out = []; for (const t of tokens) out.push((await get(t)).status); return out; };
+      await check('tower-tiles handler: no token or the anon key is 401, before any tile request', async () => {
+        assert.deepEqual(await codes(null, 'anon-key'), [401, 401]); assert.equal(fetched.length, 0);
+      });
+      await check('tower-tiles handler: a signed-in app user is 403 (admins only), before any tile request', async () => {
+        assert.deepEqual(await codes('app-user'), [403]); assert.equal(fetched.length, 0); assert.equal(db.tileChecks.driver, undefined, 'and is not counted');
+      });
+      await check('tower-tiles handler: an aal1 owner (is_admin false under required two-factor) is 403', async () => assert.deepEqual(await codes('owner-aal1'), [403]));
+      await check('tower-tiles handler: only GET', async () => assert.equal((await get('owner-aal2', 'POST')).status, 405));
+      const first = await get('owner-aal2');
+      await check('tower-tiles handler: an admin gets the lane summary and the sample tiles', async () => {
+        assert.equal(first.status, 200); const body = await first.json();
+        assert.equal(body.lanes.generation, 7); assert.equal(body.lanes.covered, 2); assert.equal(body.sample.trees.status, 200);
+      });
+      const rest = []; for (let i = 0; i < 60; i++) rest.push((await get('owner-aal2')).status);
+      await check('tower-tiles handler: an admin\'s 61st check in an hour is 429', async () => {
+        assert.ok(rest.slice(0, 59).every(c => c === 200)); assert.equal(rest[59], 429);
       });
     } finally { globalThis.fetch = realFetch; }
   }
