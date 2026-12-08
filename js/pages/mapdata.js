@@ -39,12 +39,16 @@ export default async function mapData(ctx) {
         html`<span class="mono small">${r.sources}</span>`, html`<span title="${fmtDate(r.updated_at)}">${rel(r.updated_at)}</span>`, state(r.enabled), regionSwitch('speed_limits', r)]),
         { emptyText: 'No speed limits imported yet.' })}
       ${(d.speed_limit_sources || []).length ? html`<h3 class="eyebrow" style="margin-top:16px">Sources</h3>${table(['Source', 'Region', 'Segments', 'Wins over OSM', 'Counties', 'Limits', 'Updated', 'Status', ''], d.speed_limit_sources.map(r => [
-        html`<span class="mono">${r.source}</span>${/-streets|-centerline/.test(r.source) ? html` <span class="muted small">local streets</span>` : r.source.startsWith('fdot') ? html` <span class="muted small">state roads</span>` : ''}`, r.region, fmtNum(r.segments), html`<span data-auth="${r.source}">…</span>`, fmtNum(r.counties), html`${r.min_mph}–${r.max_mph} mph`, rel(r.updated_at), state(r.enabled), regionSwitch('speed_limit_sources', { region: r.source, enabled: r.enabled })]))}` : ''}
+        html`<span class="mono">${r.source}</span>${/-streets|-centerline/.test(r.source) ? html` <span class="muted small">local streets</span>` : /^(fdot|nysdot)/.test(r.source) ? html` <span class="muted small">state roads</span>` : ''}`, r.region, fmtNum(r.segments), html`<span data-auth="${r.source}">…</span>`, fmtNum(r.counties), html`${r.min_mph}–${r.max_mph} mph`, rel(r.updated_at), state(r.enabled), regionSwitch('speed_limit_sources', { region: r.source, enabled: r.enabled })]))}` : ''}
       ${(d.speed_limits_by_mph || []).length ? html`<details class="collapse" style="margin-top:10px"><summary>Segments by posted limit</summary>${table(['Limit', 'Segments'], d.speed_limits_by_mph.map(x => [x.mph + ' mph', fmtNum(x.n)]))}</details>` : ''}
       <p class="muted small" style="margin:10px 0 0">The apps read these ahead of OpenStreetMap inside each region. Turning a region or a single source off (for example one city's street inventory) hides its rows from every app at once, enforced in the database, and the apps fall back to OpenStreetMap there. New regions and sources appear here automatically when imported. Authoritative segments (state DOT records) win over OpenStreetMap; advisory ones (city street inventories) fill in where OpenStreetMap has nothing. The flag is set by each import and shown read-only here. Imports run from the iOS repo's <code>supabase/imports/</code>.</p>
       <details class="collapse" style="margin-top:10px" data-counties-wrap><summary>Coverage by county (road miles)</summary><div data-counties><p class="loading">Loading…</p></div></details></section>
 
     <section class="card" style="margin-top:18px"><div class="card-head"><h2>Coverage from drives</h2><span class="muted small">Last 30 days · reported by the apps</span></div><div data-coverage><p class="loading">Loading…</p></div></section>
+
+    <section class="card" style="margin-top:18px"><div class="card-head"><h2>Enforcement cameras</h2><span class="muted small">enforcement_cameras · cameras_in_box</span></div>
+      <div data-cameras><p class="loading">Loading…</p></div>
+      <p class="muted small" style="margin:10px 0 0">Official speed and red-light cameras from city and state open data, shown on the driving map by iOS. Turning a source off hides its cameras from every app at once (enforced inside <code>cameras_in_box</code>). New sources appear here automatically when imported.</p></section>
 
     <section class="card" style="margin-top:18px"><div class="card-head"><h2>Transit</h2><span class="muted small">transit_stops · transit_lines</span></div>
       ${table(['Region', 'Stops', 'Rail stops', 'Rail lines', 'Agencies', 'Updated', 'Status', ''], tr.map(r => [
@@ -58,19 +62,26 @@ export default async function mapData(ctx) {
       <p class="muted small" style="margin:10px 0 0">Airports draw Mapbox's floor plans; stations, malls and others draw OpenStreetMap plans that a nightly job publishes to kovamaps.com/indoor (<span data-cells-line>checking…</span>). A venue switched off disappears from the apps' venue list. The Indoor maps switch on App controls turns the whole feature off.</p>
       <h3 class="eyebrow" style="margin-top:16px">To do: airports without Mapbox floor plans</h3><div data-indoor-todo><p class="loading">Loading…</p></div></section>`.s;
 
-  qsa('[data-region]', ctx.el).forEach(b => b.onclick = async () => {
+  const bindRegionSwitches = root => qsa('[data-region]', root).forEach(b => b.onclick = async () => {
     const [dataset, region] = b.dataset.region.split('|'), on = !b.dataset.enabled;
-    const what = { speed_limits: 'speed limits', speed_limit_sources: 'this speed-limit source', transit: 'transit' }[dataset];
+    const what = { speed_limits: 'speed limits', speed_limit_sources: 'this speed-limit source', transit: 'transit', camera_sources: 'this camera source' }[dataset];
     if (!on && !confirm(`Turn off ${what} for ${region}? Every app stops showing this data for ${region} right away.`)) return;
     b.disabled = true;
     try { await api.setDataRegion(dataset, region, on); ctx.notice(`${region} ${what} turned ${on ? 'on' : 'off'}.`); if (ctx.alive()) await mapData(ctx); }
     catch (e) { ctx.fail(e); b.disabled = false; }
   });
+  bindRegionSwitches(ctx.el);
   const details = ctx.el.querySelector('[data-counties-wrap]');
   details.ontoggle = () => { if (!details.open || details.dataset.loaded) return; details.dataset.loaded = '1';
     api.speedLimitCounties().then(res => { const host = details.querySelector('[data-counties]'); if (!host || !ctx.alive()) return; const rows = res.rows || [];
       host.innerHTML = html`<p class="muted small">Computed ${rel(res.computed_at)}; refreshed every six hours.</p>`.s + table(['Region', 'County', 'Road miles', 'Segments', 'Sources', 'Limits', '55 mph and up'], rows.map(r => [r.region, r.county, fmtNum(r.miles), fmtNum(r.segments), html`<span class="mono small">${r.sources}</span>`, html`${r.min_mph}–${r.max_mph} <span class="muted small">avg ${r.avg_mph}</span>`, fmtNum(r.highway_segments)])).s; })
       .catch(e => { const host = details.querySelector('[data-counties]'); if (host) host.innerHTML = html`<p class="muted small">${e.message}</p>`.s; }); };
+  api.cameras().then(rows => { const host = ctx.el.querySelector('[data-cameras]'); if (!host || !ctx.alive()) return;
+    const total = rows.reduce((n, r) => n + (+r.cameras || 0), 0);
+    host.innerHTML = html`<p class="muted small" style="margin:0 0 8px">${fmtNum(total)} cameras from ${fmtNum(rows.length)} sources</p>${table(['Source', 'Cameras', 'Speed', 'Red light', 'Kinds', 'Updated', 'Status', ''], rows.map(r => [
+      html`<span class="mono">${r.source}</span>`, fmtNum(r.cameras), fmtNum(r.speed), fmtNum(r.redlight), html`<span class="small">${r.kinds || '—'}</span>`, rel(r.updated_at), state(r.enabled), regionSwitch('camera_sources', { region: r.source, enabled: r.enabled })]), { emptyText: 'No cameras imported yet.' })}`.s;
+    bindRegionSwitches(host);
+  }).catch(e => { const host = ctx.el.querySelector('[data-cameras]'); if (host) host.innerHTML = e.needsUpgrade ? '<p class="muted small">Needs migration 0026.</p>' : html`<p class="muted small">${e.message}</p>`.s; });
   api.coverage(30).then(c => { const host = ctx.el.querySelector('[data-coverage]'); if (!host || !ctx.alive()) return; host.innerHTML = coverageView(c).s; })
     .catch(e => { const host = ctx.el.querySelector('[data-coverage]'); if (host) host.innerHTML = e.needsUpgrade ? '<p class="muted small">Needs migration 0013.</p>' : html`<p class="muted small">${e.message}</p>`.s; });
   api.venues().then(vs => { const host = ctx.el.querySelector('[data-indoor-todo]'); if (!host || !ctx.alive()) return;

@@ -6,6 +6,7 @@
 -- Apply after 0009_version_registry.sql, as the database owner, in the Supabase SQL Editor. Rerunnable.
 begin;
 
+-- Keep in sync: identical copies in 0010, 0019, 0021 and 0023.
 create or replace function public.app_config_builds_only_up()
 returns trigger language plpgsql set search_path = ''
 as $$
@@ -15,10 +16,11 @@ begin
     foreach p in array array['ios', 'android', 'web', 'site'] loop
         old_b := old.value #>> array[p, 'build'];
         new_b := new.value #>> array[p, 'build'];
+        if new_b is not distinct from old_b then continue; end if; -- an untouched platform is never re-validated
         if new_b is not null and new_b !~ '^[0-9]+$' then
             raise exception 'Build for % must be a whole number, got %', p, new_b using errcode = '22023';
         end if;
-        if old_b ~ '^[0-9]+$' and (new_b is null or new_b::bigint < old_b::bigint) then
+        if old_b ~ '^[0-9]+$' and (new_b is null or new_b::numeric < old_b::numeric) then
             raise exception 'Build numbers only go up: % is %', p, old_b using errcode = '22023';
         end if;
     end loop;

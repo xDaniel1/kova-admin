@@ -96,3 +96,107 @@ export function versionLess(a, b) {
   for (let i = 0; i < Math.max(pa.length, pb.length); i++) { const x = pa[i] || 0, y = pb[i] || 0; if (x !== y) return x < y; }
   return false;
 }
+
+// A strict ISO-8601 instant (date, time, and Z or an offset), with real calendar values: no 2026-02-30,
+// no 24:00, no bare dates and no numbers. Returns epoch ms or NaN. Used by Live status and App controls.
+export function parseInstant(v) {
+  if (typeof v !== 'string') return NaN;
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(\.\d{1,6})?)?(Z|[+-](\d{2}):(\d{2}))$/.exec(v);
+  if (!m) return NaN;
+  const [y, mo, d, h, mi, s = '0'] = [m[1], m[2], m[3], m[4], m[5], m[6]].map(Number);
+  const dim = new Date(Date.UTC(y, mo, 0)).getUTCDate();
+  if (mo < 1 || mo > 12 || d < 1 || d > dim || h > 23 || mi > 59 || s > 59) return NaN;
+  if (m[8] !== 'Z' && (+m[9] * 60 + +m[10] > 840 || +m[10] > 59)) return NaN; // offsets run to ±14:00
+  const t = Date.parse(v);
+  return Number.isNaN(t) ? NaN : t;
+}
+
+// Contract §announcement: live when enabled, with a title or body, and now inside [starts_at, ends_at).
+// Malformed values count as absent. Shared by Home's Live status and App controls.
+export function announcementLive(x, now = Date.now()) {
+  const text = v => typeof v === 'string' ? v.trim() : '';
+  const bound = (v, dflt) => (v == null || v === '' ? dflt : parseInstant(v));
+  if (!x || typeof x !== 'object' || x.enabled !== true || !(text(x.title) || text(x.body))) return false;
+  const s = bound(x.starts_at, -Infinity), e = bound(x.ends_at, Infinity);
+  return !Number.isNaN(s) && !Number.isNaN(e) && now >= s && now < e;
+}
+
+// How one live install (an admin_live_builds row) reads Tower's settings (contract adoption table):
+// 'override' = iOS 6+ / web 1.0.2+ (global + platform override), 'global' = iOS build 5 / valid web
+// before 1.0.2 (global only), null = reads nothing (iOS 3-4, unknown build, malformed web version).
+// `blocked` = a reader below a valid min_version, which sees the required-update screen instead.
+export const validVersion = v => typeof v === 'string' && /^\d+(\.\d+)*$/.test(v);
+export const ANDROID_READS_FROM = 3; // first Android release that reads Tower (contract adoption table)
+// How many installs in a live build row read Tower. Android before build 3 only reads it in pre-release
+// installs that report config_keys, so a mixed row counts just those (n - no_keys); without a no_keys
+// count (before migration 0023) the number is unknown (null). Every other row counts in full.
+export function readersOf(platform, g) {
+  const n = +g?.n || 0;
+  if (platform !== 'android') return n;
+  const b = /^\d+$/.test(g?.build || '') ? +g.build : -1;
+  if (b >= ANDROID_READS_FROM) return n;
+  if (g?.reports_keys !== true) return 0;
+  return g.no_keys == null ? null : Math.max(0, n - (+g.no_keys || 0));
+}
+export function installCohort(platform, g, conf) {
+  let kind = null;
+  // Android reads global settings and its own override from build 3; an install that reports config_keys
+  // reads them whatever its build says (pre-release builds).
+  if (platform === 'android') { const n = /^\d+$/.test(g?.build || '') ? +g.build : -1; kind = n >= ANDROID_READS_FROM || g?.reports_keys === true || (Array.isArray(g?.config_keys) && g.config_keys.length > 0) ? 'override' : null; }
+  else if (platform === 'ios') { const n = /^\d+$/.test(g?.build || '') ? +g.build : -1; kind = n >= 6 ? 'override' : n === 5 ? 'global' : null; }
+  else if (platform === 'web') kind = !validVersion(g?.version) ? null : versionLess(g.version, '1.0.2') ? 'global' : 'override';
+  const min = conf?.min_version?.[platform];
+  const blocked = !!kind && validVersion(min) && validVersion(g?.version) && versionLess(g.version, min);
+  return { kind, blocked };
+}
+
+// Who actually sees the announcement, by install cohort (contract adoption table and §announcement).
+// Adoption first: iOS 6+ and web 1.0.2+ read their platform override as well as the global settings; iOS
+// build 5 and web before 1.0.2 read only the global settings; iOS 3-4, unknown builds and malformed web
+// versions read nothing and are left out. Then each reader cohort's banner source is resolved (its own
+// platform announcement, else the global one), and only then the update gate: readers below
+// min_version get the required-update screen instead. `builds` are admin_live_builds rows; pass null
+// when they could not be loaded and this returns null (unknown). A platform with zero rows falls back to
+// the platform-level rule. Returns [{ platform, label, state: 'live'|'hidden'|'blocked', source, n }].
+export function announcementReach(conf, builds, now = Date.now()) {
+  if (!Array.isArray(builds)) return null;
+  const out = [], L = { ios: 'iOS', web: 'Web', android: 'Android' };
+  const minV = conf?.min_version || {};
+  const globalLive = announcementLive(conf?.announcement, now);
+  const gMaint = conf?.maintenance?.enabled === true;
+  for (const p of ['ios', 'web', 'android']) {
+    const o = conf?.platform_overrides?.[p] || {};
+    const ownLive = announcementLive(o.announcement, now);
+    const pMaint = o.maintenance?.enabled === true;
+    const rows = builds.filter(g => g.platform === p);
+    const source = kind => kind === 'override' ? (ownLive ? 'platform' : globalLive ? 'global' : null) : (globalLive ? 'global' : null);
+    const hiddenFor = kind => gMaint || (kind === 'override' && pMaint);
+    if (!rows.length) { if (p === 'android') continue; const src = source('override'); if (src) out.push({ platform: p, label: L[p], n: null, state: hiddenFor('override') ? 'hidden' : 'live', source: src }); continue; }
+    const acc = new Map(); // key: kind|state|source -> n
+    for (const g of rows) {
+      const { kind, blocked } = installCohort(p, g, conf); if (!kind) continue;
+      const src = source(kind); if (!src) continue;
+      const state = blocked ? 'blocked' : hiddenFor(kind) ? 'hidden' : 'live';
+      const cnt = readersOf(p, g); if (!cnt) continue; // unknown or zero readers are never claimed
+      const k = `${kind}|${state}|${src}`; acc.set(k, (acc.get(k) || 0) + cnt);
+    }
+    const kinds = new Set([...acc.keys()].map(k => k.split('|')[0]));
+    for (const [k, n] of acc) {
+      const [kind, state, src] = k.split('|');
+      // Legacy readers always keep their own label; an override cohort shown alone uses the platform name.
+      const base = kind === 'global' ? (p === 'ios' ? 'iOS build 5' : 'Web before 1.0.2') : kinds.size > 1 ? (p === 'ios' ? 'iOS 6+' : 'Web 1.0.2+') : L[p];
+      out.push({ platform: p, label: state === 'blocked' ? `${base} below ${minV[p]}` : base, n, state, source: src });
+    }
+  }
+  return out;
+}
+
+// Whether a live build row (admin_live_builds) is documented to honour a switch, given its adoption
+// thresholds `since` ({ ios, iosTo, web, android }). iOS, web and Android rows can qualify.
+export function switchEligible(x, since) {
+  if (!since || !x) return false;
+  if (x.platform === 'ios') return since.ios != null && /^\d+$/.test(x.build || '') && +x.build >= since.ios && +x.build <= (since.iosTo ?? Infinity);
+  if (x.platform === 'web') return since.web != null && validVersion(x.version) && !versionLess(x.version, since.web);
+  if (x.platform === 'android') return since.android != null && /^\d+$/.test(x.build || '') && +x.build >= since.android;
+  return false;
+}

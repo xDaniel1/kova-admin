@@ -2,6 +2,7 @@
 'use strict';
 import { html, raw, qs, qsa, fmtDate, fmtNum, fmtBytes, rel, table, badge, upgradeCard } from '../util.js';
 import * as api from '../api.js';
+import { state } from '../app.js';
 import { versionsCard, loadSiteLive } from '../versions.js';
 import * as push from '../push.js';
 
@@ -37,8 +38,9 @@ export default async function system(ctx) {
   renderPush(ctx);
   renderSources(ctx);
   api.versions().then(v => { if (ctx.alive()) { const host = qs('[data-versions]', ctx.el); host.innerHTML = versionsCard(v, { detailed: true }).s; loadSiteLive(host, v.released); } }).catch(e => { if (!e.needsUpgrade) ctx.fail(e); });
-  qs('[data-purge]', ctx.el).onsubmit = async e => {
-    e.preventDefault(); const days = Number(new FormData(e.currentTarget).get('days'));
+  if (state.role === 'viewer') qs('[data-purge]', ctx.el)?.remove();
+  const purge = qs('[data-purge]', ctx.el); if (purge) purge.onsubmit = async e => {
+    e.preventDefault(); if (state.role === 'viewer') return; const days = Number(new FormData(e.currentTarget).get('days'));
     if (!confirm(`Permanently delete every traffic report older than ${days} days? This cannot be undone.`)) return;
     const b = e.currentTarget.querySelector('button'); b.disabled = true;
     try { const n = await api.purgeReports(days); ctx.notice(`${n} report${n === 1 ? '' : 's'} purged.`); await ctx.refreshStats(); if (ctx.alive()) await system(ctx); } catch (err) { ctx.fail(err); b.disabled = false; }
@@ -79,6 +81,7 @@ async function renderSources(ctx) {
   const P = { ios: 'iOS', android: 'Android', web: 'Web' };
   const status = g => { const t = marked.get(`${g.platform}|${g.app_version}|${g.build}`);
     if (!g.build || g.build === 'dev') return [badge('Dev build'), ''];
+    if (state.role === 'viewer') return [t ? badge('Test build', 'tone-seen') : !['production', 'beta'].includes(g.channel) ? badge(g.channel + ' channel') : badge('Counted', 'ok'), ''];
     if (t) return [badge('Test build', 'tone-seen'), html`<button type="button" class="sm ghost" data-unmark="${g.platform}|${g.app_version}|${g.build}" title="${t.note || ''}">Count it</button>`];
     if (!['production', 'beta'].includes(g.channel)) return [badge(g.channel + ' channel'), ''];
     return [badge('Counted', 'ok'), html`<button type="button" class="sm ghost" data-mark="${g.platform}|${g.app_version}|${g.build}">Mark as test</button>`]; };

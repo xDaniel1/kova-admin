@@ -105,10 +105,10 @@ export async function updateFeed(url, patch) { return unwrap(await db.from('inci
 export async function notes(type, id) { return unwrap(await db.from('admin_notes').select('*').eq('target_type', type).eq('target_id', id).order('created_at', { ascending: false })); }
 export async function addNote(type, id, body, author) { return unwrap(await db.from('admin_notes').insert({ target_type: type, target_id: id, body, author }).select('*').single()); }
 export async function editNote(noteId, body) { return unwrap(await db.from('admin_notes').update({ body }).eq('id', noteId).select('*').single()); }
-export async function deleteNote(noteId) { return unwrap(await db.from('admin_notes').delete().eq('id', noteId)); }
+export async function deleteNote(noteId) { return unwrap(await db.from('admin_notes').delete().eq('id', noteId).select('id')); }
 export async function tags(type, id) { return unwrap(await db.from('admin_tags').select('*').eq('target_type', type).eq('target_id', id).order('tag')); }
 export async function addTag(type, id, tag, author) { return unwrap(await db.from('admin_tags').insert({ target_type: type, target_id: id, tag, author }).select('*').single()); }
-export async function removeTag(type, id, tag) { return unwrap(await db.from('admin_tags').delete().eq('target_type', type).eq('target_id', id).eq('tag', tag)); }
+export async function removeTag(type, id, tag) { return unwrap(await db.from('admin_tags').delete().eq('target_type', type).eq('target_id', id).eq('tag', tag).select('tag')); }
 export async function tagsFor(type, ids) {
   if (!ids.length) return {};
   const rows = unwrap(await db.from('admin_tags').select('target_id,tag').eq('target_type', type).in('target_id', ids));
@@ -139,6 +139,7 @@ export const system = () => rpc('admin_system');
 export const whoami = () => rpc('admin_whoami');
 export const setRole = (id, role) => rpc('admin_set_role', { target: id, new_role: role });
 export const setDigest = enabled => rpc('admin_set_digest', { enabled });
+export const digestRuns = () => rpc('admin_digest_runs');
 export const digest = since => rpc('admin_digest', since ? { since } : {});
 export const messages = () => rpc('admin_messages');
 export async function sendMessage(m) { return unwrap(await db.from('app_messages').insert(m).select('id').single()); }
@@ -155,18 +156,21 @@ export async function bulkDeleteFeedback(rows) {
 export const versions = () => rpc('admin_versions');
 export const platformUsers = () => rpc('admin_platform_users');
 export const mapData = () => rpc('admin_map_data');
-export const clientErrors = (days = 7) => rpc('admin_client_errors', { days });
-export async function clearErrors(ids) { return unwrap(await db.from('client_errors').delete().in('id', ids)); }
+export const clientErrors = (days = 7, app = null, q = null) => rpc('admin_client_errors', { days, app, q });
+export const clearErrorGroup = (app, message, ids) => rpc('admin_clear_error_group', { app, message, ids });
 export const moderation = () => rpc('admin_moderation');
 export const blockReporter = (target, reason) => rpc('admin_block_reporter', { target, reason });
 export const unblockReporter = target => rpc('admin_unblock_reporter', { target });
 export const speedAuthority = () => rpc('admin_speed_authority');
 export const configReaders = () => rpc('admin_config_readers');
+export const liveBuilds = () => rpc('admin_live_builds');
+export const userByEmail = email => rpc('admin_user_by_email', { email });
 export async function recentClients() { return unwrap(await db.from('app_clients').select('platform,app_version,build,channel,config_keys,last_seen').gte('last_seen', new Date(Date.now() - 30 * 864e5).toISOString()).order('last_seen', { ascending: false }).limit(5000)); }
 export async function testBuilds() { return unwrap(await db.from('test_builds').select('*').order('created_at', { ascending: false })); }
 export async function markTestBuild(platform, app_version, build, note) { return unwrap(await db.from('test_builds').insert({ platform, app_version, build, note })); }
 export async function unmarkTestBuild(platform, app_version, build) { return unwrap(await db.from('test_builds').delete().eq('platform', platform).eq('app_version', app_version).eq('build', build)); }
 export const coverage = (days = 30) => rpc('admin_coverage', { days });
 export const speedLimitCounties = () => rpc('admin_speed_limit_counties');
+export const cameras = () => rpc('admin_cameras');
 export async function setDataRegion(dataset, region, enabled) { return unwrap(await db.from('data_regions').update({ enabled }).eq('dataset', dataset).eq('region', region).select('*').single()); }
 export async function userDevices(userId) { return unwrap(await db.from('app_clients').select('platform,app_version,build,os_version,first_seen,last_seen').eq('user_id', userId).order('last_seen', { ascending: false }).limit(20)); }

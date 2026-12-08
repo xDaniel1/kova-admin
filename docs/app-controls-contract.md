@@ -24,7 +24,8 @@ Returns an array of `{ "key": string, "value": object }`. Decode each key on its
 | `min_version` | `{ "ios": "1.0", "android": "1.0", "web": "0.1", "message": string }` |
 | `latest_version` | `{ "ios": "1.0.0", "android": "1.0.0", "web": "0.1.0", "message": string, "store_urls": { "ios": url, "android": url, "web": url } }` |
 | `released_versions` | `{ "ios": { "version": "1.0.0", "build": "4" }, "android": { "version": "1.0.0", "build": "1" }, "web": { "version": "1.0.0", "build": null }, "site": {…} }`. Informational record of what shipped; apps may ignore it. |
-| `features` | `{ "indoor_maps": bool, "traffic_reports": bool, "feedback": bool, "incident_feeds": bool, "sync": bool, "speed_limits": bool, "traffic_coloring": bool, "transit": bool, "voice_guidance": bool, "carplay": bool, "carplay_safe": bool, "carplay_b17": bool, "android_auto": bool, "place_labels": bool, "flat_turns": bool, "rural_detail": bool }` |
+| `features` | `{ "indoor_maps": bool, "traffic_reports": bool, "feedback": bool, "incident_feeds": bool, "sync": bool, "speed_limits": bool, "traffic_coloring": bool, "transit": bool, "voice_guidance": bool, "carplay": bool, "carplay_safe": bool, "carplay_b17": bool, "android_auto": bool, "place_labels": bool, "flat_turns": bool, "rural_detail": bool, "map_trees": bool, "route_road_matching": bool, "toll_traffic_cameras": bool }` |
+| `google` | `{ "enabled": bool, "daily_budget": int, "daily_photo_budget": int }`: Google Maps Platform spend guard, per device per day (iOS, `GoogleCallGate`). `enabled: false` means no Google calls. Missing or invalid budgets fall back to the app defaults. |
 | `platform_overrides` | `{ "ios" \| "android" \| "web": { "features": { <feature key>: false, … }, "maintenance": { "enabled": bool, "message": string }, "announcement": { same shape as announcement } } }` (added in migration 0012; optional to adopt) |
 | `announcement` | `{ "enabled": bool, "title": string, "body": string, "level": "info" \| "warning" \| "critical", "url": url \| null, "starts_at": ISO-8601 \| null, "ends_at": ISO-8601 \| null }` |
 
@@ -57,12 +58,15 @@ Returns an array of `{ "key": string, "value": object }`. Decode each key on its
 | `carplay` | iOS builds 7–14: the CarPlay scene shows "Kova is unavailable in the car right now" instead of the map. Checked when the car connects. |
 | `carplay_safe` | Same, for iOS builds 15–16. |
 | `carplay_b17` | Same, for iOS build 17 and later. A new key per fixed build lets Tower keep crashing builds off the car. |
-| `android_auto` | Android: the car app shows the same unavailable screen. |
-| `place_labels` | Do not name shops, restaurants and attractions on the map (venues and streets). |
-| `flat_turns` | Keep the driving map's tilt through turns instead of dropping to 2D. |
+| `map_trees` | 3D trees planted from satellite tree cover (`tree_cover_tiles`). iOS build 19+, web 1.0.7+. Off: no trees drawn, no tiles fetched. |
+| `route_road_matching` | Driving routes matched to Mapbox roads (Map Matching). iOS build 53+. Off: Apple's route line is drawn as is. |
+| `toll_traffic_cameras` | The toll-point layer and NYC DOT traffic cameras on the driving map. Default on; only an explicit false turns it off. Not paused by maintenance (it calls OpenStreetMap and NYC DOT, not Kova servers). Android reads it (branch `android/cameras-tolls`, next release) and lists `features.toll_traffic_cameras` in `config_keys`; iOS reads the same key from build 83 (`integration/build-83`). Added by Tower migration 0025. |
+| `android_auto` | Android's counterpart of iOS `carplay_b17` (Android build 3+). Default on. When false, a new Android Auto session shows "Kova is unavailable in the car right now"; a car trip already running is never interrupted. Not paused by maintenance. Tower's toggle: App controls → Feature switches → Android Auto, and per platform under Platform overrides → Android. |
+| `place_labels` | Web 1.0.3+: do not name shops, restaurants and attractions on the map (venues and streets). |
+| `flat_turns` | Once an app reads it (none does yet): keep the driving map's tilt through turns instead of dropping to 2D. |
 | `rural_detail` | Web: draw minor roads, small towns and unpaved surfaces with the standard style. |
 
-The last six keys were added in Tower migration 0012 (Nov 11 2026). They are on in the live config, so an app that starts honouring them changes nothing until someone switches one off. A missing key means **enabled**. Check the switch where the feature starts its network work, not only in the UI.
+Switches after the first five were added by Tower migrations 0012, 0017, 0019, 0021 and 0025. Every switch is added as on in the live config, so an app that starts honouring them changes nothing until someone switches one off. A missing key means **enabled**. Check the switch where the feature starts its network work, not only in the UI.
 
 ### Platform overrides (`platform_overrides`)
 
@@ -146,21 +150,38 @@ Tells Tower how well our map data covers real drives. Send once at the end of a 
 - `miles`: distance driven in the cell. `limit_db`: miles where the speed limit shown came from `speed_limit_segments`; `limit_osm`: from OpenStreetMap; `limit_none`: no limit shown. `rural`: miles on rural roads (your own classification, e.g. outside urban areas or OSM `highway` classes unclassified/track/tertiary outside towns). `sparse`: miles where map detail was thin (no lanes, no name, or no limit tag). Each part is capped at `miles`; values are added up per install, day and cell.
 - Respect the `speed_limits` feature switch and the user's privacy settings: skip the report if location sharing for analytics is off.
 
-## Adoption status (Nov 12 2026)
+## Adoption status (Nov 22 2026)
 
 | | Global keys | Extended switches | `platform_overrides` | `report_client` | `channel` / `config_keys` | `report_coverage` |
 |---|---|---|---|---|---|---|
 | iOS 1.0.0 b5 | ✅ | ❌ | ❌ | ✅ | ❌ | ❌ |
-| iOS 1.0.0 b6–b11 (b11 latest upload `ios-v1.0.0-b11`; public beta b8) | ✅ | ✅ speed_limits, traffic_coloring, transit, voice_guidance; carplay from b7 | ✅ | ✅ | ❌ (please add) | ❌ |
-| iOS 1.0.0 b12–b17 (latest `ios-v1.0.0-b17`) | ✅ | ✅ as b11; car screen reads `carplay` (b7–14), `carplay_safe` (b15–16), `carplay_b17` (b17+); sends channel and config_keys from b12 | ✅ | ✅ | ❌ (please add) | ❌ |
+| iOS 1.0.0 b6–b11 | ✅ | ✅ speed_limits, traffic_coloring, transit, voice_guidance; carplay from b7 | ✅ | ✅ | ❌ (please add) | ❌ |
+| iOS 1.0.0 b12–b17 | ✅ | ✅ as b11; car screen reads `carplay` (b7–14), `carplay_safe` (b15–16), `carplay_b17` (b17+) | ✅ | ✅ | ✅ | ❌ |
+| iOS 1.0.0 b18–b75 (latest `ios-v1.0.0-b75`) | ✅ | ✅ as b17; `map_trees` from b19, `route_road_matching` from b53 | ✅ | ✅ | ✅ | ❌ |
 | iOS builds 3, 4 | read nothing | | | | | |
+| Web 1.0.3–1.0.8 | ✅ | ✅ as 1.0.2; `place_labels`, `rural_detail` from 1.0.3, `map_trees` from 1.0.7 | ✅ | ✅ | ✅ | ❌ |
 | Web 1.0.2 (deploy build 41) | ✅ | ✅ speed_limits, traffic_coloring, transit, voice_guidance | ✅ | ✅ (skips automated browsers) | ❌ (please add; CI runs are marked as test in Tower by hand until then) | ❌ |
-| Android 1.0.0 (1) | ❌ | ❌ (`android_auto` is its key) | ❌ | ❌ | ❌ | ❌ |
+| Android 1.0.0 (1–2) | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Android 1.0.0 build 3+ (next release; branch `android/kova-android`) | ✅ | ✅ indoor_maps, traffic_reports, sync, transit, speed_limits, traffic_coloring, voice_guidance, `android_auto` (no `feedback` or `incident_feeds`: Android has neither) | ✅ | ✅ (channel, config_keys) | ✅ | ❌ |
 
-`place_labels`, `flat_turns` and `rural_detail` (migration 0017) are not read by any build yet; they are on.
+Android differs from the iOS rules:
+- **Requests, not drawing.** Turning off `transit` or `indoor_maps`, or a maintenance window, stops network requests only. The bundled New York subway map, bundled floor plans and anything already downloaded keep drawing.
+- **Maintenance needs a fresh answer.** Android pauses or gates anything for maintenance only after it has read Tower's own `maintenance` row in the current launch; a cached value alone never does. It never shows the maintenance or update screen during active navigation.
+- **What maintenance pauses.** Sync, reports, indoor maps and transit requests pause; speed limits, traffic colouring, voice guidance and Android Auto keep running.
+- **Check-in.** `report_client` gets `install_id`, `platform: "android"`, `app_version` (versionName, e.g. "1.0.0"), `build` (versionCode, e.g. "2"), `os_version` ("Android 15"), plus `channel` ("production" or "dev") and `config_keys` (migration 0016). On a 404 it retries with the five original fields. `config_keys` lists only the eight switches above, never `feedback` or `incident_feeds`.
+- **Messages.** `app_messages` are fetched with `order=created_at.asc,id.asc` and paged by `offset`.
+
+`flat_turns` is not read by any build yet; it is on. `android_auto` is read by Android build 3+. `place_labels` and `rural_detail` are read by web 1.0.3+ only. Tower marks a switch "No app reads this yet" only when no build is documented to read it; a documented switch with no recent reports shows "No recent readers confirmed".
 
 Tower controls every key above, including those no app reads yet; each control shows which builds were last seen reading it once apps send `config_keys`.
 
 ## Reference implementation
 
 iOS: `Waypoint/Models/RemoteConfig.swift` and `Waypoint/Services/RemoteConfigService.swift` in the waypoint-ios repo (branch `feat/remote-app-controls`, PR #33), with tests in `WaypointTests/RemoteConfigTests.swift`.
+
+## Data switches the apps don't read
+
+Some Tower switches act in the database, so they need no app support:
+
+- `data_regions` speed-limit regions and sources hide rows through RLS.
+- Enforcement camera sources (`camera_sources`, migration 0026) are filtered inside `cameras_in_box(p_south, p_west, p_north, p_east)`. The function's signature and its `{id, kind, lat, lon, bearing, mph, name}` JSON shape never change.
