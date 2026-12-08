@@ -55,13 +55,10 @@ signature. Rerunning 0021–0026b on production is not needed.
 `0026b` is not a Supabase CLI version name (the CLI wants digits only). Migrations here are applied by hand
 in the SQL editor, as before; if the CLI is ever adopted, renumber at that point.
 
-`supabase/digest-cron.sql` (not a migration) also merged both sides: it schedules 0027's
-`kova_private.run_digest()` (secret from Vault) and keeps the feature branch's run history
-(`kova_private.digest_runs`, the 10-minute settle job, `admin_digest_runs`). `run_digest()` does not write
-to `digest_runs`, and 0027's grant list does not include `admin_digest_runs()`, so after 0027 the Admins
-page's "Recent sends" stops showing new runs until a follow-up wires them in. The feature branch's
-`kova_private.run_tower_digest()` read the secret from `kova_private.settings`; after 0027 delete that row
-and drop the function (the commands are at the top of `digest-cron.sql`).
+The feature branch's digest run history (`kova_private.digest_runs`, the 10-minute settle job and
+`admin_digest_runs`, from its `supabase/digest-cron.sql`) is folded into 0027 (its digest section), so "Recent
+sends" keeps working with 0027's Vault-based job. `supabase/digest-cron.sql` now only re-schedules the
+two jobs.
 
 ## Before applying: what to dump from live
 
@@ -131,6 +128,7 @@ select p.oid::regprocedure from pg_proc p join pg_namespace n on n.oid = p.prona
     ('public.admin_delete_feedback(uuid[])'),
     ('public.admin_delete_user(uuid)'),
     ('public.admin_digest(timestamp with time zone,boolean)'),
+    ('public.admin_digest_runs()'),
     ('public.admin_feedback_contacts(uuid[])'),
     ('public.admin_grant(uuid,text)'),
     ('public.admin_list()'),
@@ -609,6 +607,25 @@ confirmed approval, which does not count) and B (two-factor required with no app
 `select kova_private.run_digest()`, so the secret is no longer in `cron.job`. Old
 `cron.job_run_details` rows that contain it are deleted (or a notice tells you to delete them).
 
+The Tower feature branch's schedule kept the secret in `kova_private.settings` (`digest_secret`) and ran
+`kova_private.run_tower_digest()`. 0027 copies that secret into Vault when Vault has none, deletes the
+settings row and drops the old function. Without Vault it leaves both, with a notice.
+
+Run history for Tower's Admins page (Daily digest → Recent sends), folded in from the feature branch:
+
+- `run_digest()` records every run in `kova_private.digest_runs`: the pg_net request id, or, when
+  `digest_secret` is missing from Vault, a settled `not_sent` row with that reason (nothing is sent).
+- pg_net answers asynchronously and keeps responses for about six hours. The `tower-digest-settle` job
+  (`kova_private.settle_digest_runs()`, every 10 minutes) copies each response into its row, closes rows
+  whose response expired as `failed`, and deletes rows older than 60 days. This is not redundant with the
+  Vault job: `run_digest()` cannot wait for the reply, so without it outcomes would vanish after six hours.
+- `kova_private.digest_result()` turns a response into `sent` (a positive `sent` count), `skipped` (a
+  `skipped` reason), `failed` (non-2xx or no HTTP status), `timed_out` or `unknown`.
+- `admin_digest_runs()` returns the last ten runs for any admin, reading unsettled ones live from pg_net.
+  Only outcomes, HTTP status and the function's short reply; no addresses.
+- The history table is upgraded in place from every feature-branch shape, and the branch's one-time
+  backfill (`digest_backfill_v1` in settings) is kept. The table is closed to the API roles.
+
 ### 12. search_path everywhere
 
 Every `SECURITY DEFINER` function in `public` and `kova_private` runs with a fixed `search_path`. The
@@ -637,6 +654,7 @@ New:
 | `kova_policy.feedback_screenshot_slot_open(name)`, `_referenced(name)`, `_deletable(name)` | Storage policies only (not an RPC) | boolean |
 | `push_test_allowed(who uuid)` | service role (`tower-push`) | boolean |
 | `storage_orphan_screenshots(max_rows int)` | service role | `setof text` |
+| `admin_digest_runs()` | admins (from the feature branch's `digest-cron.sql`; now created and granted by 0027) | json array of the last ten runs `{at, status_code, outcome, detail}` |
 
 Changed:
 
@@ -715,9 +733,13 @@ its own clock.
 ## After applying (owner steps)
 
 1. **Digest secret.**
-   - Set a new `DIGEST_SECRET` on the `tower-digest` function. Rotate it: the old one sat in `cron.job`.
-   - Store the same value in Vault, typed into the SQL editor: `select vault.create_secret('<new secret>', 'digest_secret');`
-   - Test it with `select kova_private.run_digest();`.
+   - Set a new `DIGEST_SECRET` on the `tower-digest` function. Rotate it: the old one sat in `cron.job`
+     and then in `kova_private.settings`.
+   - Store the same value in Vault, typed into the SQL editor. 0027 already moved the old secret into
+     Vault, so update it: `select vault.update_secret((select id from vault.secrets where name = 'digest_secret'), '<new secret>');`
+     (on a database that never had one: `select vault.create_secret('<new secret>', 'digest_secret');`).
+   - Test it with `select kova_private.run_digest();`, then check Admins → Daily digest → Recent sends
+     (it shows "Sending…" until the settle job runs, within 10 minutes).
    - If the migration raised the notice about `cron.job_run_details`, run
      `delete from cron.job_run_details where command like '%x-digest-secret%';`.
 2. **Push secret.**
@@ -793,7 +815,7 @@ its own clock.
 3. Applies every migration in `supabase/migrations` before 0027 (0003–0026b) in C-locale file-name
    order, so 0026 runs before 0026b. Nothing is read from other branches.
 4. Seeds pre-0027 data, then applies 0027 twice (rerunnable).
-5. Runs `0027_security_test.sql`, 316 assertions made as anon, drivers, viewer, editor, owner and
+5. Runs `0027_security_test.sql`, 337 assertions made as anon, drivers, viewer, editor, owner and
    the service role.
 6. Applies the rollback and runs `0027_rollback_test.sql` (16 checks, including the effective function privileges).
 7. Recreates the approvals table as an earlier 0027 revision left it, with two-factor required and stale
@@ -804,7 +826,7 @@ its own clock.
    leaves the column absent; performs break-glass A with the runbook's own SQL (insert and on-conflict paths),
    checks that 0027 then applies with two-factor still required and the waiting editor named; empties the
    approvals with two-factor required (a revision before approvals), checks that applying stops, performs
-   break-glass B and checks that 0027 applies and leaves two-factor off; and runs the 316 assertions again. It also runs `supabase/staging/checks.sql` once to make
+   break-glass B and checks that 0027 applies and leaves two-factor off; and runs the 337 assertions again. It also runs `supabase/staging/checks.sql` once to make
    sure it parses (its results only mean something on staging).
 8. Runs six concurrency tests (eight checks) in separate sessions: two owners leaving at once
    (`0027_owner_race_test.sh`); a report hidden while its author's delete waits, and a decision racing the
@@ -845,6 +867,6 @@ It keeps everything no app depends on and that would re-open a finding:
 - the revoked unused grants;
 - the pinned `search_path` on every definer function, and no `CREATE` on `public` for API roles.
 
-To return fully to the old digest job, re-run the pre-0027 `digest-cron.sql` from git history with a new
-secret. Re-apply 0027 afterwards with the migration file; it is rerunnable on top of the rollback, and
+The digest's Vault job and run history stay after the rollback. To return fully to the old digest job,
+re-run the pre-0027 `digest-cron.sql` from git history with a new secret. Re-apply 0027 afterwards with the migration file; it is rerunnable on top of the rollback, and
 the tests do exactly that.

@@ -1151,10 +1151,67 @@ select test.ok(not exists (select 1 from auth.users where id = '00000000-0000-00
 -- =====================================================================================================
 select test.ok((select command from cron.job where jobname = 'tower-digest') = 'select kova_private.run_digest()', 'the digest job carries no secret');
 select test.ok(not exists (select 1 from cron.job_run_details where command like '%x-digest-secret%'), 'old runs with the secret are cleared');
-select vault.create_secret('digest-from-vault', 'digest_secret');
+-- The feature branch kept the secret in kova_private.settings (fixtures/before_0027.sql): it is in Vault now.
+select test.ok((select decrypted_secret from vault.decrypted_secrets where name = 'digest_secret') = 'digest-from-settings', 'a digest secret left in settings is moved into Vault');
+select test.ok(not exists (select 1 from kova_private.settings where key = 'digest_secret'), 'the plaintext copy in settings is deleted');
+select test.ok(to_regprocedure('kova_private.run_tower_digest()') is null, 'the old settings-reading job function is dropped');
+update vault.secrets set secret = 'digest-from-vault' where name = 'digest_secret';
 delete from net.calls;
 select kova_private.run_digest();
 select test.ok((select headers ->> 'x-digest-secret' from net.calls order by id desc limit 1) = 'digest-from-vault', 'the digest secret is read from Vault at run time');
+
+-- Run history (Recent sends).
+select test.ok((select command from cron.job where jobname = 'tower-digest-settle') = 'select kova_private.settle_digest_runs()', 'the settle job runs every 10 minutes');
+select test.ok(exists (select 1 from kova_private.digest_runs where request_id = 900001), 'runs recorded before 0027 are kept');
+select test.ok((select count(*) from pg_constraint where conname = 'digest_runs_id_pkey') = 1
+               and (select is_nullable from information_schema.columns where table_schema = 'kova_private' and table_name = 'digest_runs' and column_name = 'request_id') = 'YES',
+               'the history table from the first feature-branch revision is upgraded in place');
+select test.ok((select request_id from kova_private.digest_runs order by id desc limit 1) = (select max(id) from net.calls)
+               and (select settled_at is null and outcome is null from kova_private.digest_runs order by id desc limit 1), 'run_digest records the request it sent');
+select test.as_('00000000-0000-0000-0000-0000000000a3');
+select test.ok((select public.admin_digest_runs() -> 0 ->> 'outcome') = 'sending', 'a run with no response yet shows as sending');
+select test.as_('postgres');
+insert into net._http_response (id, status_code, content) select max(id), 200, '{"sent": 2, "failed": 0, "orphans": 0}' from net.calls;
+select test.as_('00000000-0000-0000-0000-0000000000a3');
+select test.ok((select public.admin_digest_runs() -> 0 ->> 'outcome') = 'sent', 'an unsettled run is read live from pg_net');
+select test.as_('postgres');
+select kova_private.settle_digest_runs();
+select test.ok((select outcome = 'sent' and detail = 'sent to 2' and status_code = 200 and settled_at is not null from kova_private.digest_runs order by id desc limit 1),
+               'the settle job copies the outcome before pg_net expires it');
+select test.ok((select outcome = 'failed' and detail = 'no response recorded' from kova_private.digest_runs where request_id = 900001),
+               'a run whose response expired is closed as failed');
+-- Quiet day, failure and timeout, each parsed into its outcome.
+select kova_private.run_digest();
+insert into net._http_response (id, status_code, content) select max(id), 200, '{"sent": 0, "skipped": "nothing happened", "orphans": 0}' from net.calls;
+select kova_private.run_digest();
+insert into net._http_response (id, status_code, content) select max(id), 502, '{"error": "Resend 422"}' from net.calls;
+select kova_private.run_digest();
+insert into net._http_response (id, status_code, timed_out, error_msg) select max(id), null, true, 'Timeout of 10000 ms reached' from net.calls;
+select kova_private.settle_digest_runs();
+select test.ok((select array_agg(outcome order by id) from (select id, outcome from kova_private.digest_runs order by id desc limit 3) x) = array['skipped', 'failed', 'timed_out'],
+               'skipped, failed and timed-out runs are told apart');
+select test.ok((select detail from kova_private.digest_runs where outcome = 'failed' and status_code = 502) like 'HTTP 502:%Resend 422%', 'a failed run keeps its status and reason');
+-- No secret in Vault: nothing is sent, and the run still shows up.
+delete from vault.secrets where name = 'digest_secret';
+delete from net.calls;
+select kova_private.run_digest();
+select test.ok(not exists (select 1 from net.calls), 'without the Vault secret nothing is sent');
+select test.ok((select outcome = 'not_sent' and detail = 'digest_secret is not in Vault' and settled_at is not null from kova_private.digest_runs order by id desc limit 1),
+               'a run that could not be sent is recorded with its reason');
+-- Who can see and run what.
+select test.ok(has_function_privilege('authenticated', 'public.admin_digest_runs()', 'execute') and not has_function_privilege('anon', 'public.admin_digest_runs()', 'execute'),
+               'admin_digest_runs is granted to authenticated only');
+select test.ok(not exists (select 1 from kova_private.unreviewed_routines() r where r.routine like '%admin_digest_runs%'), 'admin_digest_runs is on the reviewed grant list');
+select test.ok(not has_function_privilege('authenticated', 'kova_private.run_digest()', 'execute') and not has_function_privilege('authenticated', 'kova_private.settle_digest_runs()', 'execute')
+               and not has_function_privilege('anon', 'kova_private.settle_digest_runs()', 'execute') and not has_table_privilege('authenticated', 'kova_private.digest_runs', 'select'),
+               'the API roles cannot send a digest, settle runs or read the history table');
+select test.as_('00000000-0000-0000-0000-0000000000a3');
+select test.ok(json_array_length(public.admin_digest_runs()) between 1 and 10, 'a viewer sees the last runs');
+select test.as_('00000000-0000-0000-0000-0000000000b1');
+select test.err($$select public.admin_digest_runs()$$, '42501', 'a signed-in driver cannot read the digest history');
+select test.as_('anon');
+select test.err($$select public.admin_digest_runs()$$, '42501', 'signed-out callers cannot read the digest history');
+select test.as_('postgres');
 
 -- =====================================================================================================
 select test.as_('postgres');

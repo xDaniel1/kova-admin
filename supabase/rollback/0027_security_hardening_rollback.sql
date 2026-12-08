@@ -15,7 +15,7 @@
 -- Kept (no app depends on the old behaviour, and putting it back would re-open what 0027 fixed):
 --   viewer masking in the admin_* reads and owner-only actions, admin_log as internal, the 'viewer' default,
 --   the push throttle and generic push text, push_subscriptions tied to admin_users, the digest job reading
---   its secret from Vault, admin_delete_feedback / admin_feedback_contacts / admin_resolve_flagged_report,
+--   its secret from Vault and recording its runs (digest_runs, the settle job, admin_digest_runs), admin_delete_feedback / admin_feedback_contacts / admin_resolve_flagged_report,
 --   the rate_hits table, the hidden_at columns, held_reports, the authenticator approvals (unused while
 --   two-factor is not required), feedback deletes only through admin_delete_feedback (no REST delete),
 --   push_test_allowed, and revoked TRUNCATE/unused write grants.

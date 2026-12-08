@@ -62,4 +62,4 @@ The full contract the iOS, Android and web apps implement lives in [docs/app-con
 
 1. Create a Resend account and an API key (resend.com). Until kovamaps.com is verified in Resend, mail can only go to the Resend account's own address.
 2. Supabase → Edge Functions → deploy `supabase/functions/tower-digest/index.ts` as `tower-digest` with JWT verification off. Add secrets `RESEND_API_KEY` and `DIGEST_SECRET` (a long random string); optionally `DIGEST_FROM`.
-3. Enable `pg_cron` and `pg_net`, put the same secret into `supabase/digest-cron.sql`, and run it. It posts to the function at 13:00 UTC daily; days with no activity are skipped.
+3. Enable `pg_cron`, `pg_net` and Vault, apply migration 0027 (it schedules the job), and store the same secret in Vault: `select vault.create_secret('<DIGEST_SECRET>', 'digest_secret');`. It posts to the function at 13:00 UTC daily; days with no activity are skipped. Admins → Daily digest → Recent sends shows each run. `supabase/digest-cron.sql` re-schedules the jobs if pg_cron is enabled later.

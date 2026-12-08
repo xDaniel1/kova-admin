@@ -50,6 +50,8 @@ grant select on storage.buckets to anon, authenticated, service_role;
 create table net.calls (id bigserial primary key, url text, body jsonb, headers jsonb, at timestamptz default now());
 create function net.http_post(url text, body jsonb default '{}', params jsonb default '{}', headers jsonb default '{}', timeout_milliseconds integer default 5000)
 returns bigint language sql as $$ insert into net.calls (url, body, headers) values (url, body, headers) returning id $$;
+-- pg_net's response table (a request's id is its net.calls id here). Tests insert the responses themselves.
+create table net._http_response (id bigint, status_code integer, content_type text, headers jsonb, content text, timed_out boolean, error_msg text, created timestamptz not null default now());
 
 create table vault.secrets (id uuid primary key default gen_random_uuid(), name text unique, secret text);
 create view vault.decrypted_secrets as select id, name, secret as decrypted_secret from vault.secrets;

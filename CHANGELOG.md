@@ -6,10 +6,10 @@ Tower uses the shared Kova version (semantic version plus a build number that on
 
 - One branch holds everything: `feat/android-sync` (0021–0026 and the Tower 11 pages), `feat/ios-b81-sync` (the `tower-tiles` Edge Function and the tile-data migration) and `sec/hardening` (0027, not applied) are merged onto `main`.
 - The two migrations numbered 0026 are both already applied in production. `0026_cameras_google_b83.sql` keeps its name; `0026_ios_b79_tiles.sql` becomes `0026b_ios_b79_tiles.sql`, with a header saying so. Order: 0026, 0026b, 0027. They share no function, and 0027 stays the final word on `cameras_in_box`.
-- `supabase/tests/run.sh` reads every migration from the tree in C-locale order instead of from feature branches by name (`--main` is gone). Database tests: 316 assertions, rollback checks and the race tests pass on the merged tree.
+- `supabase/tests/run.sh` reads every migration from the tree in C-locale order instead of from feature branches by name (`--main` is gone). Database tests: the 0027 assertions, rollback checks and the race tests pass on the merged tree.
 - Merge fixes for 0027's HTML-safety rules: the Google spend guard fields use escaped `min`/`step`/`required` options, the Errors upgrade card is markup rather than a string, Moderation's Remove/Restore buttons are hidden from viewers, and Feedback keeps its Indoor badge. `npm test` runs both branches' tests.
 - `toll_traffic_cameras`: iOS reads it from build 83 (the `feat/android-sync` correction wins over the earlier "78+").
-- Daily digest: the job runs 0027's `run_digest()` (secret in Vault). The run-history table and settle job stay, but new runs are not recorded until a follow-up (see `docs/security-migration.md`, Migration order).
+- Daily digest: 0027 now owns the feature branch's run history. `run_digest()` (secret in Vault) records every run in `kova_private.digest_runs`, including a run it could not send for lack of a Vault secret; the 10-minute settle job copies each pg_net response before it expires; `admin_digest_runs()` is created and granted to admins by 0027 and is on its reviewed grant list, so Recent sends keeps working. A secret the old schedule kept in `kova_private.settings` is moved into Vault, and the plaintext row and `run_tower_digest()` are removed. `supabase/digest-cron.sql` only re-schedules the two jobs. Database tests: 21 new assertions (337 in all).
 
 ## 1.0.0 (build 11) · 2026-11-22
 

@@ -38,6 +38,8 @@
 --      sync_snapshots are size-capped with a server-bounded updated_at, search_path is pinned, and
 --      report_client never rebinds an install that belongs to another account.
 --  11. The digest cron job reads its secret from Vault at run time instead of carrying it in cron.job.
+--      Each run is recorded for Tower's Recent sends (kova_private.digest_runs, settled every 10 minutes);
+--      a secret left in kova_private.settings is moved into Vault and the plaintext copy deleted.
 --
 -- Schema drift: traffic_report_flags, blocked_reporters and is_blocked_reporter come from the iOS repo's
 -- schema.sql, enforcement_cameras from its supabase/imports, client_errors from kova-web. Everything that
@@ -1910,6 +1912,7 @@ as $$ values
     ('public.admin_delete_feedback(uuid[])', 'authenticated'),
     ('public.admin_delete_user(uuid)', 'authenticated'),
     ('public.admin_digest(timestamp with time zone,boolean)', 'authenticated'),
+    ('public.admin_digest_runs()', 'authenticated'),
     ('public.admin_feedback_contacts(uuid[])', 'authenticated'),
     ('public.admin_grant(uuid,text)', 'authenticated'),
     ('public.admin_list()', 'authenticated'),
@@ -2062,19 +2065,153 @@ grant insert (id, created_at, user_id, kind, message, contact, diagnostics, scre
 -- 10. Digest cron: secret from Vault at run time
 -- ===========================================================================================
 -- After applying: select vault.create_secret('<DIGEST_SECRET>', 'digest_secret');  (and rotate the secret:
--- the old one sat in cron.job and cron.job_run_details).
+-- the old one sat in cron.job and cron.job_run_details). A secret the feature branch's schedule kept in
+-- kova_private.settings ('digest_secret') is moved into Vault here when Vault has none, then deleted.
+--
+-- Run history for Tower's Admins page (Daily digest -> Recent sends): run_digest() records every run in
+-- kova_private.digest_runs, including one it could not send. pg_net answers asynchronously and keeps
+-- responses for about six hours, so a settle job every 10 minutes copies each outcome into the row.
+-- (Folded in from supabase/digest-cron.sql on the Tower feature branch; same table, parser and outcomes.)
+create table if not exists kova_private.digest_runs (request_id bigint primary key, at timestamptz not null default now());
+alter table kova_private.digest_runs add column if not exists id bigint generated always as identity;
+alter table kova_private.digest_runs add column if not exists status_code integer;
+alter table kova_private.digest_runs add column if not exists detail text;
+alter table kova_private.digest_runs add column if not exists settled_at timestamptz;
+alter table kova_private.digest_runs add column if not exists timed_out boolean;
+-- sent | skipped | failed | timed_out | not_sent | unknown
+alter table kova_private.digest_runs add column if not exists outcome text;
+alter table kova_private.digest_runs drop constraint if exists digest_runs_pkey;
+alter table kova_private.digest_runs alter column request_id drop not null;
+do $$ begin
+    if not exists (select 1 from pg_constraint where conname = 'digest_runs_id_pkey') then
+        alter table kova_private.digest_runs add constraint digest_runs_id_pkey primary key (id);
+    end if;
+end $$;
+alter table kova_private.digest_runs enable row level security;
+revoke all on kova_private.digest_runs from public, anon, authenticated;
+
+-- One parser for a digest response: 'sent' needs a positive number "sent"; 'skipped' a text "skipped"
+-- reason; any other 2xx is 'unknown'; non-2xx, or a pg_net error with no HTTP status, is 'failed'; a
+-- timeout is 'timed_out'. Never raises.
+drop function if exists kova_private.digest_outcome(integer, boolean, text);
+create or replace function kova_private.digest_result(status integer, timed_out boolean, content text, error_msg text)
+returns table (outcome text, detail text) language plpgsql immutable set search_path = ''
+as $$
+declare j jsonb;
+begin
+    if coalesce(timed_out, false) then outcome := 'timed_out'; detail := 'timed out after 10 s'; return next; return; end if;
+    if status is null then outcome := 'failed'; detail := coalesce(left(error_msg, 300), 'no HTTP status'); return next; return; end if;
+    if status not between 200 and 299 then outcome := 'failed'; detail := left('HTTP ' || status || ': ' || coalesce(error_msg, content, ''), 300); return next; return; end if;
+    begin j := content::jsonb; exception when others then j := null; end;
+    if j is not null and jsonb_typeof(j) = 'object' then
+        if jsonb_typeof(j->'skipped') = 'string' then outcome := 'skipped'; detail := left('skipped: ' || (j->>'skipped'), 300); return next; return; end if;
+        if jsonb_typeof(j->'sent') = 'number' and (j->>'sent')::numeric > 0 then outcome := 'sent'; detail := left('sent to ' || (j->>'sent'), 60); return next; return; end if;
+    end if;
+    outcome := 'unknown'; detail := left(coalesce(content, ''), 300); return next;
+end $$;
+revoke all on function kova_private.digest_result(integer, boolean, text, text) from public, anon, authenticated;
+
+-- Copies each response before pg_net expires it. Needs pg_net's net._http_response; does nothing without it.
+create or replace function kova_private.settle_digest_runs()
+returns void language plpgsql security definer set search_path = ''
+as $$ begin
+    if to_regclass('net._http_response') is not null then
+        execute $q$
+            update kova_private.digest_runs r
+               set status_code = h.status_code, timed_out = coalesce(h.timed_out, false), settled_at = now(),
+                   outcome = d.outcome, detail = d.detail
+              from net._http_response h, kova_private.digest_result(h.status_code, h.timed_out, h.content::text, h.error_msg) d
+             where h.id = r.request_id and r.settled_at is null $q$;
+    end if;
+    -- A response that expired before being settled (should not happen with a 10-minute settle).
+    update kova_private.digest_runs set settled_at = now(), outcome = 'failed', detail = coalesce(detail, 'no response recorded')
+     where settled_at is null and request_id is not null and at < now() - interval '5 hours';
+    delete from kova_private.digest_runs where at < now() - interval '60 days';
+end $$;
+revoke all on function kova_private.settle_digest_runs() from public, anon, authenticated;
+
+-- The feature branch's one-time repair of rows settled before the parser existed (recorded in settings).
+do $$ begin
+    if not exists (select 1 from kova_private.settings where key = 'digest_backfill_v1') then
+        update kova_private.digest_runs set outcome = case
+                when request_id is null then 'not_sent'
+                when timed_out is true or detail in ('timed out', 'timed out after 20 s', 'timed out after 10 s') then 'timed_out'
+                when status_code between 200 and 299 and detail ~ '^sent to [1-9][0-9]*$' then 'sent'
+                when status_code between 200 and 299 and detail like 'skipped: %' then 'skipped'
+                when status_code is not null and status_code not between 200 and 299 then 'failed'
+                when status_code is null then 'failed'
+                else 'unknown' end
+         where settled_at is not null and (outcome is null or outcome = 'unknown') and settled_at < now();
+        insert into kova_private.settings (key, value) values ('digest_backfill_v1', now()::text);
+    end if;
+end $$;
+
 create or replace function kova_private.run_digest()
 returns void language plpgsql security definer set search_path = ''
 as $$
-declare s text := kova_private.vault_secret('digest_secret'); u text;
+declare s text := kova_private.vault_secret('digest_secret'); u text; rid bigint;
 begin
-    if s is null then raise notice 'digest_secret is not in Vault; digest skipped'; return; end if;
+    if s is null then
+        insert into kova_private.digest_runs (outcome, detail, settled_at) values ('not_sent', 'digest_secret is not in Vault', now());
+        raise notice 'digest_secret is not in Vault; digest skipped';
+        return;
+    end if;
     u := coalesce((select value from kova_private.settings where key = 'digest_url'),
                   'https://fbumdslhguoytlhlrkyr.supabase.co/functions/v1/tower-digest');
-    perform net.http_post(url := u, body := '{}'::jsonb,
-        headers := jsonb_build_object('Content-Type', 'application/json', 'x-digest-secret', s), timeout_milliseconds := 10000);
+    select net.http_post(url := u, body := '{}'::jsonb,
+        headers := jsonb_build_object('Content-Type', 'application/json', 'x-digest-secret', s), timeout_milliseconds := 10000) into rid;
+    insert into kova_private.digest_runs (request_id) values (rid);
 end $$;
 revoke all on function kova_private.run_digest() from public, anon, authenticated;
+
+-- Last ten runs and their outcomes, for any admin (outcomes and HTTP status only: no addresses or content
+-- beyond the function's own short reply). Unsettled runs are read live from pg_net when it has them.
+create or replace function public.admin_digest_runs()
+returns json language plpgsql stable security definer set search_path = ''
+as $$
+declare res json;
+begin
+    if not public.is_admin() then raise exception 'Not an admin' using errcode = '42501'; end if;
+    if to_regclass('net._http_response') is null then
+        return (select coalesce(json_agg(x order by x.at desc), '[]'::json) from (
+            select r.at, r.status_code, case when r.settled_at is not null then coalesce(r.outcome, 'unknown') else 'sending' end as outcome,
+                   case when r.settled_at is not null then r.detail end as detail
+              from kova_private.digest_runs r order by r.at desc limit 10) x);
+    end if;
+    execute $q$
+        select coalesce(json_agg(x order by x.at desc), '[]'::json) from (
+            select r.at, coalesce(r.status_code, h.status_code) as status_code,
+                   case when r.settled_at is not null then coalesce(r.outcome, 'unknown')
+                        when h.id is null then 'sending'
+                        else coalesce(d.outcome, 'failed') end as outcome,
+                   case when r.settled_at is not null then r.detail when h.id is null then null else d.detail end as detail
+              from kova_private.digest_runs r left join net._http_response h on h.id = r.request_id
+              left join lateral kova_private.digest_result(h.status_code, h.timed_out, h.content::text, h.error_msg) d on true
+             order by r.at desc limit 10) x $q$ into res;
+    return res;
+end $$;
+-- On api_grants()' list; granted here too because section 9 runs before this function exists on a database
+-- that never had the feature branch's digest-cron.sql.
+revoke all on function public.admin_digest_runs() from public, anon, authenticated;
+grant execute on function public.admin_digest_runs() to authenticated, service_role;
+
+-- The feature branch's schedule read the secret from kova_private.settings. Move it into Vault when Vault
+-- has none (so the digest keeps sending), then remove the plaintext copy and the old job function.
+do $$
+declare legacy text;
+begin
+    select value into legacy from kova_private.settings where key = 'digest_secret';
+    if coalesce(trim(legacy), '') <> '' and kova_private.vault_secret('digest_secret') is null then
+        if to_regprocedure('vault.create_secret(text,text)') is not null then
+            execute 'select vault.create_secret($1, $2)' using legacy, 'digest_secret';
+        else
+            raise notice 'Vault is not installed: digest_secret stays in kova_private.settings until it is (see docs/security-migration.md).';
+            return;
+        end if;
+    end if;
+    delete from kova_private.settings where key = 'digest_secret';
+    drop function if exists kova_private.run_tower_digest();
+end $$;
 
 do $$ begin
     if to_regclass('cron.job') is not null then
@@ -2082,6 +2219,10 @@ do $$ begin
             perform cron.unschedule('tower-digest');
         end if;
         perform cron.schedule('tower-digest', '0 13 * * *', 'select kova_private.run_digest()');
+        if exists (select 1 from cron.job where jobname = 'tower-digest-settle') then
+            perform cron.unschedule('tower-digest-settle');
+        end if;
+        perform cron.schedule('tower-digest-settle', '*/10 * * * *', 'select kova_private.settle_digest_runs()');
         begin
             if to_regclass('cron.job_run_details') is not null then
                 delete from cron.job_run_details where command like '%x-digest-secret%';
@@ -2090,7 +2231,7 @@ do $$ begin
             raise notice 'Could not clear old digest runs from cron.job_run_details; delete them by hand (see docs/security-migration.md).';
         end;
     else
-        raise notice 'pg_cron is not installed; schedule kova_private.run_digest() once it is (see docs/security-migration.md).';
+        raise notice 'pg_cron is not installed; schedule kova_private.run_digest() and kova_private.settle_digest_runs() once it is (see docs/security-migration.md).';
     end if;
 end $$;
 
