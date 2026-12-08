@@ -816,7 +816,7 @@ begin
     end if;
 end $$;
 
--- pending: everything waiting for an editor, oldest first, paged: hidden reports (whatever is left of their
+-- Editors and owners only. pending: everything waiting for an editor, oldest first, paged: hidden reports (whatever is left of their
 -- flags) and held records. flagged: reports with flags that are still live, most recent 100.
 drop function if exists public.admin_moderation();
 create or replace function public.admin_moderation(pending_offset integer default 0, page_size integer default 100)
@@ -824,7 +824,8 @@ returns json language plpgsql stable security definer set search_path = ''
 as $$
 declare off integer := greatest(coalesce(pending_offset, 0), 0); lim integer := least(greatest(coalesce(page_size, 100), 1), 200);
 begin
-    if not public.is_admin() then raise exception 'Not an admin' using errcode = '42501'; end if;
+    -- Reporter ids and the locations of hidden reports: only for those who can decide on them (not viewers).
+    if not public.admin_can_write() then raise exception 'Editors only' using errcode = '42501'; end if;
     return json_build_object(
         'threshold', 3,
         'hides', true,
@@ -2195,45 +2196,85 @@ end $$;
 revoke all on function public.admin_digest_runs() from public, anon, authenticated;
 grant execute on function public.admin_digest_runs() to authenticated, service_role;
 
--- The feature branch's schedule read the secret from kova_private.settings. Move it into Vault when Vault
--- has none (so the digest keeps sending), then remove the plaintext copy and the old job function.
-do $$
-declare legacy text;
+-- The feature branch's schedule read the secret from kova_private.settings (kova_private.run_tower_digest()).
+-- Move it into Vault when Vault has none, and only once the copy reads back from Vault delete the plaintext
+-- row and the old function. vault.create_secret is found by name and called with named arguments, so both
+-- Supabase's four-argument version (new_secret, new_name, new_description, new_key_id) and a two-argument
+-- one work. If the copy cannot run, the plaintext row and run_tower_digest() stay, the 'tower-digest' job
+-- keeps running the old function (schedule_digest below never points it at the Vault-only runner while
+-- the plaintext row exists), a WARNING is raised and a not_sent run says so on Recent sends.
+-- Returns 'moved', 'vault' (Vault already had one; plaintext removed), 'none' (nothing to move) or 'kept'.
+create or replace function kova_private.digest_secret_to_vault()
+returns text language plpgsql security definer set search_path = ''
+as $$
+declare legacy text; why text;
 begin
     select value into legacy from kova_private.settings where key = 'digest_secret';
-    if coalesce(trim(legacy), '') <> '' and kova_private.vault_secret('digest_secret') is null then
-        if to_regprocedure('vault.create_secret(text,text)') is not null then
-            execute 'select vault.create_secret($1, $2)' using legacy, 'digest_secret';
-        else
-            raise notice 'Vault is not installed: digest_secret stays in kova_private.settings until it is (see docs/security-migration.md).';
-            return;
-        end if;
+    if coalesce(trim(legacy), '') = '' then
+        delete from kova_private.settings where key = 'digest_secret';
+        drop function if exists kova_private.run_tower_digest();
+        return 'none';
     end if;
-    delete from kova_private.settings where key = 'digest_secret';
-    drop function if exists kova_private.run_tower_digest();
-end $$;
-
-do $$ begin
-    if to_regclass('cron.job') is not null then
-        if exists (select 1 from cron.job where jobname = 'tower-digest') then
-            perform cron.unschedule('tower-digest');
-        end if;
-        perform cron.schedule('tower-digest', '0 13 * * *', 'select kova_private.run_digest()');
-        if exists (select 1 from cron.job where jobname = 'tower-digest-settle') then
-            perform cron.unschedule('tower-digest-settle');
-        end if;
-        perform cron.schedule('tower-digest-settle', '*/10 * * * *', 'select kova_private.settle_digest_runs()');
-        begin
-            if to_regclass('cron.job_run_details') is not null then
-                delete from cron.job_run_details where command like '%x-digest-secret%';
-            end if;
-        exception when insufficient_privilege then
-            raise notice 'Could not clear old digest runs from cron.job_run_details; delete them by hand (see docs/security-migration.md).';
-        end;
+    if kova_private.vault_secret('digest_secret') is not null then
+        delete from kova_private.settings where key = 'digest_secret';
+        drop function if exists kova_private.run_tower_digest();
+        return 'vault';
+    end if;
+    if not exists (select 1 from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname = 'vault' and p.proname = 'create_secret') then
+        why := 'Vault (vault.create_secret) is not installed';
     else
-        raise notice 'pg_cron is not installed; schedule kova_private.run_digest() and kova_private.settle_digest_runs() once it is (see docs/security-migration.md).';
+        begin
+            execute 'select vault.create_secret(new_secret => $1, new_name => $2)' using legacy, 'digest_secret';
+            if kova_private.vault_secret('digest_secret') is distinct from legacy then why := 'the copy did not read back from vault.decrypted_secrets'; end if;
+        exception when others then
+            why := 'vault.create_secret failed: ' || sqlerrm;
+        end;
     end if;
+    if why is null then
+        delete from kova_private.settings where key = 'digest_secret';
+        drop function if exists kova_private.run_tower_digest();
+        return 'moved';
+    end if;
+    raise warning 'digest_secret was NOT moved into Vault (%). It stays in kova_private.settings and the digest keeps its old schedule; store it in Vault and re-run 0027 (see docs/security-migration.md).', why;
+    insert into kova_private.digest_runs (outcome, detail, settled_at)
+    values ('not_sent', left('digest_secret is still in plaintext settings, not Vault: ' || why || '. The digest stays on its old schedule until it is moved; then re-run 0027.', 300), now());
+    return 'kept';
 end $$;
+revoke all on function kova_private.digest_secret_to_vault() from public, anon, authenticated;
+
+-- Schedules the digest (Vault-only runner) and the settle job. While a plaintext digest_secret is still in
+-- settings (the move above failed), the 'tower-digest' job is left as it is (the old runner), so the
+-- plaintext secret never sits beside the Vault-only runner.
+create or replace function kova_private.schedule_digest()
+returns text language plpgsql security definer set search_path = ''
+as $$
+declare plaintext boolean := exists (select 1 from kova_private.settings where key = 'digest_secret');
+begin
+    if to_regclass('cron.job') is null then
+        raise notice 'pg_cron is not installed; schedule kova_private.run_digest() and kova_private.settle_digest_runs() once it is (see docs/security-migration.md).';
+        return 'no pg_cron';
+    end if;
+    if exists (select 1 from cron.job where jobname = 'tower-digest-settle') then perform cron.unschedule('tower-digest-settle'); end if;
+    perform cron.schedule('tower-digest-settle', '*/10 * * * *', 'select kova_private.settle_digest_runs()');
+    begin
+        if to_regclass('cron.job_run_details') is not null then
+            delete from cron.job_run_details where command like '%x-digest-secret%';
+        end if;
+    exception when insufficient_privilege then
+        raise notice 'Could not clear old digest runs from cron.job_run_details; delete them by hand (see docs/security-migration.md).';
+    end;
+    if plaintext then
+        raise warning 'tower-digest was not moved to kova_private.run_digest(): digest_secret is still in kova_private.settings.';
+        return 'kept old schedule';
+    end if;
+    if exists (select 1 from cron.job where jobname = 'tower-digest') then perform cron.unschedule('tower-digest'); end if;
+    perform cron.schedule('tower-digest', '0 13 * * *', 'select kova_private.run_digest()');
+    return 'scheduled';
+end $$;
+revoke all on function kova_private.schedule_digest() from public, anon, authenticated;
+
+select kova_private.digest_secret_to_vault();
+select kova_private.schedule_digest();
 
 -- ===========================================================================================
 -- 11. Every SECURITY DEFINER function runs with a fixed search_path

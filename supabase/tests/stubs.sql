@@ -55,7 +55,8 @@ create table net._http_response (id bigint, status_code integer, content_type te
 
 create table vault.secrets (id uuid primary key default gen_random_uuid(), name text unique, secret text);
 create view vault.decrypted_secrets as select id, name, secret as decrypted_secret from vault.secrets;
-create function vault.create_secret(new_secret text, new_name text) returns uuid language sql
+-- Supabase Vault 0.3's signature (four arguments, three with defaults), so a lookup by exact two-text signature fails here too.
+create function vault.create_secret(new_secret text, new_name text default null, new_description text default '', new_key_id uuid default null) returns uuid language sql
 as $$ insert into vault.secrets (name, secret) values (new_name, new_secret) returning id $$;
 
 create table cron.job (jobid bigserial primary key, jobname text unique, schedule text, command text);

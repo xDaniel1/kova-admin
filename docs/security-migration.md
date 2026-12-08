@@ -457,6 +457,8 @@ user_agent, user_id)`.
 - `admin_speed_limit_counties(true)` (forced recompute) needs editor; reading the cache stays open to all admins.
 - `admin_purge_reports` needs editor.
 - Viewers:
+  - cannot read Moderation: `admin_moderation` needs editor (it returns reporter ids and the locations of
+    hidden reports). Tower hides the Moderation nav item and route from viewers. The rollback keeps this;
   - can no longer read `sync_snapshots` (the "Admins read" policy now uses `admin_can_write()`);
   - get masked e-mail (`a•••@example.com`) and no phone number in `admin_user_overview`,
     `admin_users_page`, `admin_user_detail` (which also returns `pii: false`), `admin_search`,
@@ -608,8 +610,19 @@ confirmed approval, which does not count) and B (two-factor required with no app
 `cron.job_run_details` rows that contain it are deleted (or a notice tells you to delete them).
 
 The Tower feature branch's schedule kept the secret in `kova_private.settings` (`digest_secret`) and ran
-`kova_private.run_tower_digest()`. 0027 copies that secret into Vault when Vault has none, deletes the
-settings row and drops the old function. Without Vault it leaves both, with a notice.
+`kova_private.run_tower_digest()`. 0027 moves it (`kova_private.digest_secret_to_vault()`):
+
+- `vault.create_secret` is found by name and called with named arguments (`new_secret`, `new_name`), so
+  Supabase Vault 0.3's four-argument version works (the test stub has that signature).
+- The copy must read back from `vault.decrypted_secrets` before anything is deleted. Only then are the
+  settings row and `run_tower_digest()` removed. If Vault already holds `digest_secret`, Vault's value
+  wins and the plaintext copy is removed.
+- If the copy cannot run (Vault missing, `create_secret` failing, or the value not reading back), the
+  plaintext row and `run_tower_digest()` stay, the migration raises a WARNING naming the reason, and
+  Recent sends shows a "Not sent" entry saying the secret is still in plaintext.
+- `kova_private.schedule_digest()` never points the `tower-digest` job at the Vault-only `run_digest()`
+  while a plaintext `digest_secret` exists: the old job keeps running, so the plaintext secret never sits
+  beside the Vault-only runner. Fix Vault and re-run 0027 to finish the move.
 
 Run history for Tower's Admins page (Daily digest → Recent sends), folded in from the feature branch:
 
@@ -661,7 +674,7 @@ Changed:
 | Function | Change |
 |---|---|
 | `admin_user_reports` | Now returns an explicit table and adds `hidden_at`. |
-| `admin_moderation` | Now `admin_moderation(pending_offset int default 0, page_size int default 100)`. Adds `threshold` (3), `hides` (true), `hidden_count`, `pending_offset` and `pending` (the paged queue, see section 2); `flagged` now lists only live reports. |
+| `admin_moderation` | Now `admin_moderation(pending_offset int default 0, page_size int default 100)`. Adds `threshold` (3), `hides` (true), `hidden_count`, `pending_offset` and `pending` (the paged queue, see section 2); `flagged` now lists only live reports. Editors and owners only (viewers get 42501). |
 | `delete_my_account` | Needs a live session. |
 | `admin_whoami` | Adds `mfa_required` and `aal`. |
 | `admin_user_detail` | Adds `pii`; `phone` is null for viewers. |
@@ -735,6 +748,8 @@ its own clock.
 1. **Digest secret.**
    - Set a new `DIGEST_SECRET` on the `tower-digest` function. Rotate it: the old one sat in `cron.job`
      and then in `kova_private.settings`.
+   - If 0027 printed `digest_secret was NOT moved into Vault`, enable Vault (Database → Extensions),
+     fix the reason it names, and re-run 0027 first.
    - Store the same value in Vault, typed into the SQL editor. 0027 already moved the old secret into
      Vault, so update it: `select vault.update_secret((select id from vault.secrets where name = 'digest_secret'), '<new secret>');`
      (on a database that never had one: `select vault.create_secret('<new secret>', 'digest_secret');`).
@@ -815,9 +830,9 @@ its own clock.
 3. Applies every migration in `supabase/migrations` before 0027 (0003–0026b) in C-locale file-name
    order, so 0026 runs before 0026b. Nothing is read from other branches.
 4. Seeds pre-0027 data, then applies 0027 twice (rerunnable).
-5. Runs `0027_security_test.sql`, 337 assertions made as anon, drivers, viewer, editor, owner and
+5. Runs `0027_security_test.sql`, 359 assertions made as anon, drivers, viewer, editor, owner and
    the service role.
-6. Applies the rollback and runs `0027_rollback_test.sql` (16 checks, including the effective function privileges).
+6. Applies the rollback and runs `0027_rollback_test.sql` (17 checks, including the effective function privileges and Moderation for editors only).
 7. Recreates the approvals table as an earlier 0027 revision left it, with two-factor required and stale
    unconfirmed approvals (`fixtures/earlier_0027_mfa_approvals.sql`), re-applies 0027 and checks that the
    stale rows are gone and two-factor stays required. Then gives the only owner an active unconfirmed
@@ -826,7 +841,7 @@ its own clock.
    leaves the column absent; performs break-glass A with the runbook's own SQL (insert and on-conflict paths),
    checks that 0027 then applies with two-factor still required and the waiting editor named; empties the
    approvals with two-factor required (a revision before approvals), checks that applying stops, performs
-   break-glass B and checks that 0027 applies and leaves two-factor off; and runs the 337 assertions again. It also runs `supabase/staging/checks.sql` once to make
+   break-glass B and checks that 0027 applies and leaves two-factor off; and runs the 359 assertions again. It also runs `supabase/staging/checks.sql` once to make
    sure it parses (its results only mean something on staging).
 8. Runs six concurrency tests (eight checks) in separate sessions: two owners leaving at once
    (`0027_owner_race_test.sh`); a report hidden while its author's delete waits, and a decision racing the
@@ -857,7 +872,8 @@ on:
 
 It keeps everything no app depends on and that would re-open a finding:
 
-- viewer masking and owner-only actions;
+- viewer masking and owner-only actions, and Moderation for editors and owners only (the restored
+  `admin_moderation()` is granted to `authenticated`);
 - `admin_log` as internal and the `viewer` default;
 - the push throttle, generic text and admin FK;
 - the Vault-based digest job;

@@ -81,6 +81,26 @@ select rbtest.as_('postgres');
 select rbtest.ok(has_table_privilege('authenticated', 'public.feedback', 'select') and has_column_privilege('authenticated', 'public.feedback', 'contact', 'select'),
                  'authenticated may select every feedback column again (policy decides)');
 select rbtest.ok(not has_function_privilege('authenticated', 'public.admin_log(text, text, text, jsonb)', 'execute'), 'admin_log stays internal');
+-- Moderation stays for editors and owners: a viewer (signed in with a live session) is refused, an editor reads it.
+insert into public.admin_users (user_id, role) values ('00000000-0000-0000-0000-0000000000c2', 'viewer'), ('00000000-0000-0000-0000-0000000000c3', 'editor');
+insert into auth.sessions (id, user_id) values (md5('c2:rb')::uuid, '00000000-0000-0000-0000-0000000000c2'), (md5('c3:rb')::uuid, '00000000-0000-0000-0000-0000000000c3');
+create function rbtest.moderation_as(who uuid, sid uuid) returns text language plpgsql as $$
+begin
+    perform set_config('request.jwt.claims', json_build_object('sub', who, 'role', 'authenticated', 'aal', 'aal1', 'session_id', sid)::text, true);
+    execute 'set local role authenticated';
+    begin
+        perform public.admin_moderation();
+        execute 'reset role';
+        return 'ok';
+    exception when others then
+        execute 'reset role';
+        return sqlstate;
+    end;
+end $$;
+select rbtest.ok(rbtest.moderation_as('00000000-0000-0000-0000-0000000000c2', md5('c2:rb')::uuid) = '42501'
+                 and rbtest.moderation_as('00000000-0000-0000-0000-0000000000c3', md5('c3:rb')::uuid) = 'ok',
+                 'after rollback Moderation is still refused to viewers and open to editors');
+select rbtest.as_('postgres');
 
 \o
 select (select count(*) from rbtest.results where ok) as passed, (select count(*) from rbtest.results where not ok) as failed;

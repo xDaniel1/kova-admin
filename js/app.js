@@ -26,7 +26,7 @@ const routes = [
   [/^\/reports\/([^/]+)$/, reportDetail, 'Report'],
   [/^\/map-data$/, mapDataPage, 'Map data'],
   [/^\/errors$/, errorsPage, 'Errors'],
-  [/^\/moderation$/, moderationPage, 'Moderation'],
+  [/^\/moderation$/, moderationPage, 'Moderation', 'editor'],  // reporter ids and hidden report locations: editors and owners
   [/^\/venues$/, venues, 'Venues'],
   [/^\/venues\/([^/]+)$/, venueDetail, 'Venue'],
   [/^\/feeds$/, feeds, 'Incident feeds'],
@@ -41,7 +41,7 @@ const routes = [
 const NAV = [
   ['/', 'Home', 'home'], ['/activity', 'Activity', 'activity'],
   ['group', 'Records'],
-  ['/users', 'Users', 'users'], ['/feedback', 'Feedback', 'feedback', 'feedback_new'], ['/reports', 'Reports', 'reports'], ['/moderation', 'Moderation', 'flag'],
+  ['/users', 'Users', 'users'], ['/feedback', 'Feedback', 'feedback', 'feedback_new'], ['/reports', 'Reports', 'reports'], ['/moderation', 'Moderation', 'flag', null, 'editor'],
   ['/map-data', 'Map data', 'map'], ['/venues', 'Venues', 'venues'], ['/feeds', 'Incident feeds', 'feeds'],
   ['group', 'Console'],
   ['/messages', 'Messages', 'message'], ['/controls', 'App controls', 'controls'], ['/system', 'System', 'system'], ['/errors', 'Errors', 'bug'], ['/admins', 'Admins', 'admins'],
@@ -73,11 +73,14 @@ function openMenu(open) { sidebar.classList.toggle('open', open); scrim.hidden =
 $('menu').onclick = () => openMenu(!sidebar.classList.contains('open'));
 scrim.onclick = () => openMenu(false);
 
+// A route or nav entry marked 'editor' is for editors and owners only (the database refuses viewers too).
+const allowed = minRole => minRole !== 'editor' || state.role === 'editor' || state.role === 'owner';
+
 export function renderNav() {
   const path = currentPath();
   const counts = { ...(state.stats || {}) };
   if (counts.feedback_new == null) counts.feedback_new = counts.feedback_by_status?.new;
-  $('nav').innerHTML = html`${NAV.map(([p, label, iconName, countKey]) => p === 'group'
+  $('nav').innerHTML = html`${NAV.filter(e => allowed(e[4])).map(([p, label, iconName, countKey]) => p === 'group'
     ? html`<div class="group">${label}</div>`
     : html`<a href="#${p}" ${raw(path === p || (p !== '/' && path.startsWith(p + '/')) ? 'aria-current="page"' : '')}><span class="ico">${icon(iconName)}</span><span>${label}</span>${countKey && counts[countKey] ? html`<span class="badge accent count">${counts[countKey]}</span>` : ''}</a>`
   )}`;
@@ -142,11 +145,15 @@ export async function route() {
   // Keep sidebar counts (new feedback) fresh while moving around, without a call per click.
   if (Date.now() - statsAt > 30000) refreshStats().catch(() => {});
   const outlet = $('outlet');
-  for (const [re, page, title] of routes) {
+  for (const [re, page, title, minRole] of routes) {
     const m = path.match(re);
     if (!m) continue;
     renderNav();
     setTitle(title);
+    if (!allowed(minRole)) {
+      outlet.innerHTML = html`<section class="card" data-not-allowed><h2>Not available</h2><p class="muted">${title} is for editors and owners. <a href="#/">Go home</a>.</p></section>`.s;
+      return;
+    }
     outlet.innerHTML = '<p class="loading">Loading…</p>';
     const ctx = {
       el: outlet, params: m.slice(1).map(decodeURIComponent), query, user: state.user,

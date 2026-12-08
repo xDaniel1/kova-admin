@@ -212,9 +212,17 @@ select test.as_('00000000-0000-0000-0000-0000000000b2');
 select test.ok(not exists (select 1 from public.traffic_reports where id = '44444444-4444-4444-4444-444444444444'), 'a hidden report leaves other people''s maps');
 select test.ok(test.count('select * from public.traffic_report_flags') = 0, 'flags are not readable');
 select test.as_('00000000-0000-0000-0000-0000000000a3');
+select test.err($$select public.admin_moderation()$$, '42501', 'a viewer cannot read the moderation queue (reporter ids, hidden report locations)');
+select test.err($$select public.admin_moderation(0, 2)$$, '42501', 'nor a page of it');
+select test.as_('00000000-0000-0000-0000-0000000000b1');
+select test.err($$select public.admin_moderation()$$, '42501', 'a signed-in driver cannot read the moderation queue');
+select test.as_('00000000-0000-0000-0000-0000000000a1');
+select test.ok(json_array_length(public.admin_moderation() -> 'pending') >= 1, 'an owner reads the moderation queue');
+select test.as_('00000000-0000-0000-0000-0000000000a2');
 select test.ok(exists (select 1 from json_array_elements(public.admin_moderation() -> 'pending') f
                        where f ->> 'report_id' = '44444444-4444-4444-4444-444444444444' and f ->> 'hidden_at' is not null and (f ->> 'flags')::int = 3),
                'moderation lists the hidden report with its flags');
+select test.as_('00000000-0000-0000-0000-0000000000a3');
 select test.err($$select public.admin_resolve_flagged_report('44444444-4444-4444-4444-444444444444', 'restore')$$, '42501', 'viewers cannot resolve flags');
 select test.as_('00000000-0000-0000-0000-0000000000a2');
 select public.admin_resolve_flagged_report('44444444-4444-4444-4444-444444444444', 'restore');
@@ -246,7 +254,7 @@ select ('48484848-0000-0000-0000-' || lpad(g::text, 12, '0'))::uuid, '00000000-0
 delete from auth.users where id = '00000000-0000-0000-0000-0000000000b7';
 select test.ok((select flags = 3 and kind = 'Hazard' from kova_private.held_reports where report_id = '47474747-0000-0000-0000-000000000001'),
                'deleting the author''s account keeps an anonymous moderation record of their hidden report');
-select test.as_('00000000-0000-0000-0000-0000000000a3');
+select test.as_('00000000-0000-0000-0000-0000000000a2');
 select test.ok((select count(*) from json_array_elements(public.admin_moderation() -> 'pending') f where f ->> 'report_id' like '47474747-%') = 3
                and (select count(*) from json_array_elements(public.admin_moderation() -> 'pending')) = (public.admin_moderation() ->> 'hidden_count')::int,
                'every waiting item is in the queue, whatever the recent flag traffic');
@@ -1212,6 +1220,50 @@ select test.err($$select public.admin_digest_runs()$$, '42501', 'a signed-in dri
 select test.as_('anon');
 select test.err($$select public.admin_digest_runs()$$, '42501', 'signed-out callers cannot read the digest history');
 select test.as_('postgres');
+select test.ok(not has_function_privilege('authenticated', 'kova_private.digest_secret_to_vault()', 'execute') and not has_function_privilege('authenticated', 'kova_private.schedule_digest()', 'execute'),
+               'the API roles cannot move the secret or reschedule the digest');
+
+-- Moving a plaintext secret into Vault when Vault cannot take it: the plaintext and the old runner stay,
+-- the Vault-only runner is not scheduled, and the gap is recorded. (The stub has Vault 0.3's four-argument
+-- create_secret, so the successful move in fixtures/before_0027.sql above went through it.)
+insert into kova_private.settings (key, value) values ('digest_secret', 'plain-again');
+create function kova_private.run_tower_digest() returns void language plpgsql as $$ begin end $$;
+select cron.schedule('tower-digest', '0 13 * * *', 'select kova_private.run_tower_digest()');
+alter function vault.create_secret(text, text, text, uuid) rename to create_secret_off;
+select test.ok(kova_private.digest_secret_to_vault() = 'kept', 'without vault.create_secret the secret is not moved');
+select test.ok((select value from kova_private.settings where key = 'digest_secret') = 'plain-again' and to_regprocedure('kova_private.run_tower_digest()') is not null,
+               'the plaintext secret and the old runner are kept, never deleted unmoved');
+select test.ok((select outcome = 'not_sent' and detail like 'digest_secret is still in plaintext settings, not Vault: Vault (vault.create_secret) is not installed%' from kova_private.digest_runs order by id desc limit 1),
+               'Recent sends shows that the secret is still in plaintext');
+select test.ok(kova_private.schedule_digest() = 'kept old schedule', 'rescheduling refuses while the secret is in plaintext');
+select test.ok((select command from cron.job where jobname = 'tower-digest') = 'select kova_private.run_tower_digest()',
+               'the Vault-only runner is not scheduled while the secret is in plaintext');
+select test.ok((select command from cron.job where jobname = 'tower-digest-settle') = 'select kova_private.settle_digest_runs()', 'the settle job is scheduled either way');
+-- create_secret that fails, and one that returns without storing anything.
+create function vault.create_secret(new_secret text, new_name text default null, new_description text default '', new_key_id uuid default null) returns uuid
+language plpgsql as $$ begin raise exception 'pgsodium: no root key'; end $$;
+select test.ok(kova_private.digest_secret_to_vault() = 'kept', 'a failing vault.create_secret does not move the secret');
+select test.ok(exists (select 1 from kova_private.settings where key = 'digest_secret'), 'a failing vault.create_secret keeps the plaintext secret');
+select test.ok((select detail from kova_private.digest_runs order by id desc limit 1) like '%vault.create_secret failed: pgsodium: no root key%', 'and records why');
+create or replace function vault.create_secret(new_secret text, new_name text default null, new_description text default '', new_key_id uuid default null) returns uuid
+language sql as $$ select gen_random_uuid() $$;
+select test.ok(kova_private.digest_secret_to_vault() = 'kept', 'a copy that does not read back from Vault is not trusted');
+select test.ok((select detail from kova_private.digest_runs order by id desc limit 1) like '%did not read back%' and exists (select 1 from kova_private.settings where key = 'digest_secret'),
+               'and the plaintext stays, with the reason recorded');
+drop function vault.create_secret(text, text, text, uuid);
+alter function vault.create_secret_off(text, text, text, uuid) rename to create_secret;
+-- With Vault working again, re-running moves it and points the job at the Vault-only runner.
+select test.ok(kova_private.digest_secret_to_vault() = 'moved', 'once Vault works the secret is moved');
+select test.ok((select decrypted_secret from vault.decrypted_secrets where name = 'digest_secret') = 'plain-again'
+               and not exists (select 1 from kova_private.settings where key = 'digest_secret') and to_regprocedure('kova_private.run_tower_digest()') is null,
+               'then the plaintext row and the old runner are removed');
+select test.ok(kova_private.schedule_digest() = 'scheduled', 'with the plaintext gone the digest is rescheduled');
+select test.ok((select command from cron.job where jobname = 'tower-digest') = 'select kova_private.run_digest()', 'and the job runs the Vault-only runner');
+-- Vault already holds a secret: a stale plaintext copy is just removed, Vault's value wins.
+insert into kova_private.settings (key, value) values ('digest_secret', 'stale-plaintext');
+select test.ok(kova_private.digest_secret_to_vault() = 'vault', 'Vault already holding the secret is recognised');
+select test.ok(not exists (select 1 from kova_private.settings where key = 'digest_secret')
+               and (select decrypted_secret from vault.decrypted_secrets where name = 'digest_secret') = 'plain-again', 'a stale plaintext copy is removed when Vault has the secret');
 
 -- =====================================================================================================
 select test.as_('postgres');

@@ -13,7 +13,7 @@
 --   * Admin MFA is switched off (require_admin_mfa = 'false'), so nobody stays locked out of Tower.
 --
 -- Kept (no app depends on the old behaviour, and putting it back would re-open what 0027 fixed):
---   viewer masking in the admin_* reads and owner-only actions, admin_log as internal, the 'viewer' default,
+--   viewer masking in the admin_* reads and owner-only actions, Moderation for editors and owners only, admin_log as internal, the 'viewer' default,
 --   the push throttle and generic push text, push_subscriptions tied to admin_users, the digest job reading
 --   its secret from Vault and recording its runs (digest_runs, the settle job, admin_digest_runs), admin_delete_feedback / admin_feedback_contacts / admin_resolve_flagged_report,
 --   the rate_hits table, the hidden_at columns, held_reports, the authenticator approvals (unused while
@@ -96,7 +96,8 @@ drop function if exists public.admin_moderation(integer, integer);
 create or replace function public.admin_moderation()
 returns json language plpgsql stable security definer set search_path = ''
 as $$ begin
-    if not public.is_admin() then raise exception 'Not an admin' using errcode = '42501'; end if;
+    -- Kept from 0027: reporter ids and hidden report locations are for editors and owners, not viewers.
+    if not public.admin_can_write() then raise exception 'Editors only' using errcode = '42501'; end if;
     return json_build_object(
         'threshold', 2,
         'hides', false,
@@ -113,6 +114,9 @@ as $$ begin
              where f.created_at > now() - interval '30 days' group by 1 order by 2 desc limit 20) x),
         'blocked', (select coalesce(json_agg(b order by b.created_at desc), '[]'::json) from public.blocked_reporters b));
 end $$;
+-- A new function (the two-argument one was dropped), so it has no grant yet: Tower calls it as authenticated.
+revoke all on function public.admin_moderation() from public, anon;
+grant execute on function public.admin_moderation() to authenticated, service_role;
 
 -- ---- Feedback and screenshots -------------------------------------------------------------------
 drop trigger if exists feedback_guard on public.feedback;
