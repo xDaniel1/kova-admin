@@ -1,8 +1,9 @@
 // Tile data status for Tower's Map data page. tiles.kovamaps.com (Cloudflare R2) sends no CORS header,
 // so the browser can't read it; this reads the public lane manifest and probes one tree and building
-// tile server-side. Everything it returns is public, but only Tower's admins may call it (is_admin(), asked
-// as the caller, so the two-factor rule applies), at most 60 times an hour each (tiles_check_allowed, a
-// counter in the database), so an app user's token cannot use it to make requests. Deploy with Verify JWT
+// tile server-side. Everything it returns is public, but only Tower's admins on a two-factor (aal2) session may
+// call it (admin_tiles_ok(), asked as the caller: is_admin() plus an aal2 token and session, even while the
+// owner switch leaves two-factor optional for the rest of Tower), at most 60 times in any rolling hour each
+// (tiles_check_allowed, in the database), so an app user's or a first-factor token cannot use it. Deploy with Verify JWT
 // ON, after migration 0027. SUPABASE_URL, SUPABASE_ANON_KEY and SUPABASE_SERVICE_ROLE_KEY are provided by Supabase.
 import { createClient } from "npm:@supabase/supabase-js@2.49.1";
 
@@ -34,8 +35,8 @@ Deno.serve(async (req) => {
   const caller = createClient(env("SUPABASE_URL"), env("SUPABASE_ANON_KEY"), {
     auth: { persistSession: false }, global: { headers: { Authorization: `Bearer ${token}` } },
   });
-  const { data: isAdmin, error: adminError } = await caller.rpc("is_admin");
-  if (adminError || isAdmin !== true) return json(403, { error: "admins only" });
+  const { data: allowedCaller, error: adminError } = await caller.rpc("admin_tiles_ok");
+  if (adminError || allowedCaller !== true) return json(403, { error: "admins with two-factor only" });
   const { data: allowed, error: limitError } = await service.rpc("tiles_check_allowed", { who: who.user.id });
   if (limitError) return json(500, { error: "rate limit unavailable" });
   if (allowed !== true) return json(429, { error: "too many tile checks, try again later" });

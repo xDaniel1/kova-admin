@@ -455,6 +455,12 @@ delete from storage.objects where name = '77777777-7777-7777-7777-777777777777.j
 select test.as_('postgres');
 select test.ok(not exists (select 1 from storage.objects where name = '77777777-7777-7777-7777-777777777777.jpg'), 'the screenshot can be deleted once its feedback is gone');
 select test.ok(exists (select 1 from public.admin_audit_log where action = 'feedback_deleted'), 'feedback deletion is audited');
+select test.ok(not exists (select 1 from public.admin_audit_log where action = 'feedback_deleted' and details ? 'preview')
+               and (select details from public.admin_audit_log where action = 'feedback_deleted' and target_id = '77777777-7777-7777-7777-777777777777' order by at desc limit 1)
+                   = '{"kind": "bug", "screenshot": true}'::jsonb,
+               'an editor''s feedback delete is audited with its kind only, never a preview of the message');
+select test.ok(not exists (select 1 from public.admin_audit_log where details::text like '%pre-0027 private feedback text%'),
+               'previews logged before 0027 are removed from the audit log');
 select test.as_('anon', 'aal1', '198.51.100.5');
 select test.err($$insert into storage.objects (bucket_id, name) values ('feedback-screenshots', '77777777-7777-7777-7777-777777777777.jpg')$$, '42501', 'a deleted screenshot name cannot be uploaded again');
 insert into public.feedback (id, kind, message, screenshot_path) values ('77777777-7777-7777-7777-777777777777', 'bug', 'late retry', '77777777-7777-7777-7777-777777777777.jpg');
@@ -1004,6 +1010,40 @@ select test.ok((select bool_and(public.tiles_check_allowed('00000000-0000-0000-0
 select test.ok(not public.tiles_check_allowed('00000000-0000-0000-0000-0000000000a1'), 'the sixty-first is refused');
 select test.ok(public.tiles_check_allowed('00000000-0000-0000-0000-0000000000a2') and not public.tiles_check_allowed(null), 'counted per admin; no account, no check');
 select test.as_('postgres');
+-- A rolling hour, not a clock-hour bucket: sixty checks made 50 minutes ago (in the previous UTC hour, for
+-- most of the day) still count, so no second burst of sixty fits around an hour boundary.
+delete from kova_private.tile_checks;
+insert into kova_private.tile_checks (user_id, at) select '00000000-0000-0000-0000-0000000000a1', now() - interval '50 minutes' from generate_series(1, 60);
+select test.as_('service');
+select test.ok(not public.tiles_check_allowed('00000000-0000-0000-0000-0000000000a1'), 'tile checks: sixty from 50 minutes ago still fill the rolling hour');
+select test.as_('postgres');
+update kova_private.tile_checks set at = now() - interval '61 minutes' where user_id = '00000000-0000-0000-0000-0000000000a1';
+insert into kova_private.tile_checks (user_id, at) select '00000000-0000-0000-0000-0000000000a1', now() - interval '5 minutes' from generate_series(1, 59);
+select test.as_('service');
+select test.ok(public.tiles_check_allowed('00000000-0000-0000-0000-0000000000a1') and not public.tiles_check_allowed('00000000-0000-0000-0000-0000000000a1'),
+               'checks older than an hour stop counting, each on its own time (59 recent plus one more, then refused)');
+select test.as_('postgres');
+select test.ok(not exists (select 1 from kova_private.tile_checks where at <= now() - interval '1 hour'), 'expired tile checks are deleted');
+select test.ok(not has_table_privilege('authenticated', 'kova_private.tile_checks', 'select') and not has_table_privilege('anon', 'kova_private.tile_checks', 'insert'),
+               'the API roles cannot read or write tile checks');
+-- tower-tiles needs an aal2 session even while two-factor is optional for the rest of Tower (it is off here).
+select test.ok((select value from kova_private.settings where key = 'require_admin_mfa') = 'false', 'two-factor is optional at this point');
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal1');
+select test.ok(public.is_admin() and not public.admin_tiles_ok(), 'tower-tiles: an owner on a first-factor session is an admin but refused');
+select test.as_('00000000-0000-0000-0000-0000000000a1', 'aal2');
+select test.ok(public.admin_tiles_ok(), 'tower-tiles: the owner on an aal2 session is allowed');
+select test.as_('postgres');
+update auth.sessions set aal = 'aal1' where id = md5('00000000-0000-0000-0000-0000000000a1:session')::uuid;
+select set_config('request.jwt.claims', json_build_object('sub', '00000000-0000-0000-0000-0000000000a1', 'role', 'authenticated', 'aal', 'aal2',
+                                                          'session_id', md5('00000000-0000-0000-0000-0000000000a1:session')::uuid)::text, true);
+set local role authenticated;
+select test.ok(not public.admin_tiles_ok(), 'tower-tiles: an aal2 token whose session has dropped to aal1 is refused');
+select test.as_('00000000-0000-0000-0000-0000000000b1', 'aal2');
+select test.ok(not public.admin_tiles_ok(), 'tower-tiles: an app user is refused');
+select test.as_('postgres');
+select test.ok(has_function_privilege('authenticated', 'public.admin_tiles_ok()', 'execute') and not has_function_privilege('anon', 'public.admin_tiles_ok()', 'execute')
+               and not has_function_privilege('authenticated', 'kova_private.session_aal2()', 'execute'),
+               'admin_tiles_ok is for signed-in callers only; its helper is internal');
 select test.ok(not has_function_privilege('authenticated', 'public.tiles_check_allowed(uuid)', 'execute') and not has_function_privilege('anon', 'public.tiles_check_allowed(uuid)', 'execute')
                and has_function_privilege('service_role', 'public.tiles_check_allowed(uuid)', 'execute')
                and not exists (select 1 from kova_private.unreviewed_routines() where routine = 'public.tiles_check_allowed(uuid)'),
@@ -1033,10 +1073,12 @@ select test.err($$select public.cameras_in_box(38, -77.5, 38.7, -77)$$, '22023',
 select test.ok(public.cameras_in_box(38.8, -77.1, 39, -76.9)::text = '[]', 'a small camera box works');
 
 select test.as_('00000000-0000-0000-0000-0000000000b1');
-insert into public.sync_snapshots (user_id, favorites, recents, updated_at) values ('00000000-0000-0000-0000-0000000000b1', '[]', '[]', now() + interval '10 years')
-on conflict (user_id) do update set favorites = excluded.favorites, updated_at = excluded.updated_at;
+select test.err($$insert into public.sync_snapshots (user_id, favorites, recents, updated_at) values ('00000000-0000-0000-0000-0000000000b1', '[]', '[]', now() + interval '10 years')
+on conflict (user_id) do update set favorites = excluded.favorites, updated_at = excluded.updated_at$$, '23514', 'a sync time from a fast clock is refused (23514), never stored or clamped');
 select test.ok((select updated_at <= now() from public.sync_snapshots), 'sync updated_at never lands in the future');
-select test.err($$update public.sync_snapshots set favorites = (select jsonb_agg(repeat(md5(g::text), 40)) from generate_series(1, 2000) g)$$, '23514', 'oversized sync snapshots are refused');
+select test.err($$update public.sync_snapshots set favorites = '[]', updated_at = updated_at - interval '1 hour'$$, '40001', 'an older sync write is refused as stale (40001)');
+select test.err($$update public.sync_snapshots set favorites = (select jsonb_agg(repeat(md5(g::text), 40)) from generate_series(1, 2000) g), updated_at = now() + interval '1 minute'$$,
+                '23514', 'oversized sync snapshots are refused');
 
 select public.report_client('99999999-9999-9999-9999-999999999999', 'ios', '1.0.0', '84', '27.1', 'production', array['features.carplay']);
 select test.as_('00000000-0000-0000-0000-0000000000b2');
@@ -1210,6 +1252,11 @@ select test.ok(not exists (select 1 from kova_private.unreviewed_routines() wher
                    ('public.authorize_account_deletion(uuid,uuid,text)', 'public.delete_account_queuing_revocation(uuid,uuid,text,text,text)')),
                'the iOS delete-account routines are on the reviewed service-role list (no production warning)');
 create function public.authorize_account_deletion(target uuid) returns void language sql as $$ select $$;
+create function public.queue_orphan_screenshots(max_rows integer default 500) returns integer language sql security definer set search_path = '' as $$ select 0 $$;
+revoke all on function public.queue_orphan_screenshots(integer) from public, anon, authenticated;
+select test.ok(not exists (select 1 from kova_private.unreviewed_routines() where routine = 'public.queue_orphan_screenshots(integer)'),
+               'the iOS orphan-screenshot sweep (queue_orphan_screenshots) is on the reviewed service-role list');
+drop function public.queue_orphan_screenshots(integer);
 select test.ok(exists (select 1 from kova_private.unreviewed_routines() where routine = 'public.authorize_account_deletion(uuid)'),
                'a different overload of them is still reported');
 drop function public.authorize_account_deletion(uuid);
@@ -1399,7 +1446,8 @@ select test.ok(kova_private.legacy_digest_url((select command from cron.job wher
                'the URL written into a legacy command is read');
 select test.ok(kova_private.schedule_digest() = 'no digest url', 'a legacy production job without digest_url is refused');
 select test.ok(not exists (select 1 from cron.job where jobname = 'tower-digest'), 'and it ends unscheduled, so nothing posts to production');
-select test.ok((select outcome = 'not_sent' and detail like 'tower-digest unscheduled: no digest URL%' from kova_private.digest_runs order by id desc limit 1), 'with the reason recorded');
+select test.ok(exists (select 1 from kova_private.digest_runs where outcome = 'not_sent' and detail like 'tower-digest unscheduled: it carried the digest secret inline%')
+               and (select detail like 'no digest URL%' from kova_private.digest_runs order by id desc limit 1), 'with the reasons recorded (inline secret, then no URL)');
 -- The same job with digest_url set and no plaintext secret: replaced by the Vault-only runner.
 insert into kova_private.settings (key, value) values ('digest_url', 'https://staging.example.test/functions/v1/tower-digest');
 select cron.schedule('tower-digest', '0 13 * * *',
@@ -1411,15 +1459,26 @@ select test.ok((select command from cron.job where jobname = 'tower-digest') = '
 insert into kova_private.settings (key, value) values ('digest_secret', 'still-plain');
 select cron.schedule('tower-digest', '0 13 * * *',
     $c$select net.http_post(url := 'https://fbumdslhguoytlhlrkyr.supabase.co/functions/v1/tower-digest', body := '{}'::jsonb, headers := '{"x-digest-secret": "inline-secret"}'::jsonb)$c$);
-select test.ok(kova_private.schedule_digest() = 'unscheduled', 'with plaintext left, a legacy job posting elsewhere is refused');
+select test.ok(kova_private.schedule_digest() = 'not scheduled', 'with plaintext left, a legacy inline job posting elsewhere is refused');
 select test.ok(not exists (select 1 from cron.job where jobname = 'tower-digest'), 'and unscheduled');
-select test.ok((select detail from kova_private.digest_runs order by id desc limit 1) like 'tower-digest unscheduled: it posts to https://fbumdslhguoytlhlrkyr.supabase.co/functions/v1/tower-digest, not this environment''s digest_url%',
-               'with the URL it posted to recorded');
+select test.ok(exists (select 1 from kova_private.digest_runs where detail like 'tower-digest unscheduled: it carried the digest secret inline%' and at = now()),
+               'with the inline secret recorded as the reason');
+-- An inline secret is never kept, not even when the job posts to this environment's digest_url and the Vault
+-- copy failed: only the Vault-backed runner may be scheduled with the secret out of the command.
 select cron.schedule('tower-digest', '0 13 * * *',
     $c$select net.http_post(url := 'https://staging.example.test/functions/v1/tower-digest', body := '{}'::jsonb, headers := '{"x-digest-secret": "inline-secret"}'::jsonb)$c$);
-select test.ok(kova_private.schedule_digest() = 'kept old schedule', 're-running returns kept old schedule');
-select test.ok((select command from cron.job where jobname = 'tower-digest') like '%https://staging.example.test/functions/v1/tower-digest%',
-               'a legacy job posting to digest_url is kept while the plaintext secret remains');
+select test.ok(kova_private.schedule_digest() = 'not scheduled', 'a legacy inline job posting to digest_url is unscheduled too');
+select test.ok(not exists (select 1 from cron.job where jobname = 'tower-digest'),
+               'no job carrying the secret inline is left, even while the plaintext secret remains');
+-- Any other command that is neither runner is treated the same (it may carry the secret in another form).
+select cron.schedule('tower-digest', '0 13 * * *', $c$select net.http_post(url := 'https://staging.example.test/functions/v1/tower-digest', headers := jsonb_build_object('X-Digest-Secret', 'x'))$c$);
+select test.ok(kova_private.schedule_digest() = 'not scheduled', 'an inline header in another case is refused too');
+select test.ok(not exists (select 1 from cron.job where jobname = 'tower-digest'), 'the header is matched whatever its case');
+select cron.schedule('tower-digest', '0 13 * * *', $c$select kova_private.run_tower_digest(); select 1$c$);
+select test.ok(kova_private.schedule_digest() = 'not scheduled', 'a command that is not exactly a known runner is refused');
+select test.ok(not exists (select 1 from cron.job where jobname = 'tower-digest')
+               and exists (select 1 from kova_private.digest_runs where detail like 'tower-digest unscheduled: its command is not a known digest runner%' and at = now()),
+               'a command that is not exactly a known runner is unscheduled, with the reason recorded');
 -- The feature branch's runner reads digest_url: kept while it is set, unscheduled once it is not.
 create function kova_private.run_tower_digest() returns void language plpgsql as $$ declare u text; begin select value into u from kova_private.settings where key = 'digest_url'; end $$;
 select cron.schedule('tower-digest', '0 13 * * *', 'select kova_private.run_tower_digest()');

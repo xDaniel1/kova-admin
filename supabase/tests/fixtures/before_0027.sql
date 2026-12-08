@@ -48,3 +48,6 @@ on conflict (key) do update set value = excluded.value;
 create function kova_private.forget_account_feedback(target uuid) returns void
 language plpgsql security definer set search_path = ''
 as $$ begin delete from public.feedback f where f.user_id = target; end $$;
+-- A feedback delete the 0004 audit trigger logged with a preview of the message (0027 removes the preview).
+insert into public.admin_audit_log (actor, action, target_type, target_id, details)
+values ('00000000-0000-0000-0000-0000000000d1', 'feedback_deleted', 'feedback', 'dddddddd-0000-0000-0000-0000000000f1', '{"kind": "bug", "preview": "pre-0027 private feedback text"}');

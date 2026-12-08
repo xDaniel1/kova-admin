@@ -8,7 +8,10 @@
 # Needs initdb/pg_ctl/psql (Postgres 15+) on PATH or in /opt/homebrew/bin. The cluster lives in a temp
 # directory and is removed on exit. Steps: Supabase stand-ins (stubs.sql), the pre-migration base schema
 # (fixtures/base_schema.sql), every migration in order, 0027 a second time (rerunnable), the 0027 tests,
-# then the rollback, the tests' "rolled back" checks, 0027 again and the tests again.
+# then the rollback, the tests' "rolled back" checks, 0027 again and the tests again. The sync_snapshots
+# contract (0027_sync_contract_test.sql) is checked in every schema order: the iOS schema then 0027 (a
+# database of its own), the older schema then 0027, 0027 then the iOS schema, the iOS schema plus an earlier
+# 0027 revision's clamp then 0027, and after the rollback and a re-apply.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
@@ -27,24 +30,59 @@ prep() { sed -E 's/^create extension if not exists pg_net.*$/-- (pg_net: stubbed
 run() { echo "== $1"; prep "$2"; psql -X -q -v ON_ERROR_STOP=1 -f "$work/current.sql" >"$work/out" 2>&1 || { cat "$work/out"; exit 1; }; grep -E 'WARNING|FAIL' "$work/out" || true; }
 run_quiet_notices() { echo "== $1"; prep "$2"; PGOPTIONS='-c client_min_messages=warning' psql -X -q -v ON_ERROR_STOP=1 -f "$work/current.sql" >"$work/out" 2>&1 || { cat "$work/out"; exit 1; }; cat "$work/out"; }
 
-run stubs "$here/stubs.sql"
-run "base schema" "$here/fixtures/base_schema.sql"
-# C-locale order, so 0026_cameras_google_b83 runs before 0026b_ios_b79_tiles whatever the caller's locale.
-while IFS= read -r f; do
-    case "$f" in *_rollback.sql|*/0027_*) continue ;; esac
-    run "$(basename "$f")" "$f"
-    case "$f" in */0020_*) run "enforcement_cameras (iOS import schema)" "$here/fixtures/after_0020_cameras.sql" ;; esac
-done < <(find "$repo/supabase/migrations" -maxdepth 1 -name '*.sql' | LC_ALL=C sort)
-run "pre-0027 data" "$here/fixtures/before_0027.sql"
+# Everything up to 0027: Supabase stand-ins, the older app schema (no sync version column), every migration.
+before_0027() {
+    run stubs "${stubs:-$here/stubs.sql}"
+    run "base schema" "$here/fixtures/base_schema.sql"
+    # C-locale order, so 0026_cameras_google_b83 runs before 0026b_ios_b79_tiles whatever the caller's locale.
+    while IFS= read -r f; do
+        case "$f" in *_rollback.sql|*/0027_*) continue ;; esac
+        run "$(basename "$f")" "$f"
+        case "$f" in */0020_*) run "enforcement_cameras (iOS import schema)" "$here/fixtures/after_0020_cameras.sql" ;; esac
+    done < <(find "$repo/supabase/migrations" -maxdepth 1 -name '*.sql' | LC_ALL=C sort)
+    "$@"
+    run "pre-0027 data" "$here/fixtures/before_0027.sql"
+}
+q1() { psql -X -q -t -A -v ON_ERROR_STOP=1 -c "$1"; }
+newest_wins_src() { q1 "select md5(prosrc) from pg_proc where oid = 'public.sync_snapshots_newest_wins()'::regprocedure"; }
+
+before_0027
+# Sync order 1: the iOS schema (newest-wins, version) is already there when 0027 lands, in a database of its
+# own (made here, once the main run has created the cluster's roles).
+createdb ios_first
+# Roles are cluster-wide: the second database's stand-ins skip creating them again.
+grep -v '^create role ' "$here/stubs.sql" >"$work/stubs_no_roles.sql"
+stubs="$work/stubs_no_roles.sql" PGDATABASE=ios_first before_0027 run "iOS schema: sync newest-wins (before 0027)" "$here/fixtures/ios_sync_newest_wins.sql"
+ios_src="$(PGDATABASE=ios_first newest_wins_src)"
+PGDATABASE=ios_first run_quiet_notices "0027 over the iOS schema" "$repo/supabase/migrations/0027_security_hardening.sql"
+PGDATABASE=ios_first run_quiet_notices "sync contract: iOS schema, then 0027" "$here/0027_sync_contract_test.sql"
+[ "$(PGDATABASE=ios_first newest_wins_src)" = "$ios_src" ] || { echo "FAIL: 0027 changed the iOS newest-wins trigger"; exit 1; }
+echo "ok - 0027 over the iOS schema keeps the iOS newest-wins trigger exactly"
+dropdb ios_first
+
+# Sync order 2 (the main run): the older schema, with no version column, then 0027.
 run_quiet_notices "0027 (first run)" "$repo/supabase/migrations/0027_security_hardening.sql"
+run_quiet_notices "sync contract: older schema, then 0027" "$here/0027_sync_contract_test.sql"
 run_quiet_notices "0027 (second run)" "$repo/supabase/migrations/0027_security_hardening.sql"
 run_quiet_notices "0027 tests" "$here/0027_security_test.sql"
+# Sync order 3: 0027, then the iOS schema. Same function, same single trigger.
+own_src="$(newest_wins_src)"
+run "iOS schema: sync newest-wins (after 0027)" "$here/fixtures/ios_sync_newest_wins.sql"
+run_quiet_notices "sync contract: 0027, then the iOS schema" "$here/0027_sync_contract_test.sql"
+[ "$(newest_wins_src)" = "$own_src" ] || { echo "FAIL: 0027's newest-wins trigger differs from the iOS one"; exit 1; }
+echo "ok - 0027's newest-wins trigger is the iOS one"
+# Sync order 4: what the reviewed revision left over the iOS schema, both triggers (the clamp running after
+# newest-wins and rewriting its validated time). 0027 must remove the clamp.
+run "earlier 0027 revision's clamp beside newest-wins" "$here/fixtures/earlier_0027_sync_touch.sql"
+[ "$(q1 "select count(*) from pg_trigger where tgrelid = 'public.sync_snapshots'::regclass and tgname in ('sync_snapshots_touch', 'sync_snapshots_newest_wins')")" = 2 ] \
+    || { echo "FAIL: the fixture did not recreate both triggers"; exit 1; }
+run_quiet_notices "0027 over the clamp and newest-wins" "$repo/supabase/migrations/0027_security_hardening.sql"
+run_quiet_notices "sync contract: iOS schema and the old clamp, then 0027" "$here/0027_sync_contract_test.sql"
 if [ -f "$repo/supabase/rollback/0027_security_hardening_rollback.sql" ]; then
     run_quiet_notices "0027 rollback" "$repo/supabase/rollback/0027_security_hardening_rollback.sql"
     run_quiet_notices "rollback checks" "$here/0027_rollback_test.sql"
     run "approvals as an earlier 0027 revision left them" "$here/fixtures/earlier_0027_mfa_approvals.sql"
     run_quiet_notices "0027 (after rollback)" "$repo/supabase/migrations/0027_security_hardening.sql"
-    q1() { psql -X -q -t -A -v ON_ERROR_STOP=1 -c "$1"; }
     [ "$(q1 "select value from kova_private.settings where key = 'require_admin_mfa'")" = true ] \
         || { echo "FAIL: stale unconfirmed approvals switched two-factor off"; exit 1; }
     [ "$(q1 "select count(*) from kova_private.admin_mfa_approvals where factor_id in ('00000000-0000-0000-0000-00000000e0a2', '00000000-0000-0000-0000-00000000e0a3')")" = 0 ] \
@@ -134,6 +172,7 @@ if [ -f "$repo/supabase/rollback/0027_security_hardening_rollback.sql" ]; then
         delete from kova_private.admin_mfa_approvals where factor_id in ('00000000-0000-0000-0000-00000000e0f1', '00000000-0000-0000-0000-00000000e0f2');
         update kova_private.settings set value = 'false' where key = 'require_admin_mfa';" >/dev/null
     run_quiet_notices "0027 tests (after rollback and re-apply)" "$here/0027_security_test.sql"
+    run_quiet_notices "sync contract (after rollback and re-apply)" "$here/0027_sync_contract_test.sql"
 fi
 echo "== staging checks parse (results only meaningful on staging)"
 psql -X -q -v ON_ERROR_STOP=1 -f "$repo/supabase/staging/checks.sql" >/dev/null

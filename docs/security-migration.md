@@ -451,8 +451,12 @@ user_agent, user_id)`.
   a newer subscription is kept.
 - `tower-tiles` (Map data's tile status) is for Tower admins only: before, any signed-in app user could
   call it and make it fetch from tiles.kovamaps.com. It now answers 401 without a valid token, 403 unless
-  `is_admin()` (asked with the caller's token, so the two-factor rule applies) is true, and 429 after 60
-  checks an hour per admin (`tiles_check_allowed(who)`, service role only).
+  `admin_tiles_ok()` (asked with the caller's token) is true, and 429 after 60 checks in any rolling hour
+  per admin (`tiles_check_allowed(who)`, service role only; each check is kept with its own time in
+  `kova_private.tile_checks` for an hour, so no burst of 120 fits around a clock-hour boundary).
+  `admin_tiles_ok()` is `is_admin()` plus an aal2 token whose live session is aal2 through a verified
+  factor, whatever the two-factor switch says: while two-factor is optional, `is_admin()` alone accepts a
+  first-factor session.
 
 ### 7. Roles
 
@@ -471,6 +475,11 @@ user_agent, user_id)`.
   listed admin it also needs the two-factor rule (section 8). Where the iOS delete-account function is
   installed (`delete_account_queuing_revocation`), a Sign in with Apple account is refused here and must use
   that function, as in the iOS schema (it revokes Kova's Apple grant in the same transaction).
+- Deleted feedback is audited without its text. 0004's audit trigger logged the first 140 characters of
+  every message an admin deleted, so an editor's bulk delete (`admin_delete_feedback`, which runs with the
+  editor's claims) left copies of users' text that a later account deletion could not find. 0027 redefines
+  `admin_audit_trigger()` to log a deleted feedback row's kind and whether it had a screenshot only, and
+  removes the `preview` from `feedback_deleted` rows already in the log. The rollback keeps this.
 - Deleting an account deletes its feedback, on every path: `delete_my_account`, `admin_delete_user` and the
   iOS function all call `kova_private.forget_account_feedback(target)`. It deletes the feedback rows (text,
   contact, diagnostics) with the request's claims cleared, so the audit trigger keeps no message preview,
@@ -618,7 +627,9 @@ confirmed approval, which does not count) and B (two-factor required with no app
   - Also reviewed, so they raise no WARNING in production: the iOS delete-account routines
     `authorize_account_deletion(uuid, uuid, text)` and
     `delete_account_queuing_revocation(uuid, uuid, text, text, text)` (service role only, called by the
-    delete-account Edge Function). Other overloads of those names are still reported.
+    delete-account Edge Function), and the iOS standalone orphan-screenshot sweep
+    `queue_orphan_screenshots(integer)` (service role only; queues nothing while Tower's tombstones exist).
+    Other overloads of those names are still reported.
 - Default privileges: new functions get no execute for `PUBLIC`/`anon`/`authenticated` (for `postgres`,
   and for `supabase_admin` when the migration may change it).
 - `app_config`: `anon` may select only `(key, value)`. Tower (authenticated) keeps full rows.
@@ -634,7 +645,16 @@ confirmed approval, which does not count) and B (two-factor required with no app
   over 0.6° a side (22023, HTTP 400). `search_path` is pinned to `''`, as it is on `delete_my_account`.
 - `sync_snapshots`:
   - `NOT VALID` cap: favorites ≤ 1 MB, recents ≤ 512 KB.
-  - `updated_at` is clamped to `least(client value, now())`, so a fast client clock cannot win every later merge.
+  - The newest-wins contract shared with iOS, Android and the web (iOS `supabase/schema.sql`, kova-web
+    after-mobile `20261205150000_sync_snapshots_newest_wins.sql`): `version` is issued by the database (1 on
+    insert, +1 on a change, kept on an identical rewrite; the client's value is ignored), a stale write
+    (older than the stored row, or different at the same time) raises 40001, and a time more than 5 minutes
+    ahead of the database clock raises 23514 with `server_time=<ISO>` in the DETAIL. 0027 lands on this
+    contract whatever came first: over an older schema it adds the `version` column and the
+    `sync_snapshots_newest_wins` trigger (the iOS definition, verbatim); over the iOS schema it re-creates the
+    same definition. An earlier 0027 revision's `sync_snapshots_touch` clamp (which ran after newest-wins and
+    rewrote the validated time) is dropped with its function and never coexists with it. The rollback keeps
+    the contract (it is the apps', not a 0027 limit).
   - `anon` has no privileges.
 - `report_client`:
   - `install_id`, `platform` and `app_version` are required.
@@ -683,8 +703,15 @@ The Tower feature branch's schedule kept the secret in `kova_private.settings` (
     `kova_private.legacy_digest_url(command)` reads where it posts: an https URL written in the command, or,
     for `run_tower_digest()`, `digest_url` when that function reads the setting (else a URL in its source).
     When it cannot tell, the job counts as posting elsewhere.
-  A legacy job is kept only while the plaintext secret remains and it posts to `digest_url`; with no
-  plaintext left (and `digest_url` set) any other command is replaced by `run_digest()`. With a plaintext
+  Before those checks, a job that carries the secret in its own command (an `x-digest-secret` header in any
+  case, or any command that is not exactly `select kova_private.run_digest()` or
+  `select kova_private.run_tower_digest()`) is always unscheduled with a WARNING and a "Not sent" entry: its
+  secret sits in `cron.job` and is copied into `cron.job_run_details` on every run. This holds even when it
+  posts to `digest_url` and the Vault copy failed or differs; only the Vault-backed `run_digest()` is then
+  scheduled in its place (once no plaintext secret remains and `digest_url` is set).
+  The only legacy job ever kept is `select kova_private.run_tower_digest()` (it reads the secret from
+  settings at run time), while the plaintext secret remains and it posts to `digest_url`; with no
+  plaintext left (and `digest_url` set) it is replaced by `run_digest()`. With a plaintext
   secret and no job, nothing is scheduled (recorded). Fix Vault and re-run 0027 to finish the move.
 - **No default URL.** `run_digest()` posts only to `kova_private.settings` `digest_url` (https;
   `kova_private.digest_url()`), with no fallback to production's function, so a staging project's cron
@@ -736,7 +763,8 @@ New:
 | `admin_set_ip_header(header text)` | owner | void; `header` is `none`, `cf-connecting-ip` or `x-real-ip` |
 | `kova_policy.feedback_screenshot_slot_open(name)`, `_referenced(name)`, `_deletable(name)` | Storage policies only (not an RPC) | boolean |
 | `push_test_allowed(who uuid)` | service role (`tower-push`) | boolean |
-| `tiles_check_allowed(who uuid)` | service role (`tower-tiles`) | boolean (60 an hour per admin) |
+| `tiles_check_allowed(who uuid)` | service role (`tower-tiles`) | boolean (60 in any rolling hour per admin) |
+| `admin_tiles_ok()` | authenticated (`tower-tiles`, with the caller's token) | boolean: `is_admin()` on an aal2 session |
 | `storage_orphan_screenshots(max_rows int)` | service role | `setof text` |
 | `admin_digest_runs()` | admins (from the feature branch's `digest-cron.sql`; now created and granted by 0027) | json array of the last ten runs `{at, status_code, outcome, detail}` |
 
@@ -812,8 +840,9 @@ The web app also reads public speed-limit data directly with its own spatial and
 **app_config.** Signed-out reads must select `key,value`; this is what all apps do. `select=*` as anon
 returns 401.
 
-**sync_snapshots.** favorites ≤ 1 MB and recents ≤ 512 KB (else 400). The server may lower `updated_at` to
-its own clock.
+**sync_snapshots.** favorites ≤ 1 MB and recents ≤ 512 KB (else 400). The database issues `version` (1, then +1
+per change). A stale write is 40001 (pull, reapply, push again); a time more than 5 minutes ahead is 23514
+with `server_time=<ISO>` in the details. `updated_at` is stored exactly as sent, never lowered.
 
 ## After applying (owner steps)
 

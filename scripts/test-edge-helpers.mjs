@@ -99,6 +99,8 @@ try {
         rpc: async (name, args) => {
           db.calls.push(name);
           if (name === 'is_admin') return { data: key === 'anon-key' && db.admins.has(token), error: null };
+          // is_admin() and an aal2 token and session, whatever the two-factor switch says.
+          if (name === 'admin_tiles_ok') return { data: key === 'anon-key' && db.admins.has(token) && (db.aal2 ?? new Set()).has(token), error: null };
           if (key !== 'service-key') return { data: null, error: { message: 'permission denied' } };
           if (name === 'tiles_check_allowed') { const n = (db.tileChecks[args.who] ?? 0) + 1; db.tileChecks[args.who] = n; return { data: n <= 60, error: null }; }
           if (name === 'push_test_allowed') { const n = (db.pushTests[args.who] ?? 0) + 1; db.pushTests[args.who] = n; return { data: n <= 5, error: null }; }
@@ -168,8 +170,10 @@ try {
     } finally { globalThis.fetch = realFetch; }
   }
   {
-    // tower-tiles: admins only (is_admin() asked with the caller's token), 60 checks an hour each.
-    const db = { calls: [], users: { 'owner-aal2': { id: 'owner' }, 'owner-aal1': { id: 'owner' }, 'app-user': { id: 'driver' } }, admins: new Set(['owner-aal2']), tileChecks: {} };
+    // tower-tiles: admins on an aal2 session only (admin_tiles_ok() asked with the caller's token), 60 checks an hour each.
+    // 'owner-aal1-optional' is an owner's first-factor token while two-factor is optional: is_admin() is true for it.
+    const db = { calls: [], users: { 'owner-aal2': { id: 'owner' }, 'owner-aal1': { id: 'owner' }, 'owner-aal1-optional': { id: 'owner' }, 'app-user': { id: 'driver' } },
+                 admins: new Set(['owner-aal2', 'owner-aal1-optional']), aal2: new Set(['owner-aal2']), tileChecks: {} };
     const fetched = [];
     const realFetch = globalThis.fetch;
     globalThis.fetch = async (url, init) => {
@@ -188,6 +192,11 @@ try {
         assert.deepEqual(await codes('app-user'), [403]); assert.equal(fetched.length, 0); assert.equal(db.tileChecks.driver, undefined, 'and is not counted');
       });
       await check('tower-tiles handler: an aal1 owner (is_admin false under required two-factor) is 403', async () => assert.deepEqual(await codes('owner-aal1'), [403]));
+      await check('tower-tiles handler: an aal1 owner is 403 even while two-factor is optional (is_admin true), before any tile request', async () => {
+        db.calls.length = 0;
+        assert.deepEqual(await codes('owner-aal1-optional'), [403]); assert.equal(fetched.length, 0); assert.ok(db.calls.includes('admin_tiles_ok'));
+        assert.ok(!db.calls.includes('tiles_check_allowed'), 'and is not counted');
+      });
       await check('tower-tiles handler: only GET', async () => assert.equal((await get('owner-aal2', 'POST')).status, 405));
       const first = await get('owner-aal2');
       await check('tower-tiles handler: an admin gets the lane summary and the sample tiles', async () => {

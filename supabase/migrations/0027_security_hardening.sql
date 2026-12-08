@@ -35,7 +35,8 @@
 --      unless listed in section 9 (admin_* functions only if they call a role check); new functions no longer get PUBLIC/anon/authenticated execute by default.
 --      anon reads only app_config (key, value).
 --  10. speed_limits_in_box / cameras_in_box refuse boxes over 0.6° a side or non-finite corners,
---      sync_snapshots are size-capped with a server-bounded updated_at, search_path is pinned, and
+--      sync_snapshots are size-capped and follow the shared newest-wins contract (database-issued version,
+--      40001 on a stale write, 23514 with server_time= on a clock ahead), search_path is pinned, and
 --      report_client never rebinds an install that belongs to another account.
 --  11. The digest cron job reads its secret from Vault at run time instead of carrying it in cron.job.
 --      Each run is recorded for Tower's Recent sends (kova_private.digest_runs, settled every 10 minutes);
@@ -1000,6 +1001,59 @@ begin
     return shots;
 end $$;
 
+-- The audit trigger (0004) kept the first 140 characters of every feedback message an admin deleted. An
+-- editor's bulk delete (admin_delete_feedback runs with the editor's claims) therefore left a copy of users'
+-- text that a later account deletion cannot find or remove. Deleted feedback is now logged with its kind and
+-- whether it had a screenshot, never its text, and previews already logged are removed. Same function as 0004
+-- otherwise (notes keep their own preview: that text is the admins' own).
+create or replace function public.admin_audit_trigger()
+returns trigger language plpgsql security definer set search_path = ''
+as $$
+declare ttype text; tid text; act text; det jsonb;
+begin
+    act := lower(tg_op);
+    if tg_table_name = 'admin_notes' then
+        ttype := coalesce(new.target_type, old.target_type); tid := coalesce(new.target_id, old.target_id);
+        act := 'note_' || case tg_op when 'INSERT' then 'added' when 'UPDATE' then 'edited' else 'deleted' end;
+        det := jsonb_build_object('note_id', coalesce(new.id, old.id), 'preview', left(coalesce(new.body, old.body), 140));
+    elsif tg_table_name = 'admin_tags' then
+        ttype := coalesce(new.target_type, old.target_type); tid := coalesce(new.target_id, old.target_id);
+        act := 'tag_' || case tg_op when 'INSERT' then 'added' else 'removed' end;
+        det := jsonb_build_object('tag', coalesce(new.tag, old.tag));
+    elsif tg_table_name = 'feedback' then
+        ttype := 'feedback'; tid := coalesce(new.id, old.id)::text;
+        if tg_op = 'DELETE' then
+            act := 'feedback_deleted'; det := jsonb_build_object('kind', old.kind, 'screenshot', old.screenshot_path is not null);
+        else
+            act := 'feedback_updated';
+            det := jsonb_strip_nulls(jsonb_build_object(
+                'status', case when new.status is distinct from old.status then jsonb_build_object('from', old.status, 'to', new.status) end,
+                'admin_note', case when new.admin_note is distinct from old.admin_note then 'changed' end));
+        end if;
+    elsif tg_table_name = 'traffic_reports' then
+        ttype := 'report'; tid := old.id::text; act := 'report_deleted';
+        det := jsonb_build_object('kind', old.kind, 'latitude', old.latitude, 'longitude', old.longitude, 'user_id', old.user_id);
+    elsif tg_table_name = 'venues' then
+        ttype := 'venue'; tid := coalesce(new.short_name, old.short_name);
+        act := 'venue_' || case tg_op when 'INSERT' then 'added' when 'UPDATE' then 'updated' else 'deleted' end;
+        det := case when tg_op = 'UPDATE' and new.enabled is distinct from old.enabled then jsonb_build_object('enabled', new.enabled) end;
+    elsif tg_table_name = 'incident_feeds' then
+        ttype := 'feed'; tid := coalesce(new.url, old.url);
+        act := 'feed_' || case tg_op when 'INSERT' then 'added' when 'UPDATE' then 'updated' else 'deleted' end;
+        det := case when tg_op = 'UPDATE' and new.enabled is distinct from old.enabled then jsonb_build_object('enabled', new.enabled) end;
+    elsif tg_table_name = 'app_config' then
+        ttype := 'config'; tid := coalesce(new.key, old.key);
+        act := 'config_' || case tg_op when 'INSERT' then 'added' when 'UPDATE' then 'changed' else 'removed' end;
+        det := jsonb_build_object('value', coalesce(new.value, old.value));
+    end if;
+    if auth.uid() is not null and public.is_admin() then
+        insert into public.admin_audit_log (actor, action, target_type, target_id, details) values (auth.uid(), act, ttype, tid, det);
+    end if;
+    return coalesce(new, old);
+end $$;
+update public.admin_audit_log set details = details - 'preview'
+ where action = 'feedback_deleted' and target_type = 'feedback' and details ? 'preview';
+
 -- A deleted account's feedback goes with it, on every deletion path (the app's delete_my_account, the iOS
 -- delete-account function's delete_account_queuing_revocation, and Tower's admin_delete_user): the rows are
 -- deleted, and their screenshots tombstoned and queued in public.pending_screenshot_deletions for the
@@ -1939,22 +1993,70 @@ as $$ begin
     delete from auth.users where id = auth.uid();
 end $$;
 
--- Sync snapshots: size caps and an updated_at the server bounds (never in the future, so a client clock
--- set ahead cannot make one snapshot win every later merge).
+-- Sync snapshots: size caps, and the shared newest-wins contract (iOS supabase/schema.sql, kova-web
+-- supabase/after-mobile/20261205150000_sync_snapshots_newest_wins.sql), whatever order the schemas land in:
+-- - `version` is issued by the database: 1 on insert, +1 on every update that changes the row (an identical
+--   rewrite keeps it); whatever a client sends is ignored.
+-- - 40001: an older write than the stored row, or a different one at the same time (a stale write).
+-- - 23514: a time more than 5 minutes ahead of the database clock; DETAIL `server_time=<ISO>`.
+-- Over an older schema (no version column) this adds the column and the trigger; over the iOS schema it
+-- re-creates the same definition; an earlier 0027 revision's `sync_snapshots_touch` clamp (which rewrote the
+-- validated timestamp after newest-wins had checked it) is dropped and never coexists with it. Applying the
+-- iOS schema after 0027 re-creates the same trigger and drops the same clamp.
 do $$ begin
     if not exists (select 1 from pg_constraint where conrelid = 'public.sync_snapshots'::regclass and conname = 'sync_snapshots_size_cap') then
         alter table public.sync_snapshots add constraint sync_snapshots_size_cap
             check (pg_column_size(favorites) <= 1048576 and pg_column_size(recents) <= 524288) not valid;
     end if;
 end $$;
-create or replace function public.sync_snapshots_touch()
-returns trigger language plpgsql set search_path = ''
-as $$ begin
-    new.updated_at := least(coalesce(new.updated_at, now()), now());
+-- An unapplied web/iOS draft used a `revision` column; the iOS schema removes it, and so does this.
+drop trigger if exists sync_snapshots_bump_revision on public.sync_snapshots;
+drop function if exists public.sync_snapshots_bump_revision();
+alter table public.sync_snapshots drop column if exists revision;
+alter table public.sync_snapshots add column if not exists version bigint not null default 1;
+-- Verbatim from the iOS supabase/schema.sql.
+create or replace function public.sync_snapshots_newest_wins()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+    if new.updated_at is null then
+        raise exception 'sync_snapshots.updated_at is required' using errcode = '23502';
+    end if;
+    if new.updated_at > now() + interval '5 minutes' then
+        raise exception 'sync_snapshots.updated_at is in the future (check the device clock)'
+            using errcode = '23514', detail = 'server_time=' || to_char(now() at time zone 'utc', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"');
+    end if;
+    if tg_op = 'INSERT' then
+        new.version := 1;
+        return new;
+    end if;
+    if old.updated_at is not null and new.updated_at < old.updated_at then
+        raise exception 'stale snapshot: the stored copy is newer' using errcode = '40001';
+    end if;
+    if old.updated_at is not null and new.updated_at = old.updated_at then
+        if new.favorites is distinct from old.favorites or new.recents is distinct from old.recents then
+            raise exception 'stale snapshot: a different copy has the same time' using errcode = '40001';
+        end if;
+        new.version := old.version; -- the same write again: nothing changes
+        return new;
+    end if;
+    new.version := old.version + 1;
     return new;
-end $$;
+end;
+$$;
+-- The clamp is gone for good (trigger and function); the web's earlier version-only trigger is superseded.
 drop trigger if exists sync_snapshots_touch on public.sync_snapshots;
-create trigger sync_snapshots_touch before insert or update on public.sync_snapshots for each row execute function public.sync_snapshots_touch();
+drop function if exists public.sync_snapshots_touch();
+drop trigger if exists sync_snapshots_version on public.sync_snapshots;
+drop trigger if exists sync_snapshots_newest_wins on public.sync_snapshots;
+-- Rows already stamped in the future (by the old clamp's absence or a fast clock) are brought back to now, as
+-- the iOS schema does, with the trigger off (it would refuse moving a row's time back). One transaction.
+update public.sync_snapshots set updated_at = now(), version = version + 1 where updated_at > now() + interval '5 minutes';
+create trigger sync_snapshots_newest_wins
+    before insert or update on public.sync_snapshots
+    for each row execute function public.sync_snapshots_newest_wins();
 revoke all on public.sync_snapshots from anon;
 
 -- Every routine the API roles may execute, by exact signature, and who gets it. Section 9 grants these and
@@ -2030,7 +2132,9 @@ as $$ values
     ('public.admin_user_reports(uuid,integer)', 'authenticated'),
     ('public.admin_users_page(text,text,boolean,integer,integer)', 'authenticated'),
     ('public.admin_versions()', 'authenticated'),
-    ('public.admin_whoami()', 'authenticated')
+    ('public.admin_whoami()', 'authenticated'),
+    -- Answers only about the caller (is_admin() on an aal2 session); tower-tiles asks it with the caller's token.
+    ('public.admin_tiles_ok()', 'authenticated')
 $$;
 revoke all on function kova_private.api_grants() from public, anon, authenticated;
 
@@ -2054,7 +2158,10 @@ as $$ select p.oid::regprocedure::text from pg_proc p join pg_namespace n on n.o
               -- The iOS delete-account function's routines (kova-maps supabase/schema.sql): granted to the
               -- service role only (the delete-account Edge Function), never to the API roles.
               'public.authorize_account_deletion(uuid, uuid, text)',
-              'public.delete_account_queuing_revocation(uuid, uuid, text, text, text)']) r(sig) where to_regprocedure(r.sig) is not null)
+              'public.delete_account_queuing_revocation(uuid, uuid, text, text, text)',
+              -- iOS standalone orphan-screenshot sweep (kova-maps supabase/schema.sql): service role only;
+              -- queues nothing while Tower's tombstones exist.
+              'public.queue_orphan_screenshots(integer)']) r(sig) where to_regprocedure(r.sig) is not null)
        order by 1 $$;
 revoke all on function kova_private.unreviewed_routines() from public, anon, authenticated;
 
@@ -2064,11 +2171,45 @@ create or replace function public.push_test_allowed(who uuid)
 returns boolean language sql volatile security definer set search_path = ''
 as $$ select who is not null and kova_private.take('push-test:u:' || who::text, 5, interval '1 hour') $$;
 
--- tower-tiles (Map data's tile status, fetched server-side from tiles.kovamaps.com): at most 60 checks an hour
--- per admin, so a stolen admin token cannot turn the function into a request pump. Service role only.
+-- tower-tiles (Map data's tile status, fetched server-side from tiles.kovamaps.com): at most 60 checks in any
+-- rolling hour per admin, so a stolen admin token cannot turn the function into a request pump. A rolling
+-- window (each check's own time, not a clock-hour bucket), so no burst of 120 fits around an hour boundary.
+-- Checks from one admin are serialised by a transaction lock. Service role only.
+create table if not exists kova_private.tile_checks (
+    user_id uuid not null,
+    at timestamptz not null default now()
+);
+create index if not exists tile_checks_user_at on kova_private.tile_checks (user_id, at);
+revoke all on kova_private.tile_checks from public, anon, authenticated;
 create or replace function public.tiles_check_allowed(who uuid)
-returns boolean language sql volatile security definer set search_path = ''
-as $$ select who is not null and kova_private.take('tiles-check:u:' || who::text, 60, interval '1 hour') $$;
+returns boolean language plpgsql volatile security definer set search_path = ''
+as $$
+begin
+    if who is null then return false; end if;
+    perform pg_advisory_xact_lock(hashtextextended('tiles-check:' || who::text, 0));
+    -- Expired checks of every admin go (the table only ever holds the last hour; no account data lingers).
+    delete from kova_private.tile_checks where at <= now() - interval '1 hour';
+    if (select count(*) from kova_private.tile_checks where user_id = who) >= 60 then return false; end if;
+    insert into kova_private.tile_checks (user_id) values (who);
+    return true;
+end $$;
+
+-- tower-tiles is for Tower admins on a two-factor (aal2) session, whether or not the owner switch requires
+-- two-factor for the rest of Tower (is_admin() alone accepts a first-factor session while it is off). The
+-- token's aal claim and its live session must both be aal2, through a factor that is still verified. Answers
+-- only about the caller; tower-tiles calls it with the caller's token.
+create or replace function kova_private.session_aal2()
+returns boolean language sql stable security definer set search_path = ''
+as $$ select coalesce(kova_private.jwt_claim('aal'), 'aal1') = 'aal2'
+          and exists (select 1 from auth.sessions s
+                        join auth.mfa_factors f on f.id = s.factor_id and f.user_id = s.user_id and f.status::text = 'verified'
+                       where s.id = kova_private.jwt_session_id() and s.user_id = auth.uid() and s.aal::text = 'aal2') $$;
+revoke all on function kova_private.session_aal2() from public, anon, authenticated;
+create or replace function public.admin_tiles_ok()
+returns boolean language sql stable security definer set search_path = ''
+as $$ select public.is_admin() and kova_private.session_aal2() $$;
+revoke all on function public.admin_tiles_ok() from public, anon, authenticated;
+grant execute on function public.admin_tiles_ok() to authenticated, service_role;
 
 -- ===========================================================================================
 -- 9. Execute privileges and table grants
@@ -2377,11 +2518,15 @@ end $$;
 revoke all on function kova_private.legacy_digest_url(text) from public, anon, authenticated;
 
 -- Schedules the digest (Vault-only runner) and the settle job, and always inspects an existing 'tower-digest'
--- job first. It is unscheduled when digest_url is not set (whatever it runs: an inherited command may carry
--- production's URL and the secret), and, while a plaintext digest_secret remains, when it is the Vault-only
--- runner or when the URL it posts to is not this environment's digest_url. A legacy job is kept only while
--- the plaintext secret remains and it posts to digest_url; otherwise it is replaced by run_digest(). Each
--- unscheduling or refusal raises a WARNING and records a not_sent run with the reason.
+-- job first. A job that carries the secret in its own command (an old inline schedule with an x-digest-secret
+-- header, or any command that is neither runner) is always unscheduled, with a WARNING: its secret sits in
+-- cron.job and is copied into cron.job_run_details on every run. Otherwise it is unscheduled when digest_url
+-- is not set (an inherited command may post to production), and, while a plaintext digest_secret remains,
+-- when it is the Vault-only runner or when the URL it posts to is not this environment's digest_url. The
+-- only legacy job ever kept is the feature branch's 'select kova_private.run_tower_digest()' (its secret is
+-- read from settings at run time, never written into the command), while the plaintext secret remains and it
+-- posts to digest_url; otherwise the Vault-only run_digest() is scheduled, or nothing. Each unscheduling or
+-- refusal raises a WARNING and records a not_sent run with the reason.
 -- Returns 'scheduled', 'kept old schedule', 'unscheduled', 'not scheduled', 'no digest url' or 'no pg_cron'.
 create or replace function kova_private.schedule_digest()
 returns text language plpgsql security definer set search_path = ''
@@ -2408,6 +2553,19 @@ begin
     end;
 
     select c.command into job from cron.job c where c.jobname = 'tower-digest';
+    -- Never keep a command that carries the secret itself: only the two runners (which read it at run time,
+    -- from Vault or from settings) are ever left scheduled.
+    if job is not null and trim(job) <> vault_runner
+       and trim(job) !~* '^select\s+kova_private\.run_tower_digest\(\)\s*;?$' then
+        perform cron.unschedule('tower-digest');
+        why := case when job ~* 'x-digest-secret' then 'it carried the digest secret inline in its command'
+                    else 'its command is not a known digest runner (it may carry the secret inline)' end;
+        raise warning 'tower-digest was unscheduled: %. Only the Vault-backed runner (kova_private.run_digest()) is scheduled in its place (see docs/security-migration.md).', why;
+        insert into kova_private.digest_runs (outcome, detail, settled_at)
+        values ('not_sent', left('tower-digest unscheduled: ' || why || '. Only the Vault-backed runner is scheduled in its place.', 300), now());
+        job := null;
+        why := null;
+    end if;
     if job is not null then
         if u is null then
             why := 'no digest URL is set for this environment (kova_private.settings digest_url)';

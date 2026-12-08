@@ -7,7 +7,8 @@
 --   * Flags: the old insert policy and the two-flag automatic delete; the new guard and hide triggers go.
 --   * Feedback, client_errors, screenshot uploads: the old policies and grants, no guard triggers or limits.
 --   * report_client / report_coverage: the 0023 / 0013 bodies (no limits, no install binding).
---   * speed_limits_in_box / cameras_in_box: no box-size check. sync_snapshots: no size cap or updated_at clamp.
+--   * speed_limits_in_box / cameras_in_box: no box-size check. sync_snapshots: no size cap (and no clamp from an
+--     earlier 0027 revision).
 --   * anon reads every app_config column; non-admin functions are executable by anon/authenticated again,
 --     and new functions get Supabase's default execute grants again.
 --   * Admin MFA is switched off (require_admin_mfa = 'false'), so nobody stays locked out of Tower.
@@ -18,7 +19,10 @@
 --   its secret from Vault and recording its runs (digest_runs, the settle job, admin_digest_runs), admin_delete_feedback / admin_feedback_contacts / admin_resolve_flagged_report,
 --   the rate_hits table, the hidden_at columns, held_reports, the authenticator approvals (unused while
 --   two-factor is not required), feedback deletes only through admin_delete_feedback (no REST delete),
---   push_test_allowed, and revoked TRUNCATE/unused write grants.
+--   push_test_allowed, and revoked TRUNCATE/unused write grants. Also kept: sync_snapshots' version column and
+--   newest-wins trigger (the contract iOS, Android and the web share, also installed by the iOS schema), the
+--   audit trigger that logs deleted feedback without its text, and tower-tiles' aal2 check and rolling window
+--   (admin_tiles_ok, tile_checks).
 -- Rerunnable. Re-apply 0027 afterwards with supabase/migrations/0027_security_hardening.sql.
 begin;
 
@@ -259,6 +263,7 @@ do $$ begin
 end $$;
 
 alter table public.sync_snapshots drop constraint if exists sync_snapshots_size_cap;
+-- The newest-wins trigger and version column stay: they are the apps' shared sync contract, not a 0027 limit.
 drop trigger if exists sync_snapshots_touch on public.sync_snapshots;
 drop function if exists public.sync_snapshots_touch();
 
