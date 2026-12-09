@@ -188,6 +188,12 @@ select p.oid::regprocedure from pg_proc p join pg_namespace n on n.oid = p.prona
    and p.proname not like 'admin\_%'
    and p.proname not in ('report_client', 'report_coverage', 'speed_limits_in_box', 'cameras_in_box', 'disabled_regions', 'is_admin',
                          'delete_my_account', 'is_blocked_reporter', 'client_counted');
+-- FOR ALL policies on feedback. 0027 drops every one (it would be OR'ed with the new insert policy and could let a
+-- report bind someone else's screenshot) and names each in a WARNING. Anything such a policy allowed besides
+-- inserts (reads, updates, deletes) goes with it: recreate that part as its own SELECT/UPDATE/DELETE policy
+-- after applying if Tower or an app still needs it.
+select policyname, roles, qual, with_check from pg_policies
+ where schemaname = 'public' and tablename = 'feedback' and cmd = 'ALL';
 -- Push devices 0027 will delete (not on a known push service, or the account is no longer an admin)
 select id, user_id, split_part(endpoint, '/', 3) as host from public.push_subscriptions s
  where endpoint !~ '^https://(fcm\.googleapis\.com|([a-z0-9-]+\.)+push\.apple\.com|updates\.push\.services\.mozilla\.com|([a-z0-9-]+\.)+notify\.windows\.com)(:443)?/'
@@ -370,6 +376,11 @@ burst of new flags could push older hidden reports out of view.
   accounts 60/hour and 300/24h in total; accounts under 24 hours old (by `auth.users.created_at`) 20/hour
   and 60/24h; signed-out uploads 30/hour and 150/24h. Each quota row records its pool. The uploader is read from `storage.objects.owner_id`
   (Supabase's current ownership column), or the deprecated `owner` when only that is filled. Storage may begin receiving the file before the final admission check.
+- The iOS schema's stand-alone upload limit (trigger `kova_limit_screenshot_uploads`, installed when the iOS
+  schema went first) is removed when 0027 installs `kova_screenshot_upload`, as the iOS schema itself does when
+  Tower's gate is present: 0027 drops its iOS function `kova_private.limit_feedback_screenshot_uploads()` with
+  the trigger (no ownership of `storage.objects` needed) when nothing else uses it. Uploads are counted once, and
+  the iOS limit does not come back into force after the rollback.
 - Over the limit, the call is refused with SQLSTATE `PT429`, which PostgREST returns as HTTP 429. The
   silent variants instead drop the row or skip the call.
 
@@ -410,12 +421,19 @@ user_agent, user_id)`.
     alike (permissive policies are OR'ed, so one left behind would bypass the ownership check below). A
     database that already has the iOS schema (a stand-alone iOS project, or a Tower database where it was
     applied out of order) has one calling `kova_policy.feedback_screenshot_uploaded_by_caller`, which section 9
-    would revoke, refusing every signed-in report with a screenshot. 0027 drops that policy and the iOS helper
-    with it, and installs its own "Anyone can send
-    feedback": filed as the caller or anonymously, and a signed-in report names only a screenshot that account
-    owns (`kova_policy.feedback_screenshot_owned_by_caller(name, id)`: Storage records it as the uploader, or
-    nothing is stored and the name is the report's own `<id>.jpg`). The bind trigger below runs first and
-    drops any other binding, so the policy is a backstop and never costs a report its text.
+    would revoke, refusing every signed-in report with a screenshot. 0027 drops that policy and the iOS helpers
+    with it (`feedback_screenshot_uploaded_by_caller` and `feedback_screenshot_proven_anonymous`, once no other
+    policy uses them, so section 9 does not name them for review on every apply), and installs its own "Anyone
+    can send feedback": filed as the caller or anonymously. A signed-in report names only a screenshot that
+    account owns (`kova_policy.feedback_screenshot_owned_by_caller(name, id)`: Storage records it as the
+    uploader, or nothing is stored and the name is the report's own `<id>.jpg`). A report with no account names
+    only its own `<id>.jpg`, stored with no uploader and the digest of the one-use proof in the insert's
+    `x-kova-screenshot-proof` header (`kova_policy.feedback_screenshot_anonymous_proof(name, id)`, the bind
+    trigger's rule). The bind trigger below runs first and drops any other binding, so a report never loses its
+    text over a screenshot; the policy is the backstop for both kinds of report if that trigger is ever missing
+    or disabled.
+  - Each dropped `FOR ALL` policy is named in a WARNING (`Dropped FOR ALL policy "<name>" on public.feedback`):
+    whatever it allowed beyond inserts (reads, updates, deletes) goes with it. See "Before applying".
 - `feedback.contact` cannot be selected directly. Tower reads it through `admin_feedback_contacts(ids)`:
   full for editors and owners, masked for viewers.
 - Tower can update only `status` and `admin_note` on a feedback row (column grant).
@@ -644,7 +662,8 @@ confirmed approval, which does not count) and B (two-factor required with no app
   - **anon + authenticated:** `report_client`, `report_coverage`, `speed_limits_in_box`, `cameras_in_box`,
     `disabled_regions`, `is_admin` (the view's helper; answers only about the caller), and
     `kova_policy.feedback_screenshot_slot_open` (Storage upload policy) and
-    `kova_policy.feedback_screenshot_owned_by_caller` (the feedback insert policy).
+    `kova_policy.feedback_screenshot_owned_by_caller` and `kova_policy.feedback_screenshot_anonymous_proof`
+    (the feedback insert policy).
   - **authenticated:** `delete_my_account`, `admin_mfa_status`, `kova_policy.feedback_screenshot_referenced`
     and `kova_policy.feedback_screenshot_deletable` (Storage read and delete policies), and the reviewed
     `admin_*` functions.
@@ -798,6 +817,7 @@ New:
 | `admin_set_ip_header(header text)` | owner | void; `header` is `none`, `cf-connecting-ip` or `x-real-ip` |
 | `kova_policy.feedback_screenshot_slot_open(name)`, `_referenced(name)`, `_deletable(name)` | Storage policies only (not an RPC) | boolean |
 | `kova_policy.feedback_screenshot_owned_by_caller(name, id)` | The feedback insert policy only (not an RPC) | boolean |
+| `kova_policy.feedback_screenshot_anonymous_proof(name, id)` | The feedback insert policy only (not an RPC) | boolean: `<id>.jpg`, no uploader, digest of the request's `x-kova-screenshot-proof` |
 | `push_test_allowed(who uuid)` | service role (`tower-push`) | boolean |
 | `tiles_check_allowed(who uuid)` | service role (`tower-tiles`) | boolean (60 in any rolling hour per admin) |
 | `admin_tiles_ok()` | authenticated (`tower-tiles`, with the caller's token) | boolean: `is_admin()` on an aal2 session through an approved factor |

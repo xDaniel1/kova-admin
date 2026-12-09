@@ -1196,12 +1196,16 @@ as $$ select exists (select 1 from public.feedback f where f.screenshot_path = o
 -- before 0027, installs its own "Anyone can send feedback" policy calling kova_policy.feedback_screenshot_
 -- uploaded_by_caller(text); section 9 revokes execute on everything in kova_policy that is not on the reviewed
 -- list, so that policy would refuse every signed-in report with a screenshot (42501). Every inherited insert
--- policy on public.feedback is dropped and replaced by this one, and the iOS helper with it. Same rules: a
--- report is filed as yourself or anonymously, and one attributed to an account names only a screenshot that
--- account owns: Storage records it as the uploader (owner_id, or the older owner), or the name is the report's
--- own '<id>.jpg' with no other uploader recorded. feedback_screenshot_bind (a BEFORE trigger, so it runs before
--- this check) already drops any other binding, so a report never fails over its screenshot; the policy is the
--- backstop if that trigger is ever missing.
+-- policy on public.feedback is dropped and replaced by this one, and the iOS helpers with it (uploaded_by_caller
+-- and proven_anonymous; left behind, section 9 would name them for review on every apply). Same rules: a report
+-- is filed as yourself or anonymously, and one attributed to an account names only a screenshot that account
+-- owns: Storage records it as the uploader (owner_id, or the older owner), or the name is the report's own
+-- '<id>.jpg' with no other uploader recorded. A report with no account names only its own '<id>.jpg',
+-- uploaded signed out (no uploader recorded) with the digest of the one-use proof the insert carries in its
+-- x-kova-screenshot-proof header: the bind trigger's own rule (kova_policy.feedback_screenshot_anonymous_proof).
+-- feedback_screenshot_bind (a BEFORE trigger, so it runs before this check) already drops any other binding, so
+-- a report never fails over its screenshot; the policy is the backstop, signed in or not, if that trigger is
+-- ever missing or disabled.
 create or replace function kova_policy.feedback_screenshot_owned_by_caller(object_name text, feedback_id uuid)
 returns boolean language plpgsql stable security definer set search_path = ''
 as $$
@@ -1217,22 +1221,50 @@ begin
     return feedback_id is not null and object_name = lower(feedback_id::text) || '.jpg';
 end $$;
 revoke all on function kova_policy.feedback_screenshot_owned_by_caller(text, uuid) from public;
+-- A report with no account: its own '<id>.jpg', stored with no uploader and the digest of this request's proof.
+-- The same rule feedback_screenshot_bind applies (keep the two in step).
+create or replace function kova_policy.feedback_screenshot_anonymous_proof(object_name text, feedback_id uuid)
+returns boolean language plpgsql stable security definer set search_path = ''
+as $$
+declare proof text := kova_private.request_header('x-kova-screenshot-proof'); proven boolean := false;
+begin
+    if object_name is null or feedback_id is null or object_name <> lower(feedback_id::text) || '.jpg'
+       or proof is null or proof !~ '^[0-9a-f]{32}$' or to_regclass('storage.objects') is null then
+        return false;
+    end if;
+    execute $q$select exists (select 1 from storage.objects o
+                where o.bucket_id = 'feedback-screenshots' and o.name = $1
+                  and kova_private.storage_owner(to_jsonb(o)) is null
+                  and to_jsonb(o) -> 'user_metadata' ->> 'kova_feedback_proof' = encode(sha256(convert_to($2, 'UTF8')), 'hex'))$q$
+        into proven using object_name, proof;
+    return coalesce(proven, false);
+end $$;
+revoke all on function kova_policy.feedback_screenshot_anonymous_proof(text, uuid) from public;
 do $$ declare p record; begin
     -- Every inherited policy that governs inserts: insert-only ('a') and FOR ALL ('*'). A permissive FOR ALL
     -- policy left behind would be OR'ed with 0027's and could let a report bind someone else's screenshot.
-    for p in select polname from pg_policy where polrelid = 'public.feedback'::regclass and polcmd in ('a', '*') loop
+    -- A FOR ALL policy may also have granted reads, updates or deletes, which go with it: each one is named.
+    for p in select polname, polcmd from pg_policy where polrelid = 'public.feedback'::regclass and polcmd in ('a', '*') loop
         execute format('drop policy %I on public.feedback', p.polname);
+        if p.polcmd = '*' then
+            raise warning 'Dropped FOR ALL policy % on public.feedback (0027 replaces its inserts; recreate any select, update or delete rule it carried as its own policy)', quote_ident(p.polname);
+        end if;
     end loop;
 end $$;
 create policy "Anyone can send feedback" on public.feedback for insert to anon, authenticated
     with check ((user_id is null or user_id = (select auth.uid()))
-                and (user_id is null or screenshot_path is null
-                     or kova_policy.feedback_screenshot_owned_by_caller(screenshot_path, id)));
--- The iOS helper, once no policy uses it (one still in use is left, revoked, and named by section 9).
-do $$ declare f regprocedure := to_regprocedure('kova_policy.feedback_screenshot_uploaded_by_caller(text)'); begin
-    if f is not null and not exists (select 1 from pg_depend d where d.refclassid = 'pg_proc'::regclass and d.refobjid = f) then
-        drop function kova_policy.feedback_screenshot_uploaded_by_caller(text);
-    end if;
+                and (screenshot_path is null
+                     or (user_id is not null and kova_policy.feedback_screenshot_owned_by_caller(screenshot_path, id))
+                     or (user_id is null and kova_policy.feedback_screenshot_anonymous_proof(screenshot_path, id))));
+-- The iOS helpers, once no policy uses them (one still in use is left, revoked, and named by section 9).
+do $$ declare sig text; f regprocedure; begin
+    foreach sig in array array['kova_policy.feedback_screenshot_uploaded_by_caller(text)',
+                               'kova_policy.feedback_screenshot_proven_anonymous(text,uuid)'] loop
+        f := to_regprocedure(sig);
+        if f is not null and not exists (select 1 from pg_depend d where d.refclassid = 'pg_proc'::regclass and d.refobjid = f) then
+            execute format('drop function %s', f);
+        end if;
+    end loop;
 end $$;
 
 -- The Storage API probes RLS in a rolled-back transaction and writes the actual object later.
@@ -1306,6 +1338,18 @@ do $$ begin
         execute $t$create or replace trigger kova_screenshot_upload after insert on storage.objects
                    for each row when (new.bucket_id = 'feedback-screenshots')
                    execute function kova_private.guard_screenshot_upload()$t$;
+        -- The iOS schema's stand-alone upload limit (applied before 0027, it found no Tower gate and installed
+        -- it). Tower's quota above replaces it, as the iOS schema itself does when Tower's gate is present; left
+        -- behind it would count every upload twice, and come back into force after the rollback.
+        -- Dropped through its iOS function (nothing else uses it) as the rollback drops 0027's own, so no ownership
+        -- of the managed Storage table is needed; the iOS schema re-creates the function, never the trigger, once
+        -- Tower's gate is here. The plain drop covers a trigger of that name on any other function.
+        if to_regprocedure('kova_private.limit_feedback_screenshot_uploads()') is not null
+           and not exists (select 1 from pg_trigger t where t.tgfoid = to_regprocedure('kova_private.limit_feedback_screenshot_uploads()')
+                             and not (t.tgrelid = 'storage.objects'::regclass and t.tgname = 'kova_limit_screenshot_uploads')) then
+            drop function kova_private.limit_feedback_screenshot_uploads() cascade;
+        end if;
+        execute 'drop trigger if exists kova_limit_screenshot_uploads on storage.objects';
         -- Existing admin reads stay available for attached screenshots and for completed cleanup.
         -- Pending object names and metadata are private even from Tower.
         execute 'drop policy if exists "Kova screenshot visibility" on storage.objects';
@@ -2175,6 +2219,7 @@ as $$ values
     ('kova_policy.feedback_screenshot_deletable(text)', 'authenticated'),
     -- The feedback insert policy (section 4) runs as the caller, signed in or not.
     ('kova_policy.feedback_screenshot_owned_by_caller(text,uuid)', 'anon, authenticated'),
+    ('kova_policy.feedback_screenshot_anonymous_proof(text,uuid)', 'anon, authenticated'),
     -- Apps, signed in.
     ('public.delete_my_account()', 'authenticated'),
     -- Tower.

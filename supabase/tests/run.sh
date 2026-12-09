@@ -109,8 +109,22 @@ createdb ios_full_first
 stubs="$work/stubs_no_roles.sql" PGDATABASE=ios_full_first before_0027
 PGDATABASE=ios_full_first run "0008's traffic view as the iOS checks require" "$here/fixtures/ios_first_traffic_reports.sql"
 PGDATABASE=ios_full_first run "full iOS schema (before 0027)" "$ios_schema"
+# Build 85's signed-out screenshot helper and stand-alone upload limit (created only if this copy predates them).
+PGDATABASE=ios_full_first run "iOS screenshot helper and upload limit (Build 85)" "$here/fixtures/ios_b85_screenshot_leftovers.sql"
+proven_anon_fn() { q1 "select to_regprocedure('kova_policy.feedback_screenshot_proven_anonymous(text,uuid)') is not null"; }
+ios_limit_trigger() { q1 "select count(*) from pg_trigger where tgrelid = 'storage.objects'::regclass and tgname = 'kova_limit_screenshot_uploads'"; }
+[ "$(PGDATABASE=ios_full_first proven_anon_fn)" = t ] && [ "$(PGDATABASE=ios_full_first ios_limit_trigger)" = 1 ] \
+    || { echo "FAIL: the iOS screenshot helper or upload-limit trigger is missing before 0027"; exit 1; }
 ios_forget="$(PGDATABASE=ios_full_first forget_src)"
 PGDATABASE=ios_full_first run_quiet_notices "0027 over the full iOS schema" "$repo/supabase/migrations/0027_security_hardening.sql"
+if grep -q 'proven_anonymous' "$work/out"; then echo "FAIL: 0027 warned about the iOS proven_anonymous helper instead of dropping it"; exit 1; fi
+[ "$(PGDATABASE=ios_full_first proven_anon_fn)" = f ] || { echo "FAIL: 0027 left the iOS proven_anonymous helper"; exit 1; }
+echo "ok - 0027 drops the unused iOS proven_anonymous helper, with no review warning"
+[ "$(PGDATABASE=ios_full_first ios_limit_trigger)" = 0 ] || { echo "FAIL: 0027 left the iOS kova_limit_screenshot_uploads trigger beside its own"; exit 1; }
+echo "ok - 0027 replaces the iOS upload-limit trigger with its own"
+grep -q 'Dropped FOR ALL policy "Legacy feedback access" on public.feedback' "$work/out" \
+    || { echo "FAIL: 0027 dropped the inherited FOR ALL feedback policy without naming it"; exit 1; }
+echo "ok - 0027 names the inherited FOR ALL feedback policy it drops"
 [ "$(PGDATABASE=ios_full_first forget_src)" = "$ios_forget" ] || { echo "FAIL: 0027's forget_account_feedback differs from the iOS one"; exit 1; }
 echo "ok - 0027's forget_account_feedback is the iOS one, byte for byte"
 PGDATABASE=ios_full_first REQUIRE_IOS=1 suite "full iOS schema, then 0027"
@@ -118,6 +132,8 @@ PGDATABASE=ios_full_first run "full iOS schema again (after 0027)" "$ios_schema"
 [ "$(PGDATABASE=ios_full_first forget_src)" = "$ios_forget" ] || { echo "FAIL: the iOS schema over 0027 changed forget_account_feedback"; exit 1; }
 PGDATABASE=ios_full_first REQUIRE_IOS=1 suite "0027, then the full iOS schema"
 PGDATABASE=ios_full_first rollback_check "full iOS schema"
+[ "$(PGDATABASE=ios_full_first ios_limit_trigger)" = 0 ] || { echo "FAIL: the iOS upload-limit trigger is back after the rollback"; exit 1; }
+echo "ok - after the rollback the iOS upload-limit trigger stays gone"
 PGDATABASE=ios_full_first run_quiet_notices "0027 over the full iOS schema's rollback" "$repo/supabase/migrations/0027_security_hardening.sql"
 PGDATABASE=ios_full_first run_quiet_notices "full iOS schema, rollback, 0027 again: 0027 tests" "$here/0027_security_test.sql"
 dropdb ios_full_first
@@ -144,8 +160,12 @@ dropdb tower_then_ios
 
 # Sync order 2 (the main run): the older schema, with no version column, then 0027.
 run_quiet_notices "0027 (first run)" "$repo/supabase/migrations/0027_security_hardening.sql"
+grep -q 'Dropped FOR ALL policy "Legacy feedback access" on public.feedback' "$work/out" \
+    || { echo "FAIL: 0027 dropped the inherited FOR ALL feedback policy without naming it"; exit 1; }
+echo "ok - 0027 names the inherited FOR ALL feedback policy it drops"
 run_quiet_notices "sync contract: older schema, then 0027" "$here/0027_sync_contract_test.sql"
 run_quiet_notices "0027 (second run)" "$repo/supabase/migrations/0027_security_hardening.sql"
+if grep -q 'Dropped FOR ALL policy' "$work/out"; then echo "FAIL: a re-run warned about a FOR ALL policy again"; exit 1; fi
 run_quiet_notices "0027 tests" "$here/0027_security_test.sql"
 # Sync order 3: 0027, then the iOS schema. Same function, same single trigger.
 own_src="$(newest_wins_src)"

@@ -80,6 +80,8 @@ select rbtest.as_('postgres');
 select rbtest.ok((select count(*) = 1 and bool_and(pg_get_expr(polwithcheck, polrelid) not like '%kova_policy%')
                     from pg_policy where polrelid = 'public.feedback'::regclass and polcmd = 'a'),
                  'feedback keeps one insert policy, the pre-0027 one, so signed-in reports still file');
+select rbtest.ok(not exists (select 1 from pg_trigger where tgrelid = 'storage.objects'::regclass and tgname = 'kova_limit_screenshot_uploads'),
+                 'no iOS upload-limit trigger comes back into force (0027 removed any the iOS schema installed before it)');
 select rbtest.ok(exists (select 1 from pg_trigger where tgrelid = 'auth.users'::regclass and tgname = 'kova_forget_feedback'),
                  'the auth.users feedback sweep is kept');
 select rbtest.as_('anon');

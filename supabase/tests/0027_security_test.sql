@@ -1358,6 +1358,57 @@ select test.as_('postgres');
 alter table public.feedback enable trigger feedback_screenshot_bind;
 select test.ok(exists (select 1 from public.feedback where id = 'c0c0c0c0-0000-0000-0000-000000000001' and screenshot_path = 'c0c0c0c0-0000-0000-0000-000000000001.jpg'),
                'and files one naming the caller''s own upload');
+-- Signed out (user_id null), the policy is the backstop too: only the report's own '<id>.jpg', stored with no
+-- uploader and the digest of this request's x-kova-screenshot-proof, the bind trigger's rule. Checked with the bind
+-- trigger disabled, so the policy alone decides.
+select test.ok(has_function_privilege('anon', 'kova_policy.feedback_screenshot_anonymous_proof(text,uuid)', 'execute')
+               and has_function_privilege('authenticated', 'kova_policy.feedback_screenshot_anonymous_proof(text,uuid)', 'execute')
+               and (select pg_get_expr(polwithcheck, polrelid) like '%kova_policy.feedback_screenshot_anonymous_proof(screenshot_path, id)%'
+                      from pg_policy where polrelid = 'public.feedback'::regclass and polname = 'Anyone can send feedback'),
+               'the insert policy checks a signed-out report''s screenshot proof, through a reviewed helper the policy''s roles can run');
+set local session_replication_role = replica;
+insert into storage.objects (bucket_id, name, owner_id, user_metadata) values
+    ('feedback-screenshots', 'c0c0c0c0-0000-0000-0000-000000000011.jpg', null, jsonb_build_object('kova_feedback_proof', encode(sha256('c0c0c0c0c0c0c0c0c0c0c0c0c0c0c011'::bytea), 'hex'))),
+    ('feedback-screenshots', 'c0c0c0c0-0000-0000-0000-000000000012.jpg', null, jsonb_build_object('kova_feedback_proof', encode(sha256('c0c0c0c0c0c0c0c0c0c0c0c0c0c0c012'::bytea), 'hex'))),
+    ('feedback-screenshots', 'c0c0c0c0-0000-0000-0000-000000000013.jpg', '00000000-0000-0000-0000-0000000000b4', jsonb_build_object('kova_feedback_proof', encode(sha256('c0c0c0c0c0c0c0c0c0c0c0c0c0c0c013'::bytea), 'hex')));
+set local session_replication_role = origin;
+alter table public.feedback disable trigger feedback_screenshot_bind;
+select test.as_('anon', 'aal1', '198.51.100.71');
+select set_config('request.headers', '{"cf-connecting-ip":"198.51.100.71","x-kova-screenshot-proof":"c0c0c0c0c0c0c0c0c0c0c0c0c0c0c099"}', true);
+select test.err($$insert into public.feedback (id, kind, message, screenshot_path) values ('c0c0c0c0-0000-0000-0000-000000000012', 'bug', 'wrong proof', 'c0c0c0c0-0000-0000-0000-000000000012.jpg')$$,
+                '42501', 'the insert policy refuses a signed-out report whose proof does not match the stored digest');
+select test.as_('anon', 'aal1', '198.51.100.72');
+select test.err($$insert into public.feedback (id, kind, message, screenshot_path) values ('c0c0c0c0-0000-0000-0000-000000000014', 'bug', 'no proof, nothing stored', 'c0c0c0c0-0000-0000-0000-000000000014.jpg')$$,
+                '42501', 'the insert policy refuses a signed-out report naming its own <id>.jpg with no proof and nothing stored');
+select test.as_('anon', 'aal1', '198.51.100.73');
+select set_config('request.headers', '{"cf-connecting-ip":"198.51.100.73","x-kova-screenshot-proof":"c0c0c0c0c0c0c0c0c0c0c0c0c0c0c013"}', true);
+select test.err($$insert into public.feedback (id, kind, message, screenshot_path) values ('c0c0c0c0-0000-0000-0000-000000000013', 'bug', 'an account''s upload', 'c0c0c0c0-0000-0000-0000-000000000013.jpg')$$,
+                '42501', 'the insert policy refuses a signed-out report naming an account''s upload, even with its digest');
+select test.as_('anon', 'aal1', '198.51.100.74');
+select set_config('request.headers', '{"cf-connecting-ip":"198.51.100.74","x-kova-screenshot-proof":"c0c0c0c0c0c0c0c0c0c0c0c0c0c0c011"}', true);
+select test.err($$insert into public.feedback (id, kind, message, screenshot_path) values ('c0c0c0c0-0000-0000-0000-000000000015', 'bug', 'another report''s shot', 'c0c0c0c0-0000-0000-0000-000000000011.jpg')$$,
+                '42501', 'the insert policy refuses a signed-out report naming another report''s screenshot, even with its proof');
+select test.as_('00000000-0000-0000-0000-0000000000b3');
+select set_config('request.headers', '{"cf-connecting-ip":"198.51.100.75","x-kova-screenshot-proof":"c0c0c0c0c0c0c0c0c0c0c0c0c0c0c099"}', true);
+select test.err($$insert into public.feedback (id, kind, message, screenshot_path) values ('c0c0c0c0-0000-0000-0000-000000000016', 'bug', 'signed in, no account named', 'c0c0c0c0-0000-0000-0000-000000000016.jpg')$$,
+                '42501', 'the insert policy refuses a signed-in caller filing without an account and without the proof');
+select test.as_('anon', 'aal1', '198.51.100.76');
+select set_config('request.headers', '{"cf-connecting-ip":"198.51.100.76","x-kova-screenshot-proof":"c0c0c0c0c0c0c0c0c0c0c0c0c0c0c011"}', true);
+insert into public.feedback (id, kind, message, screenshot_path) values ('c0c0c0c0-0000-0000-0000-000000000011', 'bug', 'proven', 'c0c0c0c0-0000-0000-0000-000000000011.jpg');
+select test.as_('anon', 'aal1', '198.51.100.77');
+insert into public.feedback (id, kind, message) values ('c0c0c0c0-0000-0000-0000-000000000017', 'bug', 'text only, no proof');
+select test.as_('postgres');
+alter table public.feedback enable trigger feedback_screenshot_bind;
+select test.ok(exists (select 1 from public.feedback where id = 'c0c0c0c0-0000-0000-0000-000000000011' and user_id is null and screenshot_path = 'c0c0c0c0-0000-0000-0000-000000000011.jpg')
+               and exists (select 1 from public.feedback where id = 'c0c0c0c0-0000-0000-0000-000000000017' and screenshot_path is null),
+               'and files a signed-out report with its proven screenshot, and one with text only');
+-- iOS leftovers: the signed-out helper (unused once Tower's policy replaces the iOS one) and the stand-alone
+-- upload-limit trigger (Tower's kova_screenshot_upload counts uploads instead) are gone whatever the order.
+select test.ok(to_regprocedure('kova_policy.feedback_screenshot_proven_anonymous(text,uuid)') is null,
+               'the iOS proven_anonymous helper is gone (not left for review)');
+select test.ok(not exists (select 1 from pg_trigger where tgrelid = 'storage.objects'::regclass and tgname = 'kova_limit_screenshot_uploads')
+               and exists (select 1 from pg_trigger where tgrelid = 'storage.objects'::regclass and tgname = 'kova_screenshot_upload'),
+               'Storage uploads are counted by Tower''s trigger alone, not the iOS stand-alone limit as well');
 
 -- A deleted account's own screenshots are queued, and only those: what Storage records it as uploading
 -- (bound or never bound to a report) and a report's own <id>.jpg with no other uploader. A path its legacy
