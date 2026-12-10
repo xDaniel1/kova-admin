@@ -81,7 +81,7 @@ feature branches wrote a migration numbered 0026, and production has run both:
 | `0021_b73_trees.sql` … `0025_toll_traffic_cameras.sql` | yes | registry, error filters, clear window, Android build 2, `toll_traffic_cameras` |
 | `0026_cameras_google_b83.sql` | yes | `camera_sources` switches, `camera_sources_register`, `cameras_in_box` filter, `admin_cameras`, `google` spend guard, iOS build 83 |
 | `0026b_ios_b79_tiles.sql` (was `0026_ios_b79_tiles.sql`) | yes | `admin_tile_data`, iOS 79 / web 1.0.9 / Android 3 registry |
-| `0027_security_hardening.sql` | yes (2026-12-10; re-run after 0028) | this page |
+| `0027_security_hardening.sql` | yes (2026-12-10; re-run after 0028, done the same day) | this page |
 | `0028_usage_hours.sql` | yes (2026-12-10) | Tower's "When people use the apps" heatmap: `kova_private.app_client_hours` (UTC hour, platform, install id; 90 days, pruned daily by pg_cron job `tower-usage-hours-prune`), a check-in trigger on `app_clients`, admin-only `admin_usage_heatmap(days, platform)`. Rollback: `supabase/rollback/0028_usage_hours_rollback.sql` |
 | `0029_drop_leftovers.sql` | **no** | Drops two leftovers production still had after 0027: 0022's clear-by-time `admin_clear_error_group(text, text, timestamptz)` (0023 replaced and drops it; Tower calls the `bigint[]` version) and the hand-made tree import loader `tmp_import_tree_peaks(text, jsonb)`. No rollback: nothing calls them. |
 

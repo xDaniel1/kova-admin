@@ -217,6 +217,8 @@ run_quiet_notices "0029 (second run)" "$repo/supabase/migrations/0029_drop_lefto
 echo "ok - 0029 drops both leftovers and keeps Tower's clear function"
 run_quiet_notices "sync contract: older schema, then 0027" "$here/0027_sync_contract_test.sql"
 run_quiet_notices "0027 (second run)" "$repo/supabase/migrations/0027_security_hardening.sql"
+[ "$(q1 "select to_regprocedure('public.admin_clear_error_group(text,text,timestamptz)') is null and to_regprocedure('public.tmp_import_tree_peaks(text,jsonb)') is null")" = t ] \
+    || { echo "FAIL: re-running 0027 brought back a leftover 0029 dropped"; exit 1; }
 if grep -q 'Dropped FOR ALL policy' "$work/out"; then echo "FAIL: a re-run warned about a FOR ALL policy again"; exit 1; fi
 run_quiet_notices "0027 tests" "$here/0027_security_test.sql"
 # Sync order 3: 0027, then the iOS schema. Same function, same single trigger.
