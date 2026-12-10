@@ -56,6 +56,14 @@ to undo it.
     0027 went in before kova-admin#5 and #6 merged), re-run the current 0027 after 0028: its reviewed grant list
     names `admin_usage_heatmap` and `report_client_hour`, and `supabase/staging/checks.sql` reports them as
     waiting for review until it does.
+11. **0029 (drop leftovers) after 0028** and after the 0027 re-run. It drops two functions production still
+    had, `admin_clear_error_group(text, text, timestamptz)` and `tmp_import_tree_peaks(text, jsonb)`; it is a
+    no-op where neither exists. Then re-run `supabase/staging/checks.sql`: "nothing in the API schemas is
+    waiting for review" must no longer list either. If one is still listed, its signature differed from the
+    one 0029 drops (`drop function if exists` matches exact argument types), so drop it by the listed
+    signature. On production that row still lists kova-web's service-role-only Google proxy helpers
+    (`google_budget_fits`, `google_release_daily`, `google_reserve_daily`, `google_take_ip`) until they are
+    added to 0027's reviewed service-role list.
 
 Release the iOS build with text-only fallback before applying 0027. Older iOS builds can drop the whole
 feedback report after eight retries when Storage refuses the screenshot. Updated iOS also sends proof
@@ -73,8 +81,9 @@ feature branches wrote a migration numbered 0026, and production has run both:
 | `0021_b73_trees.sql` … `0025_toll_traffic_cameras.sql` | yes | registry, error filters, clear window, Android build 2, `toll_traffic_cameras` |
 | `0026_cameras_google_b83.sql` | yes | `camera_sources` switches, `camera_sources_register`, `cameras_in_box` filter, `admin_cameras`, `google` spend guard, iOS build 83 |
 | `0026b_ios_b79_tiles.sql` (was `0026_ios_b79_tiles.sql`) | yes | `admin_tile_data`, iOS 79 / web 1.0.9 / Android 3 registry |
-| `0027_security_hardening.sql` | **no** | this page |
-| `0028_usage_hours.sql` | **no** | Tower's "When people use the apps" heatmap: `kova_private.app_client_hours` (UTC hour, platform, install id; 90 days, pruned daily by pg_cron job `tower-usage-hours-prune`), a check-in trigger on `app_clients`, admin-only `admin_usage_heatmap(days, platform)`. Rollback: `supabase/rollback/0028_usage_hours_rollback.sql` |
+| `0027_security_hardening.sql` | yes (2026-12-10; re-run after 0028, done the same day) | this page |
+| `0028_usage_hours.sql` | yes (2026-12-10) | Tower's "When people use the apps" heatmap: `kova_private.app_client_hours` (UTC hour, platform, install id; 90 days, pruned daily by pg_cron job `tower-usage-hours-prune`), a check-in trigger on `app_clients`, admin-only `admin_usage_heatmap(days, platform)`. Rollback: `supabase/rollback/0028_usage_hours_rollback.sql` |
+| `0029_drop_leftovers.sql` | **no** | Drops two leftovers production still had after 0027: 0022's clear-by-time `admin_clear_error_group(text, text, timestamptz)` (0023 replaced and drops it; Tower calls the `bigint[]` version) and the hand-made tree import loader `tmp_import_tree_peaks(text, jsonb)`. No rollback: nothing calls them. |
 
 The order is 0026, then 0026b, then 0027 (file names in C-locale order). The two 0026 files define no
 function in common, and their registry updates only ever raise a build, so production's result is the same
