@@ -3,8 +3,10 @@
 -- app_client_days answers "how many installs opened the app on a day", but not at what hour. This adds one row
 -- per install per clock hour in which it checked in, kept 90 days, and an admin-only weekday x hour summary.
 --
--- What is stored: the UTC hour, the platform and the install id (already in app_clients; used only to count each
--- install once per hour). No account id, no location, no app version. Rows older than 90 days are deleted daily.
+-- What is stored: the UTC hour, the platform and the install id (already in app_clients; used here to count each
+-- install once per hour). No account id, location or app version in this table, but the install id is the one
+-- app_clients keeps next to a signed-in install's account id, so an admin could link the hours to an account
+-- through it. Rows older than 90 days are deleted by a daily job (so a row can outlive that by up to a day).
 --
 -- How it is recorded: a trigger on public.app_clients, the row report_client upserts on every admitted check-in
 -- (a new install, or last_seen moved to now()). report_client itself is 0027's and is not redefined here, so a

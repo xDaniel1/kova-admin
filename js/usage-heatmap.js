@@ -37,7 +37,7 @@ export function usageHeatmapCard({ days = 28, platform = '' } = {}) {
       <label class="narrow">Window${select('days', WINDOWS, days)}</label>
       <label class="narrow">App${select('platform', PLATFORM_FILTERS, platform)}</label>
     </form>
-    <div data-heat-body aria-live="polite"><p class="loading">Loading…</p></div>
+    <div data-heat-body aria-live="polite" aria-busy="true"><p class="loading">Loading…</p></div>
     <p class="muted small" style="margin:10px 0 0">Distinct installs (a phone or a browser) that checked in during each hour. The apps check in at launch, so an app left open counts in the hour it was opened. Local and test builds are left out; hours are kept 90 days.</p></section>`;
 }
 

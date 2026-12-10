@@ -168,5 +168,27 @@ for (const role of ['owner', 'viewer']) {
   el.remove();
 }
 
+// Usage heatmap filters: a filter change redraws only the chart (the select a keyboard user is on survives), and
+// an older answer that arrives last never replaces the newer one.
+{
+  const pending = [];
+  api.heatHook.fn = (days, platform) => new Promise(resolve => pending.push({ days, platform, resolve }));
+  const { el } = await render('users', 'default', [], 'owner');
+  const select = el.querySelector('[data-heat-filter] select[name="days"]');
+  const body = el.querySelector('[data-heat-body]');
+  ok(select && body && body.getAttribute('aria-busy') === 'true' && pending.length === 1 && pending[0].days === 28, 'heatmap: loads 28 days first, busy until it answers');
+  select.value = '7'; select.dispatchEvent(new window.Event('change'));
+  ok(pending.length === 2 && pending[1].days === 7 && pending[1].platform === '', 'heatmap: changing the window asks again with 7 days');
+  pending[1].resolve([{ dow: 2, hour: 9, installs: 7 }]);
+  await new Promise(r => setTimeout(r, 0));
+  pending[0].resolve([{ dow: 1, hour: 22, installs: 3 }]);
+  await new Promise(r => setTimeout(r, 0));
+  ok(body.textContent.includes('Busiest: Tue 9 AM') && !body.textContent.includes('Busiest: Mon'), 'heatmap: the older answer arriving last is ignored');
+  ok(el.querySelector('[data-heat-filter] select[name="days"]') === select && select.value === '7', 'heatmap: the filter select is the same element after the redraw');
+  ok(!body.hasAttribute('aria-busy'), 'heatmap: no longer busy once answered');
+  api.heatHook.fn = null;
+  el.remove();
+}
+
 console.log(`${passed} passed, ${failed} failed`);
 process.exit(failed ? 1 : 0);

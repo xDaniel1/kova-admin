@@ -3,6 +3,9 @@
 \set ON_ERROR_STOP 1
 \o /dev/null
 begin;
+-- Hosted Supabase runs in UTC; a local cluster may not (initdb takes the machine's zone), and calendar
+-- arithmetic like `- interval '7 days'` is not 168 hours across a daylight-saving change in other zones.
+set local timezone = 'UTC';
 
 create schema test;
 grant usage on schema test to anon, authenticated, service_role;
@@ -138,8 +141,8 @@ select h, pl, id from t_at, lateral (values
     (pair_a, 'ios', '28282828-0000-0000-0000-0000000000d1'::uuid),
     (pair_b, 'ios', '28282828-0000-0000-0000-0000000000d1'::uuid),
     -- Exactly on the 7-day bound (left out) and one hour inside it (counted).
-    (now_h - interval '7 days', 'web', '28282828-0000-0000-0000-0000000000e1'::uuid),
-    (now_h - interval '7 days' + interval '1 hour', 'web', '28282828-0000-0000-0000-0000000000e2'::uuid),
+    (now_h - interval '168 hours', 'web', '28282828-0000-0000-0000-0000000000e1'::uuid),
+    (now_h - interval '167 hours', 'web', '28282828-0000-0000-0000-0000000000e2'::uuid),
     -- Recent and 35 days old.
     (now_h - interval '1 hour', 'android', '28282828-0000-0000-0000-0000000000a2'::uuid),
     (now_h - interval '35 days', 'android', '28282828-0000-0000-0000-0000000000a2'::uuid)) v(h, pl, id);
@@ -156,7 +159,7 @@ grant select on expected to authenticated;
 -- The cells the checks below expect (the admin cannot call kova_private helpers).
 create temp table t_b as
     select (select b.dow || ':' || b.hour from kova_private.usage_bucket(pair_a) b) as pair_cell,
-           (select b.dow || ':' || b.hour from kova_private.usage_bucket(now_h - interval '7 days' + interval '1 hour') b) as inside_cell,
+           (select b.dow || ':' || b.hour from kova_private.usage_bucket(now_h - interval '167 hours') b) as inside_cell,
            (select b.dow || ':' || b.hour from kova_private.usage_bucket(now_h - interval '35 days') b) as old_cell
       from t_at;
 grant select on t_b to authenticated;

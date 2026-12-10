@@ -43,13 +43,12 @@ to undo it.
    pre-0027 database, then 0027, then the full iOS schema, then the whole suite and the rollback) and checks
    that the iOS schema is refused after the rollback.
 10. **0028 (usage heatmap) after 0027**, once 0027 is verified. It stores the hour, the platform and the
-    install id, nothing else; that install id is the one `app_clients` keeps next to the account id of a
-    signed-in install, so the hours are linkable to an account through it (admins only, for 90 days). It
-    records only the check-ins that report_client already admits. It
-    logs through a trigger on `app_clients` rather than redefining 0027's `report_client`, so re-running 0027
-    keeps it working; 0027's reviewed grants list `admin_usage_heatmap`, so a re-run keeps its grant too.
-    Update the privacy policy (kova-privacy) when it goes live. Until 0028 is applied, Users shows a note
-    instead of the chart.
+    install id, nothing else. That install id is the one `app_clients` keeps next to a signed-in install's
+    account id, so the hours are linkable to an account through it (admins only, for 90 days). It records only
+    the check-ins that `report_client` already admits. It logs through a trigger on `app_clients` rather than
+    redefining 0027's `report_client`, so re-running 0027 keeps it working; 0027's reviewed grants list
+    `admin_usage_heatmap`, so a re-run keeps its grant too. Update the privacy policy (kova-privacy) when it
+    goes live. Until 0028 is applied, Users shows a note instead of the chart.
 
 Release the iOS build with text-only fallback before applying 0027. Older iOS builds can drop the whole
 feedback report after eight retries when Storage refuses the screenshot. Updated iOS also sends proof
