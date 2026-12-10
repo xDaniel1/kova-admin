@@ -79,6 +79,8 @@ suite() {
     run_quiet_notices "$1: sync contract" "$here/0027_sync_contract_test.sql"
     races
 }
+# Every function SET clause in the database, re-declared as a non-superuser (hosted Supabase's postgres is one).
+hosted_role() { run_quiet_notices "$1: function settings a non-superuser can declare" "$here/hosted_role_test.sql"; echo "ok - $1: no function setting needs a superuser"; }
 rollback_check() { # $1 label prefix
     run_quiet_notices "$1: 0027 rollback" "$repo/supabase/rollback/0027_security_hardening_rollback.sql"
     run_quiet_notices "$1: rollback checks" "$here/0027_rollback_test.sql"
@@ -127,9 +129,11 @@ grep -q 'Dropped FOR ALL policy "Legacy feedback access" on public.feedback' "$w
 echo "ok - 0027 names the inherited FOR ALL feedback policy it drops"
 [ "$(PGDATABASE=ios_full_first forget_src)" = "$ios_forget" ] || { echo "FAIL: 0027's forget_account_feedback differs from the iOS one"; exit 1; }
 echo "ok - 0027's forget_account_feedback is the iOS one, byte for byte"
+PGDATABASE=ios_full_first hosted_role "full iOS schema, then 0027"
 PGDATABASE=ios_full_first REQUIRE_IOS=1 suite "full iOS schema, then 0027"
 PGDATABASE=ios_full_first run "full iOS schema again (after 0027)" "$ios_schema"
 [ "$(PGDATABASE=ios_full_first forget_src)" = "$ios_forget" ] || { echo "FAIL: the iOS schema over 0027 changed forget_account_feedback"; exit 1; }
+PGDATABASE=ios_full_first hosted_role "0027, then the full iOS schema"
 PGDATABASE=ios_full_first REQUIRE_IOS=1 suite "0027, then the full iOS schema"
 PGDATABASE=ios_full_first rollback_check "full iOS schema"
 [ "$(PGDATABASE=ios_full_first ios_limit_trigger)" = 0 ] || { echo "FAIL: the iOS upload-limit trigger is back after the rollback"; exit 1; }
@@ -146,6 +150,7 @@ PGDATABASE=tower_then_ios run_quiet_notices "0027 over a clean pre-0027 database
 own_forget="$(PGDATABASE=tower_then_ios forget_src)"
 PGDATABASE=tower_then_ios run "full iOS schema (after 0027)" "$ios_schema"
 [ "$(PGDATABASE=tower_then_ios forget_src)" = "$own_forget" ] || { echo "FAIL: the iOS schema over 0027 changed forget_account_feedback"; exit 1; }
+PGDATABASE=tower_then_ios hosted_role "clean, 0027, then the full iOS schema"
 PGDATABASE=tower_then_ios REQUIRE_IOS=1 suite "clean, 0027, then the full iOS schema"
 PGDATABASE=tower_then_ios rollback_check "clean, 0027, then the full iOS schema"
 # What the runbook says: after the rollback (0008's traffic view again, no security barrier) the iOS schema's own
@@ -163,6 +168,7 @@ run_quiet_notices "0027 (first run)" "$repo/supabase/migrations/0027_security_ha
 grep -q 'Dropped FOR ALL policy "Legacy feedback access" on public.feedback' "$work/out" \
     || { echo "FAIL: 0027 dropped the inherited FOR ALL feedback policy without naming it"; exit 1; }
 echo "ok - 0027 names the inherited FOR ALL feedback policy it drops"
+hosted_role "every migration, then 0027"
 run_quiet_notices "sync contract: older schema, then 0027" "$here/0027_sync_contract_test.sql"
 run_quiet_notices "0027 (second run)" "$repo/supabase/migrations/0027_security_hardening.sql"
 if grep -q 'Dropped FOR ALL policy' "$work/out"; then echo "FAIL: a re-run warned about a FOR ALL policy again"; exit 1; fi
@@ -279,5 +285,12 @@ fi
 echo "== staging checks parse (results only meaningful on staging)"
 psql -X -q -v ON_ERROR_STOP=1 -f "$repo/supabase/staging/checks.sql" >/dev/null
 bash -n "$repo/supabase/staging/smoke.sh"
+# macOS's bash 3.2 parses a $( ) only when it runs it, so `bash -n` misses a case pattern's `)` closing one early.
+# Also the layout where a line ends in `$(` and the next line starts with `case`.
+if grep -nE '\$\((.*[^A-Za-z_])?case[[:space:]].*[[:space:]]in([[:space:]]|$)' "$repo/supabase/staging/smoke.sh" \
+   || awk '/\$\([[:space:]]*$/ { open = NR; next } open && NR == open + 1 && /^[[:space:]]*case[[:space:]]/ { print FILENAME ":" NR ": " $0; bad = 1 } { open = 0 } END { exit !bad }' "$repo/supabase/staging/smoke.sh"; then
+    echo "FAIL: smoke.sh has a case inside \$( ), which macOS's bash 3.2 cannot parse"; exit 1
+fi
+echo "ok - smoke.sh parses, with no case inside \$( ) (macOS bash 3.2)"
 races
 echo "All database tests passed."

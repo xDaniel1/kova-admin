@@ -927,7 +927,9 @@ with `server_time=<ISO>` in the details. `updated_at` is stored exactly as sent,
    - Prove a header cannot be forged: call the RPC twice with your owner token, once plainly and once with
      a made-up value for that header, e.g.
      `curl -s -X POST "$SUPABASE_URL/rest/v1/rpc/admin_request_ip_source" -H "apikey: $ANON" -H "Authorization: Bearer $OWNER_JWT" -H "cf-connecting-ip: 192.0.2.1"`.
-     Its fingerprint must be the same both times. Repeat from a second network.
+     Its fingerprint must be the same both times. Behind Cloudflare a forged `cf-connecting-ip` is usually
+     refused at the edge instead (HTTP 403, `error code: 1000`), which also shows it cannot be forged.
+     Repeat from a second network.
    - Only then choose it in System → Security (or `select admin_set_ip_header('cf-connecting-ip');`).
      If both fingerprints change with a forged value, leave it at `none`.
 4. **MFA.**

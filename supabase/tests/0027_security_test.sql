@@ -1312,8 +1312,41 @@ select test.ok(exists (select 1 from pg_proc where proname = 'admin_delete_user'
 select test.ok(not has_table_privilege('authenticated', 'public.pending_screenshot_deletions', 'select') and not has_table_privilege('anon', 'public.pending_screenshot_deletions', 'insert')
                and has_table_privilege('service_role', 'public.pending_screenshot_deletions', 'select,insert,update,delete'),
                'the screenshot deletion queue is service-role only');
-select test.ok((select 'request.jwt.claims=' = any(proconfig) and prosrc like '%pending_screenshot_deletions%' from pg_proc where oid = 'kova_private.forget_account_feedback(uuid)'::regprocedure),
-               'an inherited forget_account_feedback that kept the claims (fixtures/before_0027.sql) is replaced by the one that clears them');
+select test.ok((select prosrc like '%set_config(''request.jwt.claims'', '''', true)%' and prosrc like '%coalesce(saved_claims, '''')%'
+                        and prosrc like '%pending_screenshot_deletions%' and proconfig = array['search_path=""']
+                   from pg_proc where oid = 'kova_private.forget_account_feedback(uuid)'::regprocedure),
+               'an inherited forget_account_feedback that kept the claims (fixtures/before_0027.sql) is replaced by the one that clears and restores them in its body (no superuser-only SET clause)');
+-- Clears the caller's claims while it runs (so the audit trigger logs nothing) and puts them back afterwards
+-- (delete_my_account deletes `auth.users where id = auth.uid()` right after the sweep; see 'delete_my_account
+-- still works' above).
+select set_config('request.jwt.claims', '{"sub": "00000000-0000-0000-0000-0000000000a1", "role": "authenticated"}', true),
+       set_config('request.jwt.claim.sub', '00000000-0000-0000-0000-0000000000a1', true);
+select kova_private.forget_account_feedback('00000000-0000-0000-0000-00000000c1a1');
+select test.ok(current_setting('request.jwt.claims') = '{"sub": "00000000-0000-0000-0000-0000000000a1", "role": "authenticated"}'
+               and current_setting('request.jwt.claim.sub') = '00000000-0000-0000-0000-0000000000a1' and current_setting('request.jwt.claim', true) is not distinct from '',
+               'forget_account_feedback puts the caller''s claims back when it returns');
+select set_config('request.jwt.claims', '', true), set_config('request.jwt.claim.sub', '', true);
+-- A failure inside the sweep that the caller catches: the cleared claims are undone with the aborted
+-- subtransaction, so the caller's come back even though the restore at the end never ran.
+create function test.boom() returns trigger language plpgsql as $$ begin raise exception 'boom' using errcode = 'P0001'; end $$;
+insert into auth.users (id, email, created_at) values ('00000000-0000-0000-0000-00000000c1a2', 'boom@kova.test', now());
+insert into public.feedback (id, user_id, kind, message) values ('c1a2c1a2-0000-0000-0000-000000000001', '00000000-0000-0000-0000-00000000c1a2', 'bug', 'boom');
+create trigger test_boom before delete on public.feedback for each row execute function test.boom();
+select set_config('request.jwt.claims', '{"sub": "00000000-0000-0000-0000-0000000000a1", "role": "authenticated"}', true),
+       set_config('request.jwt.claim', 'caller-claim', true), set_config('request.jwt.claim.sub', '00000000-0000-0000-0000-0000000000a1', true);
+do $$ begin
+    begin
+        perform kova_private.forget_account_feedback('00000000-0000-0000-0000-00000000c1a2');
+        raise exception 'the boom trigger did not fire';
+    exception when sqlstate 'P0001' then null;
+    end;
+end $$;
+select test.ok(current_setting('request.jwt.claims') = '{"sub": "00000000-0000-0000-0000-0000000000a1", "role": "authenticated"}'
+               and current_setting('request.jwt.claim') = 'caller-claim' and current_setting('request.jwt.claim.sub') = '00000000-0000-0000-0000-0000000000a1'
+               and exists (select 1 from public.feedback where id = 'c1a2c1a2-0000-0000-0000-000000000001'),
+               'a caught failure inside forget_account_feedback leaves the caller''s three claims (and the feedback) as they were');
+drop trigger test_boom on public.feedback;
+select set_config('request.jwt.claims', '', true), set_config('request.jwt.claim', '', true), set_config('request.jwt.claim.sub', '', true);
 select test.ok(not has_function_privilege('authenticated', 'kova_private.forget_account_feedback(uuid)', 'execute') and not has_function_privilege('anon', 'kova_private.forget_account_feedback(uuid)', 'execute'),
                'the API roles cannot call forget_account_feedback');
 
