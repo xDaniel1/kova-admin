@@ -74,8 +74,8 @@ select test.ok((select bool_and(hour = date_trunc('hour', now(), 'UTC') and plat
                'the row is the current UTC hour and the platform');
 select test.ok((select array_agg(attname::text order by attnum) from pg_attribute
                  where attrelid = 'kova_private.app_client_hours'::regclass and attnum > 0 and not attisdropped)
-               = array['hour', 'platform', 'install_id'],
-               'only the hour, platform and install id are stored (no account, location or version)');
+               = array['hour', 'platform', 'install_id', 'utc_offset_minutes'],
+               'only the hour, platform, install id and UTC offset are stored (no account, location or version)');
 -- Writes to app_clients that are not a check-in (last_seen unchanged) log nothing.
 delete from kova_private.app_client_hours where install_id = '28282828-0000-0000-0000-000000000002';
 update public.app_clients set user_id = null where install_id = '28282828-0000-0000-0000-000000000002';
@@ -105,6 +105,12 @@ select test.ok(not has_function_privilege('anon', 'public.admin_usage_heatmap(in
                and not has_function_privilege('authenticated', 'kova_private.prune_client_hours()', 'execute')
                and not has_function_privilege('authenticated', 'kova_private.log_client_hour()', 'execute'),
                'only the heatmap is callable, by signed-in accounts (it refuses non-admins itself)');
+select test.ok(has_function_privilege('anon', 'public.report_client_hour(uuid,text,text,text,text,text,text[],integer)', 'execute')
+               and has_function_privilege('authenticated', 'public.report_client_hour(uuid,text,text,text,text,text,text[],integer)', 'execute')
+               and exists (select 1 from kova_private.api_grants() where sig = 'public.report_client_hour(uuid,text,text,text,text,text,text[],integer)' and grantees = 'anon, authenticated')
+               and not exists (select 1 from kova_private.unreviewed_routines() where routine like '%report_client_hour%')
+               and not has_function_privilege('authenticated', 'kova_private.usage_bucket(timestamp with time zone,integer)', 'execute'),
+               'the hourly check-in is callable by the apps, signed in or not, and on 0027''s reviewed list');
 select test.ok(exists (select 1 from kova_private.api_grants() where sig = 'public.admin_usage_heatmap(integer,text)' and grantees = 'authenticated')
                and not exists (select 1 from kova_private.unreviewed_routines() where routine like '%admin_usage_heatmap%'),
                'the heatmap is on 0027''s reviewed list, so a re-run of 0027 keeps its grant');
@@ -184,6 +190,58 @@ select test.ok((select bool_and(not exists ((select dow, hour, installs from pub
                'every window and app filter returns exactly the cells worked out from the rows');
 select test.ok((select bool_and(dow between 0 and 6 and hour between 0 and 23 and installs > 0) from public.admin_usage_heatmap(90)),
                'cells are weekday 0-6, hour 0-23, never empty');
+select test.as_('postgres');
+
+-- ---------------------------------------------------------------------------------------------------------
+-- Phase 2: the hourly check-in with the phone's UTC offset, and local-time buckets
+-- ---------------------------------------------------------------------------------------------------------
+select test.ok((select dow = 2 and hour = 12 from kova_private.usage_bucket('2026-01-13 03:00Z', 540))
+               and (select dow = 1 and hour = 19 from kova_private.usage_bucket('2026-01-13 03:00Z', -480))
+               and (select dow = 2 and hour = 8 from kova_private.usage_bucket('2026-01-13 03:00Z', 345))
+               and (select dow = 1 and hour = 22 from kova_private.usage_bucket('2026-01-13 03:00Z', null)),
+               'local buckets: Tokyo +9 is Tue 12:00, Los Angeles -8 is Mon 19:00, Nepal +5:45 is Tue 08:00 (hour 8), no offset is Eastern');
+delete from kova_private.app_client_hours;
+select test.as_('anon');
+select public.report_client_hour('28282828-0000-0000-0000-0000000000f1', 'ios', '1.0.0', '90', '26.1', 'production', null, -300);
+select test.as_('postgres');
+select test.ok((select count(*) = 1 and bool_and(utc_offset_minutes = -300 and hour = date_trunc('hour', now(), 'UTC'))
+                  from kova_private.app_client_hours where install_id = '28282828-0000-0000-0000-0000000000f1'),
+               'report_client_hour records the hour with the phone''s offset');
+select test.ok(exists (select 1 from public.app_clients where install_id = '28282828-0000-0000-0000-0000000000f1' and app_version = '1.0.0' and build = '90'),
+               'and does everything report_client does (the install is recorded)');
+select test.as_('anon');
+select public.report_client_hour('28282828-0000-0000-0000-0000000000f2', 'web', '1.0.9', '40', null, 'production', null, 900);
+select public.report_client_hour('28282828-0000-0000-0000-0000000000f3', 'android', '1.0.0', '12', null, 'production', null, null);
+select test.err($$select public.report_client_hour('28282828-0000-0000-0000-0000000000f4', 'windows', '1.0.0', '1', null, null, null, 0)$$, '22023',
+                'report_client''s own checks apply (an unknown platform is refused)');
+select test.as_('postgres');
+select test.ok((select count(*) = 2 and bool_and(utc_offset_minutes is null) from kova_private.app_client_hours
+                 where install_id in ('28282828-0000-0000-0000-0000000000f2', '28282828-0000-0000-0000-0000000000f3')),
+               'an offset outside -12:00..+14:00, or none, records the hour without one (Eastern in the heatmap)');
+-- Another account's install: report_client refuses to touch it, so its hour row keeps its own offset.
+insert into public.app_clients (install_id, platform, app_version, build, channel, user_id)
+values ('28282828-0000-0000-0000-0000000000f5', 'ios', '1.0.0', '90', 'production', '00000000-0000-0000-0000-000000002801');
+update public.app_clients set last_seen = now() - interval '2 hours' where install_id = '28282828-0000-0000-0000-0000000000f5';
+update kova_private.app_client_hours set utc_offset_minutes = 60 where install_id = '28282828-0000-0000-0000-0000000000f5';
+select test.as_('00000000-0000-0000-0000-000000002802');
+select public.report_client_hour('28282828-0000-0000-0000-0000000000f5', 'ios', '1.0.0', '90', null, 'production', null, -600);
+select test.as_('postgres');
+select test.ok((select bool_and(utc_offset_minutes = 60) and count(*) >= 1 from kova_private.app_client_hours where install_id = '28282828-0000-0000-0000-0000000000f5')
+               and (select last_seen < now() from public.app_clients where install_id = '28282828-0000-0000-0000-0000000000f5'),
+               'a check-in naming another account''s install changes neither the install nor its hour''s offset');
+-- The heatmap places each hour in the phone's local time where it is known.
+delete from kova_private.app_client_hours;
+insert into kova_private.app_client_hours (hour, platform, install_id, utc_offset_minutes) values
+    (date_trunc('hour', now(), 'UTC') - interval '3 hours', 'ios', '28282828-0000-0000-0000-0000000000f1', 540),
+    (date_trunc('hour', now(), 'UTC') - interval '3 hours', 'android', '28282828-0000-0000-0000-0000000000f3', null);
+create temp table t_local as
+    select (select b.dow || ':' || b.hour from kova_private.usage_bucket(date_trunc('hour', now(), 'UTC') - interval '3 hours', 540) b) as tokyo,
+           (select b.dow || ':' || b.hour from kova_private.usage_bucket(date_trunc('hour', now(), 'UTC') - interval '3 hours') b) as eastern;
+grant select on t_local to authenticated;
+select test.as_('00000000-0000-0000-0000-000000002801');
+select test.ok((select dow || ':' || hour from public.admin_usage_heatmap(1, 'ios')) = (select tokyo from t_local)
+               and (select dow || ':' || hour from public.admin_usage_heatmap(1, 'android')) = (select eastern from t_local),
+               'the heatmap uses the phone''s local time where the offset is known, Eastern time otherwise');
 select test.as_('postgres');
 
 -- ---------------------------------------------------------------------------------------------------------

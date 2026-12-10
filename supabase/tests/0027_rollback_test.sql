@@ -36,14 +36,17 @@ select rbtest.ok(not exists (select 1 from pg_trigger where tgrelid = 'storage.o
                  'rollback removes the Storage quota trigger');
 select rbtest.ok(to_regnamespace('kova_policy') is null, 'rollback removes the Storage policy helpers with their schema');
 -- Effective privileges after the rollback: the legacy app RPCs and the admin_* functions, nothing else.
+-- (run.sh rolls 0027 back here with 0028 still applied, so 0028's check-in report_client_hour, which only wraps
+-- report_client, may remain; the runbook rolls 0028 back first.)
 select rbtest.ok(not exists (select 1 from pg_proc p join pg_namespace n on n.oid = p.pronamespace
                               where n.nspname in ('public', 'kova_private') and has_function_privilege('anon', p.oid, 'execute')
                                 and p.oid::regprocedure::text not in ('report_client(uuid,text,text,text,text,text,text[])', 'report_coverage(uuid,text,text,jsonb)',
                                     'speed_limits_in_box(double precision,double precision,double precision,double precision,integer)',
-                                    'cameras_in_box(double precision,double precision,double precision,double precision)', 'disabled_regions(text)', 'is_admin()', 'is_blocked_reporter()')),
+                                    'cameras_in_box(double precision,double precision,double precision,double precision)', 'disabled_regions(text)', 'is_admin()', 'is_blocked_reporter()',
+                                    'report_client_hour(uuid,text,text,text,text,text,text[],integer)')),
                  'after rollback anon executes only the legacy app RPCs: ' || coalesce((select string_agg(p.oid::regprocedure::text, ', ') from pg_proc p join pg_namespace n on n.oid = p.pronamespace
                               where n.nspname in ('public', 'kova_private') and has_function_privilege('anon', p.oid, 'execute')
-                                and p.proname not in ('report_client', 'report_coverage', 'speed_limits_in_box', 'cameras_in_box', 'disabled_regions', 'is_admin', 'is_blocked_reporter')), 'ok'));
+                                and p.proname not in ('report_client', 'report_coverage', 'speed_limits_in_box', 'cameras_in_box', 'disabled_regions', 'is_admin', 'is_blocked_reporter', 'report_client_hour')), 'ok'));
 select rbtest.ok(not has_function_privilege('authenticated', 'public.push_test_allowed(uuid)', 'execute') and not has_function_privilege('anon', 'public.push_test_allowed(uuid)', 'execute')
                  and not has_function_privilege('authenticated', 'public.storage_orphan_screenshots(integer)', 'execute')
                  and not has_function_privilege('authenticated', 'public.admin_log(text,text,text,jsonb)', 'execute'),

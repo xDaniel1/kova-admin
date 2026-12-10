@@ -49,6 +49,10 @@ to undo it.
     redefining 0027's `report_client`, so re-running 0027 keeps it working; 0027's reviewed grants list
     `admin_usage_heatmap`, so a re-run keeps its grant too. Update the privacy policy (kova-privacy) when it
     goes live. Until 0028 is applied, Users shows a note instead of the chart.
+    Phase 2 adds the phone's UTC offset (minutes, no time zone name or location) to each hour row and
+    `report_client_hour`, which the apps call at launch and on each foreground, at most once an hour; apps fall
+    back to `report_client` until 0028 is applied. Re-running 0028 over a Phase 1 database upgrades it.
+    To undo both, roll back 0028 before 0027.
 
 Release the iOS build with text-only fallback before applying 0027. Older iOS builds can drop the whole
 feedback report after eight retries when Storage refuses the screenshot. Updated iOS also sends proof

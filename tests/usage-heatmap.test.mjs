@@ -15,8 +15,10 @@ ok(hourLabel(0) === '12 AM' && hourLabel(12) === '12 PM' && hourLabel(15) === '3
 
 const body = usageHeatmapBody([{ dow: 1, hour: 22, installs: 4 }]).s;
 ok((body.match(/<rect /g) || []).length === 168, 'one cell per weekday and hour');
-ok(body.includes('Busiest: Mon 10 PM–11 PM ET, 4 installs'), 'busiest hour is named in Eastern time');
-ok(body.includes('<details>') && body.includes('<td>Mon</td><td>10 PM–11 PM ET</td><td>4</td>'), 'a table view lists the non-empty cells');
+ok(body.includes('Busiest: Mon 10 PM–11 PM, 4 installs'), 'busiest hour is named');
+const frame = usageHeatmapCard({ days: 7, platform: '' }).s;
+ok(frame.includes('Local time') && frame.includes('Eastern time') && body.includes('Eastern where unknown'), 'the card says local time, Eastern where unknown');
+ok(body.includes('<details>') && body.includes('<td>Mon</td><td>10 PM–11 PM</td><td>4</td>'), 'a table view lists the non-empty cells');
 ok(usageHeatmapBody([]).s.includes('No check-ins in this window yet') && !usageHeatmapBody([]).s.includes('<svg'), 'an empty window says so instead of drawing');
 const card = usageHeatmapCard({ days: 90, platform: 'ios' }).s;
 ok(/<option value="90" selected>/.test(card) && /<option value="ios" selected>/.test(card), 'the chosen window and app are selected');
