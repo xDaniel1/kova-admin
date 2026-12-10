@@ -157,6 +157,10 @@ a.chip:hover{text-decoration:none;background:var(--accent-soft-2)}
 .chart-head{display:flex;justify-content:space-between;align-items:baseline;gap:12px;margin-bottom:6px}
 .chart svg{display:block;width:100%;height:124px}.chart rect{fill:url(#towerBar);transition:opacity .1s}.chart rect:hover{opacity:.7}
 .chart .axis{fill:var(--muted);font-size:11px;font-family:inherit}.chart line{stroke:var(--line-strong)}.chart details{margin-top:6px}.chart summary{color:var(--muted);cursor:pointer;font-size:12.5px}.chart summary:hover{color:var(--text)}
+.heat{--heat-0:color-mix(in oklab,var(--line) 75%,transparent);--heat-1:color-mix(in oklab,var(--accent-deep) 22%,var(--accent-soft));--heat-2:color-mix(in oklab,var(--accent-deep) 42%,var(--accent-soft));--heat-3:color-mix(in oklab,var(--accent-deep) 62%,var(--accent-soft));--heat-4:color-mix(in oklab,var(--accent-deep) 82%,var(--accent-soft));--heat-5:var(--accent-deep)}
+.heat svg{display:block;width:100%;max-width:760px;height:auto}.heat .axis{fill:var(--muted);font-size:10px;font-family:inherit}.heat rect:hover{stroke:var(--text);stroke-width:1.5}
+.heat .heat-0{fill:var(--heat-0)}.heat .heat-1{fill:var(--heat-1)}.heat .heat-2{fill:var(--heat-2)}.heat .heat-3{fill:var(--heat-3)}.heat .heat-4{fill:var(--heat-4)}.heat .heat-5{fill:var(--heat-5)}
+.heat-legend{display:flex;align-items:center;gap:3px;margin-top:8px}.heat-swatch{display:inline-block;width:14px;height:12px;border-radius:3px}.heat-swatch.heat-1{background:var(--heat-1)}.heat-swatch.heat-2{background:var(--heat-2)}.heat-swatch.heat-3{background:var(--heat-3)}.heat-swatch.heat-4{background:var(--heat-4)}.heat-swatch.heat-5{background:var(--heat-5)}.heat details{margin-top:6px}.heat summary{color:var(--muted);cursor:pointer;font-size:12.5px}
 .paging{display:flex;align-items:center;gap:12px;margin-top:16px}
 .form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:12px}
 .login{max-width:420px;margin:9vh auto 0;padding:30px 32px 32px;box-shadow:var(--shadow-2)}.login h2{font-size:24px;letter-spacing:-.02em;margin-top:14px}.login .primary{width:100%;margin:16px 0 10px;padding:11px}

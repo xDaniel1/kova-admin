@@ -43,7 +43,8 @@ before_0027() {
     run "base schema" "$here/fixtures/base_schema.sql"
     # C-locale order, so 0026_cameras_google_b83 runs before 0026b_ios_b79_tiles whatever the caller's locale.
     while IFS= read -r f; do
-        case "$f" in *_rollback.sql|*/0027_*) continue ;; esac
+        # 0027 and everything after it (0028 needs 0027) are applied by the steps below.
+        case "$f" in *_rollback.sql|*/0027_*|*/0028_*) continue ;; esac
         run "$(basename "$f")" "$f"
         case "$f" in */0020_*) run "enforcement_cameras (iOS import schema)" "$here/fixtures/after_0020_cameras.sql" ;; esac
     done < <(find "$repo/supabase/migrations" -maxdepth 1 -name '*.sql' | LC_ALL=C sort)
@@ -169,6 +170,22 @@ grep -q 'Dropped FOR ALL policy "Legacy feedback access" on public.feedback' "$w
     || { echo "FAIL: 0027 dropped the inherited FOR ALL feedback policy without naming it"; exit 1; }
 echo "ok - 0027 names the inherited FOR ALL feedback policy it drops"
 hosted_role "every migration, then 0027"
+# 0028 (usage by weekday and hour) on top of 0027; then 0027 again (it is re-runnable and must keep 0028's grant
+# and trigger), 0028 again (re-runnable) and its tests; its rollback, the objects gone, and 0028 once more.
+run_quiet_notices "0028 (usage hours)" "$repo/supabase/migrations/0028_usage_hours.sql"
+run_quiet_notices "0028 tests" "$here/0028_usage_test.sql"
+hosted_role "0027, then 0028"
+run_quiet_notices "0027 over 0028" "$repo/supabase/migrations/0027_security_hardening.sql"
+if grep -q 'admin_usage_heatmap' "$work/out"; then cat "$work/out"; echo "FAIL: 0027 re-run over 0028 reported the heatmap for review"; exit 1; fi
+run_quiet_notices "0028 tests (after 0027 re-ran)" "$here/0028_usage_test.sql"
+run_quiet_notices "0028 (second run)" "$repo/supabase/migrations/0028_usage_hours.sql"
+run_quiet_notices "0028 rollback" "$repo/supabase/rollback/0028_usage_hours_rollback.sql"
+[ "$(q1 "select to_regclass('kova_private.app_client_hours') is null and to_regprocedure('public.admin_usage_heatmap(integer,text)') is null
+          and not exists (select 1 from pg_trigger where tgname = 'kova_log_client_hour') and not exists (select 1 from cron.job where jobname = 'tower-usage-hours-prune')")" = t ] \
+    || { echo "FAIL: the 0028 rollback left something behind"; exit 1; }
+echo "ok - the 0028 rollback removes the table, trigger, functions and prune job"
+run_quiet_notices "0028 (after its rollback)" "$repo/supabase/migrations/0028_usage_hours.sql"
+run_quiet_notices "0028 tests (after its rollback and a re-apply)" "$here/0028_usage_test.sql"
 run_quiet_notices "sync contract: older schema, then 0027" "$here/0027_sync_contract_test.sql"
 run_quiet_notices "0027 (second run)" "$repo/supabase/migrations/0027_security_hardening.sql"
 if grep -q 'Dropped FOR ALL policy' "$work/out"; then echo "FAIL: a re-run warned about a FOR ALL policy again"; exit 1; fi

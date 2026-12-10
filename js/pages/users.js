@@ -3,6 +3,7 @@
 'use strict';
 import { html, raw, qs, qsa, fmtDate, fmtNum, rel, href, badge, table, initials, mapsLink, kindLabel, statusTone, copy, upgradeCard, empty, downloadCSV, safeImageURL } from '../util.js';
 import { platformUsersCard } from '../platform-users.js';
+import { usageHeatmapCard, heatmapUpgradeCard, WINDOWS } from '../usage-heatmap.js';
 import * as api from '../api.js';
 import { annotations, auditList } from '../records.js';
 
@@ -13,8 +14,24 @@ const userLabel = u => u.display_name ? html`<strong>${u.display_name}</strong><
 
 export default async function users(ctx) {
   api.platformUsers().then(d => { const host = ctx.alive() && qs('[data-platform-users]', ctx.el); if (host) host.innerHTML = platformUsersCard(d).s + '<div style="height:18px"></div>'; }).catch(e => { if (!e.needsUpgrade) console.warn(e); });
+  const heat = { days: 28, platform: '' };
+  const loadHeat = () => api.usageHeatmap(heat.days, heat.platform).then(rows => {
+    const host = ctx.alive() && qs('[data-usage-heatmap]', ctx.el);
+    if (!host) return;
+    host.innerHTML = usageHeatmapCard(rows, heat).s + '<div style="height:18px"></div>';
+    qsa('[data-heat-filter] select', host).forEach(s => s.onchange = () => {
+      if (s.name === 'days') heat.days = WINDOWS.some(([d]) => d === +s.value) ? +s.value : 28;
+      else heat.platform = ['ios', 'android', 'web'].includes(s.value) ? s.value : '';
+      loadHeat();
+    });
+  }).catch(e => {
+    const host = ctx.alive() && qs('[data-usage-heatmap]', ctx.el);
+    if (host && e.needsUpgrade) host.innerHTML = heatmapUpgradeCard().s + '<div style="height:18px"></div>';
+    else if (!e.needsUpgrade) console.warn(e);
+  });
+  loadHeat();
   const q = { search: ctx.query.q || '', sort: ctx.query.sort || 'desc', filter: ctx.query.filter || '' };
-  ctx.el.innerHTML = html`<div data-platform-users></div><section class="card">
+  ctx.el.innerHTML = html`<div data-platform-users></div><div data-usage-heatmap></div><section class="card">
     <form class="toolbar" data-filter>
       <label>Search<input name="q" type="search" value="${q.search}" placeholder="Email or name contains…"></label>
       <label class="narrow">Show<select name="filter">${FILTERS.map(([v, l]) => html`<option value="${v}" ${raw(v === q.filter ? 'selected' : '')}>${l}</option>`)}</select></label>
