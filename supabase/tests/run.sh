@@ -19,6 +19,8 @@
 #     again), then the rollback, its checks, and 0027 re-applied;
 #   - tower_then_ios: a clean pre-0027 Tower database, then 0027, then the iOS schema (the documented
 #     deployment order: iOS only after 0027), then the whole suite.
+# On the main database: 0028 (Phase 1 fixture, then the current file), its tests, 0027 re-run over it, its
+# rollback and a re-apply; then 0029 over stand-ins of the two leftovers it drops (also applied in tower_then_ios).
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 repo="$(cd "$here/../.." && pwd)"
@@ -154,6 +156,10 @@ PGDATABASE=tower_then_ios run "full iOS schema (after 0027)" "$ios_schema"
 PGDATABASE=tower_then_ios hosted_role "clean, 0027, then the full iOS schema"
 PGDATABASE=tower_then_ios REQUIRE_IOS=1 suite "clean, 0027, then the full iOS schema"
 PGDATABASE=tower_then_ios rollback_check "clean, 0027, then the full iOS schema"
+# 0029 with the full iOS schema present: a no-op there (neither leftover exists), and Tower's clear function stays.
+PGDATABASE=tower_then_ios run_quiet_notices "0029 (clean, 0027, then the full iOS schema)" "$repo/supabase/migrations/0029_drop_leftovers.sql"
+[ "$(PGDATABASE=tower_then_ios q1 "select to_regprocedure('public.admin_clear_error_group(text,text,bigint[])') is not null")" = t ] \
+    || { echo "FAIL: 0029 removed Tower's clear function next to the iOS schema"; exit 1; }
 # What the runbook says: after the rollback (0008's traffic view again, no security barrier) the iOS schema's own
 # checks refuse it, and the whole file rolls back. Re-apply 0027 first.
 prep "$ios_schema"
@@ -206,6 +212,8 @@ run_quiet_notices "0029 (second run)" "$repo/supabase/migrations/0029_drop_lefto
 [ "$(q1 "select to_regprocedure('public.admin_clear_error_group(text,text,timestamptz)') is null and to_regprocedure('public.tmp_import_tree_peaks(text,jsonb)') is null
           and to_regprocedure('public.admin_clear_error_group(text,text,bigint[])') is not null")" = t ] \
     || { echo "FAIL: 0029 left a leftover or removed Tower's clear function"; exit 1; }
+[ "$(q1 "select count(*) from kova_private.unreviewed_routines() where routine ~ '^public\.(admin_clear_error_group|tmp_import_tree_peaks)\('")" = 0 ] \
+    || { echo "FAIL: a 0029 leftover is still waiting for review"; exit 1; }
 echo "ok - 0029 drops both leftovers and keeps Tower's clear function"
 run_quiet_notices "sync contract: older schema, then 0027" "$here/0027_sync_contract_test.sql"
 run_quiet_notices "0027 (second run)" "$repo/supabase/migrations/0027_security_hardening.sql"

@@ -12,6 +12,9 @@
 --     2026-11-14). A later import creates it again from that script's instructions.
 --
 -- No cascade: if anything did depend on one of them, the drop fails and the transaction changes nothing.
+-- `drop function if exists` matches exact argument types, so a copy with a different signature would be left
+-- alone silently. After applying, re-run supabase/staging/checks.sql: its "waiting for review" row must no
+-- longer list either function.
 -- No rollback file: re-creating dead code is not a fix. The definitions stay in 0022 and in tree_peaks.py.
 begin;
 

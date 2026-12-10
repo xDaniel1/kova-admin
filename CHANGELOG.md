@@ -2,10 +2,10 @@
 
 Tower uses the shared Kova version (semantic version plus a build number that only goes up). Releases are tagged `tower-v<version>`. Database migrations in `supabase/migrations/` are numbered separately.
 
-## Unreleased · leftover functions removed (0029)
+## Unreleased · leftover functions removed (0029, not applied)
 
 - Migration 0029 drops two functions production still had after 0027, which reported both as waiting for review: `admin_clear_error_group(text, text, timestamptz)`, 0022's clear-by-time version that 0023 replaced (Tower calls the `bigint[]` version, which stays), and `tmp_import_tree_peaks(text, jsonb)`, the token-guarded loader kova-maps' `tree_peaks.py` creates by hand for a tree import and says to drop afterwards. Nothing called or depended on either (checked in production: pg_depend, cron jobs, policies, views, triggers, and every repo and branch). No cascade, so a dependency would stop the migration; no rollback file. `run.sh` creates stand-ins, applies 0029 twice and checks both are reported for review first, then gone, and that the `bigint[]` version stays.
-- `docs/security-migration.md`: 0027 and 0028 are recorded as applied in production (2026-12-10).
+- `docs/security-migration.md`: 0027 and 0028 are recorded as applied in production (2026-12-10); rollout step 11 is 0029, then `checks.sql`, which is also how a drop that missed (a different signature) gets noticed. `run.sh` also applies 0029 to the database that has 0027 and then the full iOS schema.
 
 ## Unreleased · usage by weekday and hour (0028, applied 2026-12-10)
 
