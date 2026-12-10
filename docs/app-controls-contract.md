@@ -96,13 +96,13 @@ Row-level security already returns only live messages: those sent to everyone, p
 
 ## 3. Version report: `POST /rpc/report_client`
 
-Tells Tower which version is installed. Call once per launch, after the first config fetch, fire-and-forget.
+Tells Tower which version is installed. Builds without 0028 support call it once per launch, after the first config fetch, fire-and-forget; builds that use the hourly check-in (3b) call it only as 3b's fallback.
 
 ```json
 { "install_id": "<uuid>", "platform": "ios" | "android" | "web", "app_version": "1.0.0", "build": "4", "os_version": "iOS 27.1" }
 ```
 
-- `install_id`: a random UUID generated on first launch and kept on the device (web: `localStorage`). It is not tied to the user.
+- `install_id`: a random UUID generated on first launch and kept on the device (web: `localStorage`). It is not derived from the device or the user, but when the user is signed in the server stores the account id next to it.
 - `build` and `os_version` are optional. Strings are cut to 32, 32 and 64 characters.
 - The server attaches the signed-in user if there is one. Any other `platform` value is rejected.
 
@@ -117,6 +117,21 @@ Two optional fields (migration 0016; omitting them keeps the old behaviour, so b
 - `channel`: what kind of build this is. **Only `production` and `beta` count** as installs in Tower. Send `test` from every CI, end-to-end or cross-browser run, and `dev` from local builds. Missing means `production`. Web: set it at build time (e.g. `VITE_CHANNEL=test` for pull-request and cross-browser workflows, `production` only for the deploy-on-main build).
 - `config_keys`: the keys and feature switches **this build honours** (lowercase, `features.<key>` for switches, at most 64). Tower shows "last seen reading this" on each control from it, so an admin knows a switch actually reaches users before flipping it. Send the same list every launch.
 - Build numbers must be unique per platform. On web, take `build` from the deploy workflow's run number only; other workflows must send `channel: "test"`. Tower also lets an editor mark a specific platform/version/build as a test build (System → Install sources).
+
+## 3b. Hourly check-in: `POST /rpc/report_client_hour` (migration 0028)
+
+Replaces the once-per-launch `report_client` call, so Tower's usage chart counts the hours an app is used.
+
+```json
+{ …the report_client body above…, "utc_offset_minutes": -300 }
+```
+
+- `utc_offset_minutes`: the device's current offset from UTC in minutes **east** (New York in winter is `-300`, India `330`, Nepal `345`). It must be from -720 to 840; anything else (or null) is stored as unknown and that hour shows in Eastern time. Never send the time zone name or a location.
+- **When:** at launch and every time the app comes back to the foreground (web: the tab becomes visible), **at most once per UTC hour per install**. Not tied to the config fetch's throttle.
+- **Remember the UTC hour only after a 2xx.** A failure is retried on the next foreground; never retry in a loop. Concurrent triggers (launch and foreground together) send one request.
+- **Fallback:** a `404` whose JSON `code` is `PGRST202` means the function does not exist yet (0028 not applied): send the same body without `utc_offset_minutes` to `report_client`, and keep using `report_client` until the process ends. Any other error is fire-and-forget.
+- **Opt-out:** where the app has a "Share install count" switch (iOS, Android), it gates every check-in. While it is off, send nothing and do not create an install id (nor send one anywhere else).
+- The server runs `report_client` first (same checks, rate limit and account binding) and stores the offset only when that recorded the check-in, on the current UTC hour's row.
 
 ## Fail-safe behaviour (required)
 

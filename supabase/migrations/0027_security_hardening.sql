@@ -2219,6 +2219,8 @@ as $$ values
     -- Apps, signed in or not. is_admin is the traffic_reports view's helper and answers only about the caller.
     ('public.report_client(uuid,text,text,text,text,text,text[])', 'anon, authenticated'),
     ('public.report_coverage(uuid,text,text,jsonb)', 'anon, authenticated'),
+    -- 0028's hourly check-in (skipped until 0028 creates it; 0028 grants it then).
+    ('public.report_client_hour(uuid,text,text,text,text,text,text[],integer)', 'anon, authenticated'),
     ('public.speed_limits_in_box(double precision,double precision,double precision,double precision,integer)', 'anon, authenticated'),
     ('public.cameras_in_box(double precision,double precision,double precision,double precision)', 'anon, authenticated'),
     ('public.disabled_regions(text)', 'anon, authenticated'),

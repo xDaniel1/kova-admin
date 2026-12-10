@@ -172,16 +172,22 @@ echo "ok - 0027 names the inherited FOR ALL feedback policy it drops"
 hosted_role "every migration, then 0027"
 # 0028 (usage by weekday and hour) on top of 0027; then 0027 again (it is re-runnable and must keep 0028's grant
 # and trigger), 0028 again (re-runnable) and its tests; its rollback, the objects gone, and 0028 once more.
+# Phase 1's 0028 first (fixtures/0028_phase1.sql, as kova-admin#5 first wrote it), then the current file over it:
+# re-running 0028 must add Phase 2 (the offset column and report_client_hour) to a database that has only Phase 1.
+run_quiet_notices "0028, Phase 1 only (fixture)" "$here/fixtures/0028_phase1.sql"
+[ "$(q1 "select to_regprocedure('public.report_client_hour(uuid,text,text,text,text,text,text[],integer)') is null")" = t ] \
+    || { echo "FAIL: the Phase 1 fixture already has report_client_hour"; exit 1; }
 run_quiet_notices "0028 (usage hours)" "$repo/supabase/migrations/0028_usage_hours.sql"
 run_quiet_notices "0028 tests" "$here/0028_usage_test.sql"
 hosted_role "0027, then 0028"
 run_quiet_notices "0027 over 0028" "$repo/supabase/migrations/0027_security_hardening.sql"
-if grep -q 'admin_usage_heatmap' "$work/out"; then cat "$work/out"; echo "FAIL: 0027 re-run over 0028 reported the heatmap for review"; exit 1; fi
+if grep -qE 'admin_usage_heatmap|report_client_hour' "$work/out"; then cat "$work/out"; echo "FAIL: 0027 re-run over 0028 reported a 0028 routine for review"; exit 1; fi
 run_quiet_notices "0028 tests (after 0027 re-ran)" "$here/0028_usage_test.sql"
 run_quiet_notices "0028 (second run)" "$repo/supabase/migrations/0028_usage_hours.sql"
 run_quiet_notices "0028 rollback" "$repo/supabase/rollback/0028_usage_hours_rollback.sql"
 [ "$(q1 "select to_regclass('kova_private.app_client_hours') is null and to_regprocedure('public.admin_usage_heatmap(integer,text)') is null
-          and to_regprocedure('kova_private.usage_bucket(timestamptz)') is null and to_regprocedure('kova_private.prune_client_hours()') is null
+          and to_regprocedure('kova_private.usage_bucket(timestamptz)') is null and to_regprocedure('kova_private.usage_bucket(timestamptz,integer)') is null
+          and to_regprocedure('public.report_client_hour(uuid,text,text,text,text,text,text[],integer)') is null and to_regprocedure('kova_private.prune_client_hours()') is null
           and to_regprocedure('kova_private.log_client_hour()') is null
           and not exists (select 1 from pg_trigger where tgname = 'kova_log_client_hour') and not exists (select 1 from cron.job where jobname = 'tower-usage-hours-prune')")" = t ] \
     || { echo "FAIL: the 0028 rollback left something behind"; exit 1; }

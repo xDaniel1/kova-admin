@@ -1,6 +1,7 @@
 // "When people use the apps" card on Users: distinct installs that checked in during each weekday and hour,
-// in Eastern time, from admin_usage_heatmap (migration 0028). The apps check in at launch, so an app left open
-// counts in the hour it was opened.
+// in each phone's local time where the app sent its UTC offset (Phase 2 check-ins) and Eastern time otherwise,
+// from admin_usage_heatmap (migration 0028). The apps check in at launch and each time they come to the
+// foreground, at most once an hour.
 'use strict';
 import { html, fmtNum, table } from './util.js';
 
@@ -10,7 +11,7 @@ const ROW_OF_DOW = [6, 0, 1, 2, 3, 4, 5];
 export const WINDOWS = [[7, 'Last 7 days'], [28, 'Last 4 weeks'], [90, 'Last 90 days']];
 export const PLATFORM_FILTERS = [['', 'All apps'], ['ios', 'iOS'], ['android', 'Android'], ['web', 'Web']];
 export const hourLabel = h => `${h % 12 || 12} ${h < 12 ? 'AM' : 'PM'}`;
-const span = h => `${hourLabel(h)}–${hourLabel((h + 1) % 24)} ET`;
+const span = h => `${hourLabel(h)}–${hourLabel((h + 1) % 24)}`;
 
 /** A 7 x 24 grid (Monday first) of install counts, its largest value and the busiest cell. Bad rows are skipped. */
 export function heatGrid(rows) {
@@ -32,13 +33,13 @@ export const level = (n, max) => (n > 0 && max > 0 ? Math.min(5, Math.max(1, Mat
  *  live outside the body, so redrawing the chart never replaces the select a keyboard user is on. */
 export function usageHeatmapCard({ days = 28, platform = '' } = {}) {
   const select = (name, options, value) => html`<select name="${name}">${options.map(([v, l]) => html`<option value="${v}" ${String(v) === String(value) ? html`selected` : ''}>${l}</option>`)}</select>`;
-  return html`<section class="card heat"><div class="card-head"><h2>When people use the apps</h2><span class="muted small">Eastern time</span></div>
+  return html`<section class="card heat"><div class="card-head"><h2>When people use the apps</h2><span class="muted small" title="Older check-ins without a UTC offset are shown in Eastern time">Local time</span></div>
     <form class="toolbar" data-heat-filter>
       <label class="narrow">Window${select('days', WINDOWS, days)}</label>
       <label class="narrow">App${select('platform', PLATFORM_FILTERS, platform)}</label>
     </form>
     <div data-heat-body aria-live="polite" aria-busy="true"><p class="loading">Loading…</p></div>
-    <p class="muted small" style="margin:10px 0 0">Distinct installs (a phone or a browser) that checked in during each hour. The apps check in at launch, so an app left open counts in the hour it was opened. Local and test builds are left out; hours are kept 90 days.</p></section>`;
+    <p class="muted small" style="margin:10px 0 0">Distinct installs (a phone or a browser) that checked in during each hour. The apps check in when they open and whenever they come back on screen, at most once an hour, so an app left open counts in the hour it was last opened. Hours are each device's local time (in half-hour zones such as India, the hour the check-in's UTC hour starts in); check-ins without an offset (older app versions) are in Eastern time. Local and test builds are left out; hours are kept 90 days.</p></section>`;
 }
 
 /** The chart for one answer of admin_usage_heatmap. */
@@ -51,7 +52,7 @@ export function usageHeatmapBody(rows) {
   const hourLabels = [0, 3, 6, 9, 12, 15, 18, 21].map(hr => html`<text class="axis" x="${left + hr * (cw + gap)}" y="11">${hourLabel(hr)}</text>`);
   const listed = cells.flatMap((row, i) => row.map((n, hr) => [DAYS[i], span(hr), n])).filter(r => r[2] > 0).map(r => [r[0], r[1], fmtNum(r[2])]);
   return html`<p class="muted small" style="margin:4px 0 8px">Busiest: ${peak.day} ${span(peak.hour)}, ${fmtNum(peak.n)} ${peak.n === 1 ? 'install' : 'installs'}</p>
-    <svg viewBox="0 0 ${w} ${h}" role="img" aria-label="Installs active by weekday and hour, Eastern time. Busiest ${peak.day} ${span(peak.hour)}, ${peak.n}.">${hourLabels}${dayLabels}${rects}</svg>
+    <svg viewBox="0 0 ${w} ${h}" role="img" aria-label="Installs active by weekday and hour, local time (Eastern where unknown). Busiest ${peak.day} ${span(peak.hour)}, ${peak.n}.">${hourLabels}${dayLabels}${rects}</svg>
     <div class="heat-legend muted small" aria-hidden="true">Fewer ${[1, 2, 3, 4, 5].map(l => html`<span class="heat-swatch heat-${l}"></span>`)} More · darkest = ${fmtNum(max)}</div>
     <details><summary>Show as table</summary>${table(['Day', 'Hour', 'Installs'], listed)}</details>`;
 }

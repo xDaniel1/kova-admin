@@ -10,5 +10,7 @@ drop trigger if exists kova_log_client_hour on public.app_clients;
 drop function if exists kova_private.log_client_hour();
 drop function if exists public.admin_usage_heatmap(integer, text);
 drop function if exists kova_private.prune_client_hours();
+drop function if exists public.report_client_hour(uuid, text, text, text, text, text, text[], integer);
+drop function if exists kova_private.usage_bucket(timestamptz, integer);
 drop function if exists kova_private.usage_bucket(timestamptz);
 drop table if exists kova_private.app_client_hours;
