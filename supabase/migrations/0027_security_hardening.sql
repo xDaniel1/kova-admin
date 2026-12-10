@@ -2258,6 +2258,8 @@ as $$ values
     ('public.admin_mfa_factors()', 'authenticated'),
     ('public.admin_moderation(integer,integer)', 'authenticated'),
     ('public.admin_platform_users()', 'authenticated'),
+    -- 0028's usage heatmap (skipped until 0028 creates it; 0028 grants it then).
+    ('public.admin_usage_heatmap(integer,text)', 'authenticated'),
     ('public.admin_purge_reports(integer)', 'authenticated'),
     ('public.admin_reject_mfa_factor(uuid)', 'authenticated'),
     ('public.admin_request_ip_source()', 'authenticated'),

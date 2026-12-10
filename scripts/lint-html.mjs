@@ -14,7 +14,7 @@ import { join, relative, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-const SAFE_CALLS = new Set(['table', 'empty', 'badge', 'upgradeCard', 'icon', 'eventList', 'versionsCard', 'platformUsersCard',
+const SAFE_CALLS = new Set(['table', 'empty', 'badge', 'upgradeCard', 'icon', 'eventList', 'versionsCard', 'platformUsersCard', 'usageHeatmapCard', 'usageHeatmapBody', 'heatmapUpgradeCard',
   'coverageView', 'barChart', 'mapsLink', 'extLink', 'actionIcon', 'tagChips', 'fmtNum', 'fmtBytes', 'html']);
 
 // ---- A small JavaScript tokenizer: enough to find calls and expression boundaries ----------------------

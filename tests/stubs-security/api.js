@@ -41,6 +41,10 @@ export const feeds = rec('feeds', [{ url: 'https://feeds.example/"><img src=x on
 export const venues = rec('venues', [{ short_name: '"><img src=x onerror="window.__xss=1">', name: EVIL, kind: 'airport', latitude: 1, longitude: 2, radius_m: 100, sources: [EVIL], enabled: true, updated_at: new Date().toISOString() }]);
 export const reports = rec('reports', [{ id: R, user_id: U, kind: EVIL, latitude: 1, longitude: 2, created_at: new Date().toISOString() }]);
 export const users = rec('users', [{ user_id: U, email: 'a•••@example.com', display_name: EVIL, created_at: new Date().toISOString(), last_sign_in_at: null, provider: 'email', reports_count: 1, feedback_count: 1, has_sync: true, favorites_count: 1, recents_count: 0, banned_until: null, is_admin: false }]);
+// heatHook.fn, when set by a test, answers instead (to control when each request resolves).
+export const heatHook = { fn: null };
+const heatDefault = rec('usageHeatmap', [{ dow: 1, hour: 22, installs: 2 }, { dow: 0, hour: 9, installs: EVIL }, { dow: EVIL, hour: 3, installs: 1 }]);
+export const usageHeatmap = (...args) => (heatHook.fn ? heatHook.fn(...args) : heatDefault(...args));
 export const platformUsers = rec('platformUsers', { platforms: { ios: { dau: 1, daily: [] } }, accounts_30d: 1 });
 export const userDetail = rec('userDetail', { user_id: U, email: 'a•••@example.com', phone: null, pii: false, display_name: EVIL, avatar_url: 'javascript:alert(1)', created_at: new Date().toISOString(), identities: [], reports_count: 1, feedback_count: 1, is_admin: false, sync: null });
 export const userDevices = rec('userDevices', []), userSync = rec('userSync', null), userReports = rec('userReports', []), userFeedback = rec('userFeedback', []);

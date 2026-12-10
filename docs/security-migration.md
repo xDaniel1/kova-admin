@@ -42,6 +42,13 @@ to undo it.
    re-applied either: re-apply 0027 first, then the iOS schema. `run.sh` tests exactly this order (a clean
    pre-0027 database, then 0027, then the full iOS schema, then the whole suite and the rollback) and checks
    that the iOS schema is refused after the rollback.
+10. **0028 (usage heatmap) after 0027**, once 0027 is verified. It stores the hour, the platform and the
+    install id, nothing else. That install id is the one `app_clients` keeps next to a signed-in install's
+    account id, so the hours are linkable to an account through it (admins only, for 90 days). It records only
+    the check-ins that `report_client` already admits. It logs through a trigger on `app_clients` rather than
+    redefining 0027's `report_client`, so re-running 0027 keeps it working; 0027's reviewed grants list
+    `admin_usage_heatmap`, so a re-run keeps its grant too. Update the privacy policy (kova-privacy) when it
+    goes live. Until 0028 is applied, Users shows a note instead of the chart.
 
 Release the iOS build with text-only fallback before applying 0027. Older iOS builds can drop the whole
 feedback report after eight retries when Storage refuses the screenshot. Updated iOS also sends proof
@@ -60,6 +67,7 @@ feature branches wrote a migration numbered 0026, and production has run both:
 | `0026_cameras_google_b83.sql` | yes | `camera_sources` switches, `camera_sources_register`, `cameras_in_box` filter, `admin_cameras`, `google` spend guard, iOS build 83 |
 | `0026b_ios_b79_tiles.sql` (was `0026_ios_b79_tiles.sql`) | yes | `admin_tile_data`, iOS 79 / web 1.0.9 / Android 3 registry |
 | `0027_security_hardening.sql` | **no** | this page |
+| `0028_usage_hours.sql` | **no** | Tower's "When people use the apps" heatmap: `kova_private.app_client_hours` (UTC hour, platform, install id; 90 days, pruned daily by pg_cron job `tower-usage-hours-prune`), a check-in trigger on `app_clients`, admin-only `admin_usage_heatmap(days, platform)`. Rollback: `supabase/rollback/0028_usage_hours_rollback.sql` |
 
 The order is 0026, then 0026b, then 0027 (file names in C-locale order). The two 0026 files define no
 function in common, and their registry updates only ever raise a build, so production's result is the same
