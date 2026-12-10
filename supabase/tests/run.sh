@@ -286,7 +286,9 @@ echo "== staging checks parse (results only meaningful on staging)"
 psql -X -q -v ON_ERROR_STOP=1 -f "$repo/supabase/staging/checks.sql" >/dev/null
 bash -n "$repo/supabase/staging/smoke.sh"
 # macOS's bash 3.2 parses a $( ) only when it runs it, so `bash -n` misses a case pattern's `)` closing one early.
-if grep -nE '\$\((.*[^A-Za-z_])?case[[:space:]].*[[:space:]]in([[:space:]]|$)' "$repo/supabase/staging/smoke.sh"; then
+# Also the layout where a line ends in `$(` and the next line starts with `case`.
+if grep -nE '\$\((.*[^A-Za-z_])?case[[:space:]].*[[:space:]]in([[:space:]]|$)' "$repo/supabase/staging/smoke.sh" \
+   || awk '/\$\([[:space:]]*$/ { open = NR; next } open && NR == open + 1 && /^[[:space:]]*case[[:space:]]/ { print FILENAME ":" NR ": " $0; bad = 1 } { open = 0 } END { exit !bad }' "$repo/supabase/staging/smoke.sh"; then
     echo "FAIL: smoke.sh has a case inside \$( ), which macOS's bash 3.2 cannot parse"; exit 1
 fi
 echo "ok - smoke.sh parses, with no case inside \$( ) (macOS bash 3.2)"
