@@ -20,6 +20,10 @@
 -- places an hour in the phone's own local time where the offset is known, and in Eastern time (America/New_York)
 -- for check-ins without one (older app versions, or report_client called directly). Apps fall back to
 -- report_client where this function is missing, so they work before 0028 is applied.
+-- Rows keep only the UTC hour, so in zones with a half- or quarter-hour offset (India +5:30, Nepal +5:45,
+-- Newfoundland -3:30) a check-in lands in the local hour that the UTC hour starts in: up to 45 minutes early.
+-- The offset is written by whoever reports the install in that hour, with report_client's own trust: a
+-- signed-out caller who knows an install id can already move its last_seen, and the last offset in the hour wins.
 
 do $$ begin
     if to_regprocedure('kova_private.api_grants()') is null then

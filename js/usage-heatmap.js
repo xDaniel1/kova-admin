@@ -39,7 +39,7 @@ export function usageHeatmapCard({ days = 28, platform = '' } = {}) {
       <label class="narrow">App${select('platform', PLATFORM_FILTERS, platform)}</label>
     </form>
     <div data-heat-body aria-live="polite" aria-busy="true"><p class="loading">Loading…</p></div>
-    <p class="muted small" style="margin:10px 0 0">Distinct installs (a phone or a browser) that checked in during each hour. The apps check in at launch, so an app left open counts in the hour it was opened. Local and test builds are left out; hours are kept 90 days.</p></section>`;
+    <p class="muted small" style="margin:10px 0 0">Distinct installs (a phone or a browser) that checked in during each hour. The apps check in when they open and whenever they come back on screen, at most once an hour, so an app left open counts in the hour it was last opened. Hours are each device's local time (in half-hour zones such as India, the hour the check-in's UTC hour starts in); check-ins without an offset (older app versions) are in Eastern time. Local and test builds are left out; hours are kept 90 days.</p></section>`;
 }
 
 /** The chart for one answer of admin_usage_heatmap. */

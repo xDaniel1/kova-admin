@@ -209,6 +209,29 @@ select test.ok((select count(*) = 1 and bool_and(utc_offset_minutes = -300 and h
                'report_client_hour records the hour with the phone''s offset');
 select test.ok(exists (select 1 from public.app_clients where install_id = '28282828-0000-0000-0000-0000000000f1' and app_version = '1.0.0' and build = '90'),
                'and does everything report_client does (the install is recorded)');
+-- Only the current hour's row: an earlier hour keeps the offset it was recorded with.
+insert into kova_private.app_client_hours (hour, platform, install_id, utc_offset_minutes)
+values (date_trunc('hour', now(), 'UTC') - interval '1 hour', 'ios', '28282828-0000-0000-0000-0000000000f1', 60);
+select test.as_('anon');
+select public.report_client_hour('28282828-0000-0000-0000-0000000000f1', 'ios', '1.0.0', '90', '26.1', 'production', null, -240);
+select test.as_('postgres');
+select test.ok((select utc_offset_minutes from kova_private.app_client_hours where install_id = '28282828-0000-0000-0000-0000000000f1'
+                   and hour = date_trunc('hour', now(), 'UTC') - interval '1 hour') = 60
+               and (select utc_offset_minutes from kova_private.app_client_hours where install_id = '28282828-0000-0000-0000-0000000000f1'
+                   and hour = date_trunc('hour', now(), 'UTC')) = -240,
+               'a check-in sets the offset on the current hour''s row only (the last offset in the hour wins)');
+-- The accepted range is -12:00 to +14:00, both ends included.
+select test.as_('anon');
+select public.report_client_hour('28282828-0000-0000-0000-0000000000a1', 'ios', '1.0.0', '90', null, 'production', null, -720);
+select public.report_client_hour('28282828-0000-0000-0000-0000000000a2', 'ios', '1.0.0', '90', null, 'production', null, 840);
+select public.report_client_hour('28282828-0000-0000-0000-0000000000a3', 'ios', '1.0.0', '90', null, 'production', null, -721);
+select public.report_client_hour('28282828-0000-0000-0000-0000000000a4', 'ios', '1.0.0', '90', null, 'production', null, 841);
+select test.as_('postgres');
+select test.ok((select array_agg(coalesce(utc_offset_minutes::text, 'null') order by install_id) from kova_private.app_client_hours
+                 where install_id in ('28282828-0000-0000-0000-0000000000a1', '28282828-0000-0000-0000-0000000000a2',
+                                      '28282828-0000-0000-0000-0000000000a3', '28282828-0000-0000-0000-0000000000a4'))
+               = array['-720', '840', 'null', 'null'],
+               'offsets -720 and 840 are kept; -721 and 841 are recorded as unknown');
 select test.as_('anon');
 select public.report_client_hour('28282828-0000-0000-0000-0000000000f2', 'web', '1.0.9', '40', null, 'production', null, 900);
 select public.report_client_hour('28282828-0000-0000-0000-0000000000f3', 'android', '1.0.0', '12', null, 'production', null, null);
@@ -229,6 +252,15 @@ select test.as_('postgres');
 select test.ok((select bool_and(utc_offset_minutes = 60) and count(*) >= 1 from kova_private.app_client_hours where install_id = '28282828-0000-0000-0000-0000000000f5')
                and (select last_seen < now() from public.app_clients where install_id = '28282828-0000-0000-0000-0000000000f5'),
                'a check-in naming another account''s install changes neither the install nor its hour''s offset');
+-- A signed-out call on a signed-in install is admitted by report_client (it moves last_seen), so it may set
+-- that hour's offset too: the same trust, pinned here so a change to it is deliberate.
+select test.as_('anon');
+select public.report_client_hour('28282828-0000-0000-0000-0000000000f5', 'ios', '1.0.0', '90', null, 'production', null, 120);
+select test.as_('postgres');
+select test.ok((select utc_offset_minutes from kova_private.app_client_hours where install_id = '28282828-0000-0000-0000-0000000000f5'
+                   and hour = date_trunc('hour', now(), 'UTC')) = 120
+               and (select user_id from public.app_clients where install_id = '28282828-0000-0000-0000-0000000000f5') = '00000000-0000-0000-0000-000000002801',
+               'a signed-out check-in on a signed-in install sets the hour''s offset, as report_client admits it (the account stays bound)');
 -- The heatmap places each hour in the phone's local time where it is known.
 delete from kova_private.app_client_hours;
 insert into kova_private.app_client_hours (hour, platform, install_id, utc_offset_minutes) values

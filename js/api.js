@@ -194,7 +194,7 @@ export async function bulkDeleteFeedback(rows) {
 // ---- Platform versions (v6) -----------------------------------------------------------------
 export const versions = () => rpc('admin_versions');
 export const platformUsers = () => rpc('admin_platform_users');
-/** Distinct installs per weekday (0 = Sunday) and hour, Eastern time: [{ dow, hour, installs }] (migration 0028). */
+/** Distinct installs per weekday (0 = Sunday) and hour, in each device's local time (Eastern where unknown): [{ dow, hour, installs }] (migration 0028). */
 export const usageHeatmap = (days = 28, platform = null) => rpc('admin_usage_heatmap', { days, platform: platform || null });
 export const mapData = () => rpc('admin_map_data');
 export const clientErrors = (days = 7, app = null, q = null) => rpc('admin_client_errors', { days, app, q });
