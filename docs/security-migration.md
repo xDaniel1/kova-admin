@@ -52,7 +52,10 @@ to undo it.
     Phase 2 adds the phone's UTC offset (minutes, no time zone name or location) to each hour row and
     `report_client_hour`, which the apps call at launch and on each foreground, at most once an hour; apps fall
     back to `report_client` until 0028 is applied. Re-running 0028 over a Phase 1 database upgrades it.
-    To undo both, roll back 0028 before 0027.
+    To undo both, roll back 0028 before 0027. On a database where an earlier 0027 was applied (production, if
+    0027 went in before kova-admin#5 and #6 merged), re-run the current 0027 after 0028: its reviewed grant list
+    names `admin_usage_heatmap` and `report_client_hour`, and `supabase/staging/checks.sql` reports them as
+    waiting for review until it does.
 
 Release the iOS build with text-only fallback before applying 0027. Older iOS builds can drop the whole
 feedback report after eight retries when Storage refuses the screenshot. Updated iOS also sends proof

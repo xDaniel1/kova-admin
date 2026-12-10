@@ -220,6 +220,17 @@ select test.ok((select utc_offset_minutes from kova_private.app_client_hours whe
                and (select utc_offset_minutes from kova_private.app_client_hours where install_id = '28282828-0000-0000-0000-0000000000f1'
                    and hour = date_trunc('hour', now(), 'UTC')) = -240,
                'a check-in sets the offset on the current hour''s row only (the last offset in the hour wins)');
+-- And only on its own platform's row (a hand-made row for the same install id on another platform keeps null).
+insert into kova_private.app_client_hours (hour, platform, install_id) values (date_trunc('hour', now(), 'UTC'), 'web', '28282828-0000-0000-0000-0000000000f1');
+select test.as_('anon');
+select public.report_client_hour('28282828-0000-0000-0000-0000000000f1', 'ios', '1.0.0', '90', '26.1', 'production', null, -180);
+select test.as_('postgres');
+select test.ok((select utc_offset_minutes from kova_private.app_client_hours where install_id = '28282828-0000-0000-0000-0000000000f1'
+                   and hour = date_trunc('hour', now(), 'UTC') and platform = 'web') is null
+               and (select utc_offset_minutes from kova_private.app_client_hours where install_id = '28282828-0000-0000-0000-0000000000f1'
+                   and hour = date_trunc('hour', now(), 'UTC') and platform = 'ios') = -180,
+               'the offset goes on the reporting platform''s row only');
+delete from kova_private.app_client_hours where install_id = '28282828-0000-0000-0000-0000000000f1' and platform = 'web';
 -- The accepted range is -12:00 to +14:00, both ends included.
 select test.as_('anon');
 select public.report_client_hour('28282828-0000-0000-0000-0000000000a1', 'ios', '1.0.0', '90', null, 'production', null, -720);
