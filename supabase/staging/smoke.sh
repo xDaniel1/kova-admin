@@ -74,17 +74,28 @@ check "kova_policy helpers are not RPCs" "$(status -X POST "$rest/rpc/feedback_s
 check "kova_policy is not an API profile" "$(status -X POST "$rest/rpc/feedback_screenshot_slot_open" -H "apikey: $ANON_KEY" -H 'Content-Profile: kova_policy' -H 'Content-Type: application/json' -d '{"object_name":"x.jpg"}')" 406
 check "push_test_allowed is service-role only" "$(status -X POST "$rest/rpc/push_test_allowed" -H "apikey: $ANON_KEY" -H "Authorization: Bearer $USER_JWT" -H 'Content-Type: application/json' -d '{"who":null}')" 403
 
-# 4. request.headers provenance: the configured header yields a fingerprint, and forging both headers changes nothing.
+# 4. request.headers provenance: the configured header yields a fingerprint, and a forged header changes nothing.
+# Cloudflare itself refuses a request that already carries cf-connecting-ip (403, "error code: 1000") before it
+# reaches the project, so that forgery is sent on its own and counts as stopped either way: refused at the edge,
+# or answered with the same fingerprint. A forged x-real-ip does reach the project and must not change it.
 ip() { status -X POST "$rest/rpc/admin_request_ip_source" -H "apikey: $ANON_KEY" -H "Authorization: Bearer $OWNER_JWT" -H 'Content-Type: application/json' -d '{}' "$@"; }
 plain_code="$(ip)"; plain="$(body)"
-forged_code="$(ip -H 'cf-connecting-ip: 192.0.2.1' -H 'x-real-ip: 192.0.2.1')"; forged="$(body)"
+cf_code="$(ip -H 'cf-connecting-ip: 192.0.2.1')"; cf_forged="$(body)"
+xr_code="$(ip -H 'x-real-ip: 192.0.2.1')"; xr_forged="$(body)"
 echo "   ip source: $plain"
 header="$(echo "$plain" | sed -nE 's/.*using ([a-z-]+).*/\1/p')"
 fp() { echo "$1" | grep -oE "$header [0-9a-f]{8}" | head -1; }
-check "the IP probe answers" "$plain_code:$forged_code" "200:200"
-check "a trusted IP header is configured" "$(case "$header" in cf-connecting-ip|x-real-ip) echo yes ;; *) echo "${header:-none}" ;; esac)" yes
+# No `case` inside $( ): macOS's bash 3.2 reads the pattern's `)` as the end of the substitution.
+trusted="${header:-none}"
+case "$header" in cf-connecting-ip|x-real-ip) trusted=yes ;; esac
+if [ "$cf_code" = 403 ] && echo "$cf_forged" | grep -q 'error code: 1000'; then cf_result=stopped
+elif [ "$cf_code" = 200 ] && [ -n "$(fp "$plain")" ] && [ "$(fp "$cf_forged")" = "$(fp "$plain")" ]; then cf_result=stopped
+else cf_result="HTTP $cf_code: $(echo "$cf_forged" | tr -d '\n' | cut -c1-120)"; fi
+check "the IP probe answers (plain, and with a forged x-real-ip)" "$plain_code:$xr_code" "200:200"
+check "a trusted IP header is configured" "$trusted" yes
 check "the configured header ($header) yields a fingerprint" "$([ -n "$(fp "$plain")" ] && echo yes || echo no)" yes
-check "forged cf-connecting-ip and x-real-ip do not change the fingerprint" "$(fp "$forged")" "$(fp "$plain")"
+check "a forged cf-connecting-ip is refused by Cloudflare or leaves the fingerprint alone" "$cf_result" stopped
+check "a forged x-real-ip does not change the fingerprint" "$(fp "$xr_forged")" "$(fp "$plain")"
 
 # 5. Screenshot quota over HTTP. Needs an account that uploaded nothing in the past hour (a fresh hour, or a
 # fresh account): exactly 10 uploads are stored, then the 11th is refused with the quota's own error. Any other

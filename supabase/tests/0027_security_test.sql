@@ -1312,8 +1312,19 @@ select test.ok(exists (select 1 from pg_proc where proname = 'admin_delete_user'
 select test.ok(not has_table_privilege('authenticated', 'public.pending_screenshot_deletions', 'select') and not has_table_privilege('anon', 'public.pending_screenshot_deletions', 'insert')
                and has_table_privilege('service_role', 'public.pending_screenshot_deletions', 'select,insert,update,delete'),
                'the screenshot deletion queue is service-role only');
-select test.ok((select 'request.jwt.claims=' = any(proconfig) and prosrc like '%pending_screenshot_deletions%' from pg_proc where oid = 'kova_private.forget_account_feedback(uuid)'::regprocedure),
-               'an inherited forget_account_feedback that kept the claims (fixtures/before_0027.sql) is replaced by the one that clears them');
+select test.ok((select prosrc like '%set_config(''request.jwt.claims'', '''', true)%' and prosrc like '%coalesce(saved_claims, '''')%'
+                        and prosrc like '%pending_screenshot_deletions%' and proconfig = array['search_path=""']
+                   from pg_proc where oid = 'kova_private.forget_account_feedback(uuid)'::regprocedure),
+               'an inherited forget_account_feedback that kept the claims (fixtures/before_0027.sql) is replaced by the one that clears and restores them in its body (no superuser-only SET clause)');
+-- Clears the caller's claims while it runs (so the audit trigger logs nothing) and puts them back afterwards
+-- (so a caller that logs its own action after the sweep, like admin_delete_user, still can).
+select set_config('request.jwt.claims', '{"sub": "00000000-0000-0000-0000-0000000000a1", "role": "authenticated"}', true),
+       set_config('request.jwt.claim.sub', '00000000-0000-0000-0000-0000000000a1', true);
+select kova_private.forget_account_feedback('00000000-0000-0000-0000-00000000c1a1');
+select test.ok(current_setting('request.jwt.claims') = '{"sub": "00000000-0000-0000-0000-0000000000a1", "role": "authenticated"}'
+               and current_setting('request.jwt.claim.sub') = '00000000-0000-0000-0000-0000000000a1' and current_setting('request.jwt.claim', true) is not distinct from '',
+               'forget_account_feedback puts the caller''s claims back when it returns');
+select set_config('request.jwt.claims', '', true), set_config('request.jwt.claim.sub', '', true);
 select test.ok(not has_function_privilege('authenticated', 'kova_private.forget_account_feedback(uuid)', 'execute') and not has_function_privilege('anon', 'kova_private.forget_account_feedback(uuid)', 'execute'),
                'the API roles cannot call forget_account_feedback');
 
