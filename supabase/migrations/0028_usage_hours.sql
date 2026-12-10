@@ -49,7 +49,7 @@ create trigger kova_log_client_hour
     after insert or update of last_seen on public.app_clients
     for each row execute function kova_private.log_client_hour();
 
--- Retention: 90 days. Daily at 08:17 UTC through pg_cron when it is installed; otherwise the notice says so and
+-- Retention: 90 days (a row can outlive that by up to a day, until the next run). Daily at 08:17 UTC through pg_cron when it is installed; otherwise the notice says so and
 -- the summary below still never reads past 90 days.
 create or replace function kova_private.prune_client_hours()
 returns integer language plpgsql security definer set search_path = ''
@@ -72,6 +72,14 @@ do $$ begin
     end if;
 end $$;
 
+-- The Eastern-time weekday (0 = Sunday) and hour of a UTC hour. Its own function so the tests can check it on
+-- fixed instants either side of a daylight-saving change.
+create or replace function kova_private.usage_bucket(utc_hour timestamptz, out dow smallint, out hour smallint)
+language sql immutable set search_path = ''
+as $$ select extract(dow from utc_hour at time zone 'America/New_York')::smallint,
+             extract(hour from utc_hour at time zone 'America/New_York')::smallint $$;
+revoke all on function kova_private.usage_bucket(timestamptz) from public, anon, authenticated;
+
 -- Distinct installs that checked in during each weekday and hour (Eastern time) over the last `days` days
 -- (1-90), for one platform or all (null). Admins only. At most 168 rows; empty cells are left out.
 -- dow: 0 = Sunday ... 6 = Saturday. hour: 0-23.
@@ -87,15 +95,15 @@ begin
     if admin_usage_heatmap.platform is not null and admin_usage_heatmap.platform not in ('ios', 'android', 'web') then
         raise exception 'Unknown platform' using errcode = '22023';
     end if;
+    -- The last `days` x 24 whole hours (strictly after the bound, so the current weekday-hour is not counted
+    -- twice). Local and test builds were left out when the hour was logged (log_client_hour), so an install that
+    -- later moves to such a build keeps the hours it logged before.
     return query
-        select extract(dow from h.hour at time zone 'America/New_York')::smallint,
-               extract(hour from h.hour at time zone 'America/New_York')::smallint,
-               count(distinct h.install_id)::integer
+        select b.dow, b.hour, count(distinct h.install_id)::integer
           from kova_private.app_client_hours h
-          join public.app_clients c on c.install_id = h.install_id
-         where h.hour >= date_trunc('hour', now(), 'UTC') - make_interval(days => admin_usage_heatmap.days)
+          cross join lateral kova_private.usage_bucket(h.hour) b
+         where h.hour > date_trunc('hour', now(), 'UTC') - (admin_usage_heatmap.days * interval '24 hours')
            and (admin_usage_heatmap.platform is null or h.platform = admin_usage_heatmap.platform)
-           and public.client_counted(c.platform, c.app_version, c.build, c.channel)
          group by 1, 2
          order by 1, 2;
 end $$;

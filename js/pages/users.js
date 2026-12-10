@@ -3,7 +3,7 @@
 'use strict';
 import { html, raw, qs, qsa, fmtDate, fmtNum, rel, href, badge, table, initials, mapsLink, kindLabel, statusTone, copy, upgradeCard, empty, downloadCSV, safeImageURL } from '../util.js';
 import { platformUsersCard } from '../platform-users.js';
-import { usageHeatmapCard, heatmapUpgradeCard, WINDOWS } from '../usage-heatmap.js';
+import { usageHeatmapCard, usageHeatmapBody, heatmapUpgradeCard, WINDOWS } from '../usage-heatmap.js';
 import * as api from '../api.js';
 import { annotations, auditList } from '../records.js';
 
@@ -14,22 +14,6 @@ const userLabel = u => u.display_name ? html`<strong>${u.display_name}</strong><
 
 export default async function users(ctx) {
   api.platformUsers().then(d => { const host = ctx.alive() && qs('[data-platform-users]', ctx.el); if (host) host.innerHTML = platformUsersCard(d).s + '<div style="height:18px"></div>'; }).catch(e => { if (!e.needsUpgrade) console.warn(e); });
-  const heat = { days: 28, platform: '' };
-  const loadHeat = () => api.usageHeatmap(heat.days, heat.platform).then(rows => {
-    const host = ctx.alive() && qs('[data-usage-heatmap]', ctx.el);
-    if (!host) return;
-    host.innerHTML = usageHeatmapCard(rows, heat).s + '<div style="height:18px"></div>';
-    qsa('[data-heat-filter] select', host).forEach(s => s.onchange = () => {
-      if (s.name === 'days') heat.days = WINDOWS.some(([d]) => d === +s.value) ? +s.value : 28;
-      else heat.platform = ['ios', 'android', 'web'].includes(s.value) ? s.value : '';
-      loadHeat();
-    });
-  }).catch(e => {
-    const host = ctx.alive() && qs('[data-usage-heatmap]', ctx.el);
-    if (host && e.needsUpgrade) host.innerHTML = heatmapUpgradeCard().s + '<div style="height:18px"></div>';
-    else if (!e.needsUpgrade) console.warn(e);
-  });
-  loadHeat();
   const q = { search: ctx.query.q || '', sort: ctx.query.sort || 'desc', filter: ctx.query.filter || '' };
   ctx.el.innerHTML = html`<div data-platform-users></div><div data-usage-heatmap></div><section class="card">
     <form class="toolbar" data-filter>
@@ -41,6 +25,31 @@ export default async function users(ctx) {
     <div data-list><p class="loading">Loading…</p></div>
     <div class="paging"><button data-more hidden>Load more</button><span class="muted small" data-status></span></div>
   </section>`.s;
+  // The heatmap card is drawn once; a filter change redraws only its body. Each request is numbered and a
+  // slower, older answer never replaces a newer one.
+  const heat = { days: 28, platform: '' };
+  let heatSeq = 0;
+  const loadHeat = () => {
+    const seq = ++heatSeq;
+    api.usageHeatmap(heat.days, heat.platform).then(rows => {
+      const body = seq === heatSeq && ctx.alive() && qs('[data-heat-body]', ctx.el);
+      if (body) { body.innerHTML = usageHeatmapBody(rows).s; body.removeAttribute('aria-busy'); }
+    }).catch(e => {
+      if (seq !== heatSeq || !ctx.alive()) return;
+      const host = qs('[data-usage-heatmap]', ctx.el);
+      if (host && e.needsUpgrade) host.innerHTML = heatmapUpgradeCard().s + '<div style="height:18px"></div>';
+      else { const body = qs('[data-heat-body]', ctx.el); if (body) { body.innerHTML = html`<p class="muted">Could not load the chart.</p>`.s; body.removeAttribute('aria-busy'); } console.warn(e); }
+    });
+  };
+  const heatHost = qs('[data-usage-heatmap]', ctx.el);
+  heatHost.innerHTML = usageHeatmapCard(heat).s + '<div style="height:18px"></div>';
+  qsa('[data-heat-filter] select', heatHost).forEach(s => s.onchange = () => {
+    if (s.name === 'days') heat.days = WINDOWS.some(([d]) => d === +s.value) ? +s.value : 28;
+    else heat.platform = ['ios', 'android', 'web'].includes(s.value) ? s.value : '';
+    qs('[data-heat-body]', heatHost).setAttribute('aria-busy', 'true');
+    loadHeat();
+  });
+  loadHeat();
   const form = qs('[data-filter]', ctx.el);
   qs('[data-export]', ctx.el).onclick = () => downloadCSV('users', ['user_id', 'email', 'display_name', 'provider', 'created_at', 'last_sign_in_at', 'reports_count', 'feedback_count', 'has_sync', 'favorites_count', 'recents_count', 'is_admin', 'banned_until'], rows.map(u => [u.user_id, u.email, u.display_name, u.provider, u.created_at, u.last_sign_in_at, u.reports_count, u.feedback_count, u.has_sync, u.favorites_count, u.recents_count, u.is_admin, u.banned_until]));
   form.onsubmit = e => { e.preventDefault(); const f = new FormData(form); location.hash = href('/users', { q: f.get('q').trim(), filter: f.get('filter'), sort: f.get('sort') }).slice(1); };

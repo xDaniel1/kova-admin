@@ -109,38 +109,77 @@ select test.ok(exists (select 1 from kova_private.api_grants() where sig = 'publ
 -- ---------------------------------------------------------------------------------------------------------
 -- The summary
 -- ---------------------------------------------------------------------------------------------------------
+-- Bucketing, on fixed instants either side of each daylight-saving change (America/New_York, 2026).
+select test.ok((select dow = 1 and hour = 22 from kova_private.usage_bucket('2026-01-13 03:00Z')), 'Tue 2026-01-13 03:00 UTC is Monday 22:00 EST');
+select test.ok((select dow = 1 and hour = 23 from kova_private.usage_bucket('2026-03-10 03:00Z')), 'Tue 2026-03-10 03:00 UTC is Monday 23:00 EDT');
+select test.ok((select dow = 0 and hour = 1 from kova_private.usage_bucket('2026-03-08 06:00Z'))
+               and (select dow = 0 and hour = 3 from kova_private.usage_bucket('2026-03-08 07:00Z')),
+               'on the March change the clock skips 2 AM (06:00 UTC is 1 AM EST, 07:00 UTC is 3 AM EDT)');
+select test.ok((select dow = 0 and hour = 1 from kova_private.usage_bucket('2026-11-01 05:00Z'))
+               and (select dow = 0 and hour = 1 from kova_private.usage_bucket('2026-11-01 06:00Z')),
+               'on the November change both 1 AMs (EDT, then EST) land in the same cell');
+
+-- The summary, independent of today's date. now_h is the current UTC hour.
 delete from kova_private.app_client_hours;
--- Tuesday 03:00 UTC is Monday evening in Eastern time (22:00 EST, 23:00 EDT): the most recent one, 1-7 days back.
-create temp table t_hour as
-    select ((date_trunc('week', now() at time zone 'UTC') + interval '1 day 3 hours') at time zone 'UTC')
-           - case when (date_trunc('week', now() at time zone 'UTC') + interval '1 day 3 hours') at time zone 'UTC' > now() - interval '1 day'
-                  then interval '7 days' else interval '0' end as at;
-grant select on t_hour to authenticated;
-insert into public.app_clients (install_id, platform, app_version, build, channel) values
-    ('28282828-0000-0000-0000-0000000000a1', 'ios', '1.0.0', '90', 'production'),
-    ('28282828-0000-0000-0000-0000000000a2', 'android', '1.0.0', '12', 'production'),
-    ('28282828-0000-0000-0000-0000000000a3', 'ios', '1.0.0', '90', 'test')
-on conflict (install_id) do nothing;
-delete from kova_private.app_client_hours;  -- the inserts above were check-ins; start from known rows
+create temp table t_at as
+    with n as (select date_trunc('hour', now(), 'UTC') as now_h),
+         -- Two hours of one install in the same weekday-hour cell: a week apart, or (when a daylight-saving
+         -- change falls in that week) the two weeks before it, which no change separates.
+         p as (select now_h,
+                      kova_private.usage_bucket(now_h - interval '2 hours') = kova_private.usage_bucket(now_h - interval '2 hours' - interval '7 days') as same
+                 from n)
+    select now_h,
+           case when same then now_h - interval '2 hours' else now_h - interval '2 hours' - interval '7 days' end as pair_a,
+           case when same then now_h - interval '2 hours' - interval '7 days' else now_h - interval '2 hours' - interval '14 days' end as pair_b
+      from p;
+grant select on t_at to authenticated;
 insert into kova_private.app_client_hours (hour, platform, install_id)
-select t.at - g.back, x.platform, x.install_id
-  from t_hour t,
-       (values ('ios', '28282828-0000-0000-0000-0000000000a1'::uuid), ('android', '28282828-0000-0000-0000-0000000000a2'::uuid),
-               ('ios', '28282828-0000-0000-0000-0000000000a3'::uuid)) x(platform, install_id),
-       (values (interval '0'), (interval '7 days'), (interval '35 days')) g(back);
+select h, pl, id from t_at, lateral (values
+    (pair_a, 'ios', '28282828-0000-0000-0000-0000000000d1'::uuid),
+    (pair_b, 'ios', '28282828-0000-0000-0000-0000000000d1'::uuid),
+    -- Exactly on the 7-day bound (left out) and one hour inside it (counted).
+    (now_h - interval '7 days', 'web', '28282828-0000-0000-0000-0000000000e1'::uuid),
+    (now_h - interval '7 days' + interval '1 hour', 'web', '28282828-0000-0000-0000-0000000000e2'::uuid),
+    -- Recent and 35 days old.
+    (now_h - interval '1 hour', 'android', '28282828-0000-0000-0000-0000000000a2'::uuid),
+    (now_h - interval '35 days', 'android', '28282828-0000-0000-0000-0000000000a2'::uuid)) v(h, pl, id);
+-- What every window and filter should return, worked out from the rows directly.
+create temp table expected as
+    select w.days, f.platform, b.dow, b.hour, count(distinct h.install_id)::integer as installs
+      from (values (1), (7), (28), (90)) w(days)
+     cross join (values (null::text), ('ios'), ('android'), ('web')) f(platform)
+      join kova_private.app_client_hours h on h.hour > (select now_h from t_at) - w.days * interval '24 hours'
+                                          and (f.platform is null or h.platform = f.platform)
+     cross join lateral kova_private.usage_bucket(h.hour) b
+     group by 1, 2, 3, 4;
+grant select on expected to authenticated;
+-- The cells the checks below expect (the admin cannot call kova_private helpers).
+create temp table t_b as
+    select (select b.dow || ':' || b.hour from kova_private.usage_bucket(pair_a) b) as pair_cell,
+           (select b.dow || ':' || b.hour from kova_private.usage_bucket(now_h - interval '7 days' + interval '1 hour') b) as inside_cell,
+           (select b.dow || ':' || b.hour from kova_private.usage_bucket(now_h - interval '35 days') b) as old_cell
+      from t_at;
+grant select on t_b to authenticated;
 select test.as_('00000000-0000-0000-0000-000000002801');
-select test.ok((select count(*) = 1 and bool_and(dow = 1 and hour in (22, 23) and installs = 2) from public.admin_usage_heatmap(28)),
-               'Tuesday 03:00 UTC is counted on Monday at 22:00/23:00 Eastern, two installs (the test-channel one left out)');
-select test.ok((select installs from public.admin_usage_heatmap(28)) = 2,
-               'an install seen in that hour on two weeks counts once (distinct installs)');
-select test.ok((select installs from public.admin_usage_heatmap(28, 'ios')) = 1 and (select installs from public.admin_usage_heatmap(28, 'android')) = 1
-               and not exists (select 1 from public.admin_usage_heatmap(28, 'web')),
-               'the platform filter counts that platform only');
-select test.ok(not exists (select 1 from public.admin_usage_heatmap(1)), 'a 1-day window leaves out hours more than a day old');
-select test.ok((select count(*) from public.admin_usage_heatmap(90)) = 1 and (select installs from public.admin_usage_heatmap(90)) = 2,
-               'a 90-day window reaches the 35-day-old hour, still one cell');
-select test.ok((select count(*) from public.admin_usage_heatmap()) <= 168
-               and (select bool_and(dow between 0 and 6 and hour between 0 and 23 and installs > 0) from public.admin_usage_heatmap(90)),
+select test.ok((select count(*) = 1 and bool_and(installs = 1 and dow || ':' || hour = (select pair_cell from t_b))
+                  from public.admin_usage_heatmap(28, 'ios')),
+               'an install seen in the same weekday-hour on two weeks counts once (distinct installs)');
+select test.ok((select count(*) = 1 and bool_and(installs = 1) from public.admin_usage_heatmap(7, 'web'))
+               and (select dow || ':' || hour = (select inside_cell from t_b) from public.admin_usage_heatmap(7, 'web')),
+               'the 7-day window is the last 168 hours: the hour exactly 7 days back is left out, the next one counted');
+select test.ok((select count(*) = 1 from public.admin_usage_heatmap(1, 'android')) and (select count(*) = 1 from public.admin_usage_heatmap(28, 'android')),
+               'the 1-day and 28-day windows leave out the 35-day-old hour');
+select test.ok(exists (select 1 from public.admin_usage_heatmap(90, 'android')
+                        where dow || ':' || hour = (select old_cell from t_b)),
+               'the 90-day window reaches the 35-day-old hour');
+select test.ok((select bool_and(not exists ((select dow, hour, installs from public.admin_usage_heatmap(e.days, e.platform)
+                                                 except select dow, hour, installs from expected x where x.days = e.days and x.platform is not distinct from e.platform)
+                                                union all
+                                                (select dow, hour, installs from expected x where x.days = e.days and x.platform is not distinct from e.platform
+                                                 except select dow, hour, installs from public.admin_usage_heatmap(e.days, e.platform))))
+                      from (select distinct days, platform from expected union select 1, 'web') e),
+               'every window and app filter returns exactly the cells worked out from the rows');
+select test.ok((select bool_and(dow between 0 and 6 and hour between 0 and 23 and installs > 0) from public.admin_usage_heatmap(90)),
                'cells are weekday 0-6, hour 0-23, never empty');
 select test.as_('postgres');
 

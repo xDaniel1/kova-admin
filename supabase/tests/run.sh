@@ -181,6 +181,8 @@ run_quiet_notices "0028 tests (after 0027 re-ran)" "$here/0028_usage_test.sql"
 run_quiet_notices "0028 (second run)" "$repo/supabase/migrations/0028_usage_hours.sql"
 run_quiet_notices "0028 rollback" "$repo/supabase/rollback/0028_usage_hours_rollback.sql"
 [ "$(q1 "select to_regclass('kova_private.app_client_hours') is null and to_regprocedure('public.admin_usage_heatmap(integer,text)') is null
+          and to_regprocedure('kova_private.usage_bucket(timestamptz)') is null and to_regprocedure('kova_private.prune_client_hours()') is null
+          and to_regprocedure('kova_private.log_client_hour()') is null
           and not exists (select 1 from pg_trigger where tgname = 'kova_log_client_hour') and not exists (select 1 from cron.job where jobname = 'tower-usage-hours-prune')")" = t ] \
     || { echo "FAIL: the 0028 rollback left something behind"; exit 1; }
 echo "ok - the 0028 rollback removes the table, trigger, functions and prune job"
