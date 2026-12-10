@@ -5,6 +5,8 @@ import { $, qsa, html, raw, upgradeCard } from './util.js';
 import { icon } from './icons.js';
 import * as api from './api.js';
 import { VERSION, BUILD } from './version.js';
+import { readCallback, callbackMessage, parsePastedSignIn } from './auth-url.js';
+import * as mfa from './mfa.js';
 // Pages load on first visit, so the first paint only waits for the shell and one page.
 const lazy = (file, name = 'default') => async ctx => (await import(`./pages/${file}.js`))[name](ctx);
 const home = lazy('home'), activity = lazy('activity'), users = lazy('users'), userProfile = lazy('users', 'userProfile');
@@ -24,7 +26,7 @@ const routes = [
   [/^\/reports\/([^/]+)$/, reportDetail, 'Report'],
   [/^\/map-data$/, mapDataPage, 'Map data'],
   [/^\/errors$/, errorsPage, 'Errors'],
-  [/^\/moderation$/, moderationPage, 'Moderation'],
+  [/^\/moderation$/, moderationPage, 'Moderation', 'editor'],  // reporter ids and hidden report locations: editors and owners
   [/^\/venues$/, venues, 'Venues'],
   [/^\/venues\/([^/]+)$/, venueDetail, 'Venue'],
   [/^\/feeds$/, feeds, 'Incident feeds'],
@@ -39,13 +41,14 @@ const routes = [
 const NAV = [
   ['/', 'Home', 'home'], ['/activity', 'Activity', 'activity'],
   ['group', 'Records'],
-  ['/users', 'Users', 'users'], ['/feedback', 'Feedback', 'feedback', 'feedback_new'], ['/reports', 'Reports', 'reports'], ['/moderation', 'Moderation', 'flag'],
+  ['/users', 'Users', 'users'], ['/feedback', 'Feedback', 'feedback', 'feedback_new'], ['/reports', 'Reports', 'reports'], ['/moderation', 'Moderation', 'flag', null, 'editor'],
   ['/map-data', 'Map data', 'map'], ['/venues', 'Venues', 'venues'], ['/feeds', 'Incident feeds', 'feeds'],
   ['group', 'Console'],
   ['/messages', 'Messages', 'message'], ['/controls', 'App controls', 'controls'], ['/system', 'System', 'system'], ['/errors', 'Errors', 'bug'], ['/admins', 'Admins', 'admins'],
 ];
 
-export const state = { session: null, authorized: false, epoch: 0, stats: null, user: null, role: 'owner' };
+// role starts (and falls back) at 'viewer': the UI never shows write controls it cannot confirm. The database decides anyway.
+export const state = { session: null, authorized: false, epoch: 0, stats: null, user: null, role: 'viewer' };
 
 export const fail = error => { const b = $('banner'); b.textContent = error?.message || String(error); b.hidden = false; console.error(error); };
 export const clearBanner = () => { $('banner').hidden = true; };
@@ -70,16 +73,19 @@ function openMenu(open) { sidebar.classList.toggle('open', open); scrim.hidden =
 $('menu').onclick = () => openMenu(!sidebar.classList.contains('open'));
 scrim.onclick = () => openMenu(false);
 
+// A route or nav entry marked 'editor' is for editors and owners only (the database refuses viewers too).
+const allowed = minRole => minRole !== 'editor' || state.role === 'editor' || state.role === 'owner';
+
 export function renderNav() {
   const path = currentPath();
   const counts = { ...(state.stats || {}) };
   if (counts.feedback_new == null) counts.feedback_new = counts.feedback_by_status?.new;
-  $('nav').innerHTML = NAV.map(([p, label, iconName, countKey]) => p === 'group'
+  $('nav').innerHTML = html`${NAV.filter(e => allowed(e[4])).map(([p, label, iconName, countKey]) => p === 'group'
     ? html`<div class="group">${label}</div>`
-    : html`<a href="#${p}" ${raw(path === p || (p !== '/' && path.startsWith(p + '/')) ? 'aria-current="page"' : '')}><span class="ico">${raw(icon(iconName))}</span><span>${label}</span>${countKey && counts[countKey] ? html`<span class="badge accent count">${counts[countKey]}</span>` : ''}</a>`
-  ).join('');
-  const tab = (p, label, iconName, count) => html`<a href="#${p}" ${raw(path === p || (p !== '/' && path.startsWith(p + '/')) ? 'aria-current="page"' : '')}>${raw(icon(iconName))}<span>${label}</span>${count ? html`<span class="badge accent count">${count}</span>` : ''}</a>`;
-  $('tabbar').innerHTML = html`${tab('/', 'Home', 'home')}${tab('/users', 'Users', 'users')}${tab('/feedback', 'Feedback', 'feedback', counts.feedback_new)}${tab('/controls', 'Controls', 'controls')}<button type="button" data-more>${raw(icon('more'))}<span>More</span></button>`.s;
+    : html`<a href="#${p}" ${raw(path === p || (p !== '/' && path.startsWith(p + '/')) ? 'aria-current="page"' : '')}><span class="ico">${icon(iconName)}</span><span>${label}</span>${countKey && counts[countKey] ? html`<span class="badge accent count">${counts[countKey]}</span>` : ''}</a>`
+  )}`;
+  const tab = (p, label, iconName, count) => html`<a href="#${p}" ${raw(path === p || (p !== '/' && path.startsWith(p + '/')) ? 'aria-current="page"' : '')}>${icon(iconName)}<span>${label}</span>${count ? html`<span class="badge accent count">${count}</span>` : ''}</a>`;
+  $('tabbar').innerHTML = html`${tab('/', 'Home', 'home')}${tab('/users', 'Users', 'users')}${tab('/feedback', 'Feedback', 'feedback', counts.feedback_new)}${tab('/controls', 'Controls', 'controls')}<button type="button" data-more>${icon('more')}<span>More</span></button>`.s;
   $('tabbar').querySelector('[data-more]').onclick = () => openMenu(true);
 }
 let statsAt = 0, statsInFlight = null;
@@ -99,7 +105,13 @@ $('search-form').onsubmit = e => { e.preventDefault(); const q = $('search').val
 let refreshing = null;
 export function refreshNow() {
   if (!state.authorized) return Promise.resolve();
-  refreshing ||= Promise.all([refreshStats().catch(() => {}), route()]).finally(() => { refreshing = null; });
+  refreshing ||= (async () => {
+    // Re-check admin access and role first: a demotion or revocation since sign-in rebuilds the console.
+    const epoch = state.epoch;
+    try { const { data } = await api.client().auth.getSession(); if (data?.session) await acceptSession(data.session); } catch {}
+    if (epoch !== state.epoch || !state.authorized) return;
+    await Promise.all([refreshStats().catch(() => {}), route()]);
+  })().finally(() => { refreshing = null; });
   return refreshing;
 }
 $('refresh').onclick = async () => { const b = $('refresh'); b.disabled = true; try { await refreshNow(); notice('Up to date.'); } finally { b.disabled = false; } };
@@ -133,11 +145,15 @@ export async function route() {
   // Keep sidebar counts (new feedback) fresh while moving around, without a call per click.
   if (Date.now() - statsAt > 30000) refreshStats().catch(() => {});
   const outlet = $('outlet');
-  for (const [re, page, title] of routes) {
+  for (const [re, page, title, minRole] of routes) {
     const m = path.match(re);
     if (!m) continue;
     renderNav();
     setTitle(title);
+    if (!allowed(minRole)) {
+      outlet.innerHTML = html`<section class="card" data-not-allowed><h2>Not available</h2><p class="muted">${title} is for editors and owners. <a href="#/">Go home</a>.</p></section>`.s;
+      return;
+    }
     outlet.innerHTML = '<p class="loading">Loading…</p>';
     const ctx = {
       el: outlet, params: m.slice(1).map(decodeURIComponent), query, user: state.user,
@@ -160,38 +176,170 @@ window.addEventListener('hashchange', route);
 
 // ---- Auth -------------------------------------------------------------------------------------
 function showLogin(show) {
-  $('login').hidden = !show; $('outlet').hidden = show; $('search-form').hidden = show; $('signed-in').hidden = show; $('signout').hidden = show;
+  $('login').hidden = !show; $('mfa').hidden = true; $('outlet').hidden = show; $('search-form').hidden = show; $('signed-in').hidden = show; $('signout').hidden = show;
   document.body.classList.toggle('authed', !show); $('tabbar').hidden = show; $('refresh').hidden = show;
   if (show) { $('nav').innerHTML = ''; $('tabbar').innerHTML = ''; setTitle('Kova Tower'); }
 }
+// The two-factor screen's enrolment seed (QR code and key) must not outlive the session that made it.
+const wipeMfaPanel = () => {
+  mfa.wipeEnrolment({ qr: $('mfa-qr'), secret: $('mfa-secret'), code: $('mfa-code'), form: $('mfa-form'), box: $('mfa-enrol') });
+  const a = $('mfa-approve'); if (a) { a.replaceChildren(); a.hidden = true; }
+  const l = $('mfa-factor-label'); if (l) { l.hidden = true; $('mfa-factor').replaceChildren(); $('mfa-factor').onchange = null; }
+};
 function clearPrivate() {
-  state.authorized = false; state.user = null; state.stats = null; state.role = 'owner'; state.epoch++; document.body.classList.remove('role-viewer'); $('role-note').hidden = true;
+  state.authorized = false; state.user = null; state.stats = null; state.role = 'viewer'; state.epoch++; mfaPending = false; api.clearCaches();
+  wipeMfaPanel();
+  document.body.classList.remove('role-viewer', 'role-editor', 'role-owner'); $('role-note').hidden = true;
   $('outlet').replaceChildren(); showLogin(true);
 }
 let accepting = null;
 function acceptSession(session) {
   if (!session) { clearPrivate(); return Promise.resolve(); }
-  if (state.authorized && state.user?.id === session.user.id) return Promise.resolve();
+  // Same account (a token refresh): keep the console only while its admin access and role are unchanged.
+  if (state.authorized && state.user?.id === session.user.id) return revalidate(session);
   if (accepting?.id === session.user.id) return accepting.promise;
   const promise = doAccept(session).finally(() => { if (accepting?.promise === promise) accepting = null; });
   accepting = { id: session.user.id, promise };
   return promise;
 }
+let mfaPending = false;
+let revalidating = null;
+function revalidate(session) {
+  revalidating ||= (async () => {
+    const epoch = state.epoch;
+    let who = null, error = null;
+    try { who = await api.whoami(); } catch (e) { error = e; }
+    if (epoch !== state.epoch || !state.authorized) return;
+    if (mfa.mustReaccept(state.role, who, error)) await doAccept(session);
+  })().finally(() => { revalidating = null; });
+  return revalidating;
+}
+async function notAdmin() { clearPrivate(); notice('This account is not an admin.'); await api.client().auth.signOut(); }
 async function doAccept(session) {
   clearPrivate(); const epoch = state.epoch;
   try {
+    // Two-factor first: with require_admin_mfa on, is_admin() is false until the session is aal2 (0027).
+    const [status, aal] = await Promise.all([api.mfaStatus(), mfa.assurance(api.client()).catch(() => null)]);
+    if (epoch !== state.epoch) return;
+    if (status && !status.listed) { await notAdmin(); return; }
+    const gate = mfa.gateFor(status, aal);
+    if (gate !== 'none') { await showMfa(gate, epoch, status); return; }
     const [admin, who] = await Promise.all([api.isAdmin(), api.whoami().catch(() => null)]);
     if (epoch !== state.epoch) return;
-    if (!admin) { clearPrivate(); notice('This account is not an admin.'); await api.client().auth.signOut(); return; }
+    if (!admin) { await notAdmin(); return; }
     state.authorized = true; state.user = session.user;
-    state.role = who?.role || 'owner';
+    state.role = ['owner', 'editor', 'viewer'].includes(who?.role) ? who.role : ['owner', 'editor', 'viewer'].includes(status?.role) ? status.role : 'viewer';
+    state.mfa = { required: !!(who?.mfa_required ?? status?.required), aal: who?.aal || status?.aal || aal?.currentLevel || 'aal1' };
     document.body.classList.toggle('role-viewer', state.role === 'viewer');
+    document.body.classList.toggle('role-editor', state.role === 'editor');
+    document.body.classList.toggle('role-owner', state.role === 'owner');
     $('role-note').hidden = state.role !== 'viewer';
     showLogin(false);
     $('signed-in').textContent = 'Signed in as ' + (session.user.email || session.user.id);
     refreshStats().catch(fail);
     await route();
   } catch (e) { if (epoch === state.epoch) { clearPrivate(); fail(e); } }
+}
+
+// Signed in through an authenticator still waiting for approval while another one is approved: offer to use
+// that one instead (a new challenge moves the session onto it).
+// Only owners are offered the switch; anyone else is told that an owner approves authenticators.
+async function offerOtherFactor(db, status, epoch) {
+  const approved = status?.approved_factors || [];
+  const box = $('mfa-approve');
+  if (status?.role !== 'owner') {
+    const p = document.createElement('p'); p.className = 'muted small'; p.dataset.ownerMustApprove = '1';
+    p.textContent = 'Only a Tower owner can approve an authenticator. Ask one to approve yours on the Admins page.';
+    box.replaceChildren(p); box.hidden = false;
+    return;
+  }
+  if (!approved.length) return;
+  const b = document.createElement('button'); b.type = 'button'; b.className = 'sm'; b.dataset.otherFactor = '1';
+  b.textContent = 'Use my other authenticator';
+  b.onclick = () => { if (epoch === state.epoch) showMfa('challenge', epoch, status); };
+  const p = document.createElement('p'); p.className = 'muted small';
+  p.textContent = 'You signed in with an authenticator that is still waiting for approval. Enter a code from your approved one instead.';
+  box.replaceChildren(p, b); box.hidden = false;
+}
+
+async function offerOwnApproval(epoch) {
+  const box = $('mfa-approve'), me = (await api.client().auth.getUser()).data?.user?.id;
+  const waiting = (await api.mfaFactors()).filter(f => f.user_id === me && !f.approved);
+  if (epoch !== state.epoch || !mfaPending || !waiting.length) return;
+  $('mfa-text').textContent = 'Two-factor is required, and a new authenticator on your account is waiting for approval. Approve it only if you added it yourself. If you did not, remove it in your authenticator settings and tell another owner.';
+  box.replaceChildren(...waiting.map(f => {
+    const row = document.createElement('div'); row.className = 'row';
+    const label = document.createElement('span'); label.textContent = `${f.friendly_name || 'Authenticator'} · added ${new Date(f.created_at).toLocaleString()}`;
+    const b = document.createElement('button'); b.type = 'button'; b.className = 'sm'; b.textContent = 'Approve'; b.dataset.approveOwn = f.factor_id;
+    b.onclick = async () => {
+      if (!confirm('Approve this authenticator? Only if you added it yourself.')) return;
+      b.disabled = true;
+      try { await api.approveMfaFactor(f.factor_id); notice('Authenticator approved.'); const s = await api.client().auth.getSession(); if (s.data?.session) await acceptSession(s.data.session); }
+      catch (e) { fail(e); b.disabled = false; }
+    };
+    row.append(label, b); return row;
+  }));
+  box.hidden = false;
+}
+
+// The two-factor screen: 'challenge' asks for a code from an enrolled app; 'enrol' sets one up first.
+async function showMfa(mode, epoch, status) {
+  const db = api.client();
+  mfaPending = true;
+  showLogin(true); $('login').hidden = true; $('mfa').hidden = false;
+  let factorId = null;
+  wipeMfaPanel(); $('mfa-form').hidden = false;
+  if (mode === 'approval') {
+    $('mfa-title').textContent = 'Waiting for an owner';
+    $('mfa-text').textContent = 'Two-factor is required, and an authenticator on this account has not been approved yet. Ask a Tower owner to approve it (Admins page). If you did not add a new authenticator, tell an owner now. Once approved, reload this page.';
+    $('mfa-form').hidden = true;
+    // An owner who signed in with an approved authenticator can approve their own new one here (the Admins page
+    // stays closed until they do). The database checks the session again on approval.
+    if (status?.can_approve) await offerOwnApproval(epoch);
+    else await offerOtherFactor(db, status, epoch);
+    return;
+  }
+  if (mode === 'challenge') {
+    const { verified } = await mfa.factors(db);
+    if (epoch !== state.epoch || !mfaPending) return;
+    factorId = mfa.pickChallengeFactor(verified, status?.approved_factors);
+    $('mfa-title').textContent = 'Enter your two-factor code';
+    $('mfa-text').textContent = 'Open your authenticator app and type the 6-digit code for Kova Tower.';
+    $('mfa-enrol').hidden = true;
+    // With two or more authenticators, let the admin choose (approved ones first, the waiting ones marked).
+    if (verified.length > 1) {
+      const ok = new Set(status?.approved_factors || []), sel = $('mfa-factor');
+      sel.replaceChildren(...[...verified].sort((a, b) => ok.has(b.id) - ok.has(a.id)).map(f => {
+        const o = document.createElement('option'); o.value = f.id;
+        o.textContent = (f.friendly_name || 'Authenticator') + (ok.has(f.id) || !status?.required ? '' : ' (waiting for approval)');
+        o.selected = f.id === factorId; return o;
+      }));
+      sel.onchange = () => { factorId = sel.value; };
+      $('mfa-factor-label').hidden = false;
+    }
+  } else {
+    $('mfa-title').textContent = 'Set up two-factor sign-in';
+    $('mfa-text').textContent = 'Tower requires a second step for admins. Scan this code with an authenticator app (1Password, Google Authenticator, Authy…), then type the 6-digit code it shows.';
+    const e = await mfa.startEnrol(db);
+    // Signed out or switched account while the factor was being made: never show its seed.
+    if (epoch !== state.epoch || !mfaPending) return;
+    factorId = e.id;
+    const qr = $('mfa-qr'); qr.hidden = !e.qr; if (e.qr) qr.src = e.qr;
+    $('mfa-secret').textContent = e.secret;
+    $('mfa-enrol').hidden = false;
+  }
+  if (epoch !== state.epoch) return;
+  $('mfa-code').value = ''; $('mfa-code').focus();
+  $('mfa-form').onsubmit = async ev => {
+    ev.preventDefault(); const b = $('mfa-verify'); b.disabled = true; clearBanner();
+    try {
+      await mfa.verifyCode(db, factorId, $('mfa-code').value);
+      if (epoch !== state.epoch) return;
+      mfaPending = false; wipeMfaPanel();
+      const { data } = await db.auth.getSession();
+      await acceptSession(data.session);
+    } catch (err) { fail(err); } finally { b.disabled = false; }
+  };
 }
 
 window.addEventListener('DOMContentLoaded', async () => {
@@ -201,8 +349,14 @@ window.addEventListener('DOMContentLoaded', async () => {
     fail(new Error('Setup required: set the public anon key in config.js and make sure the Supabase client loaded.'));
     showLogin(true); qsa('#login button').forEach(b => { b.disabled = true; }); return;
   }
-  const db = window.supabase.createClient(config.url, config.anonKey);
+  // Sign-in redirects: PKCE brings ?code= (exchanged by supabase-js during start-up); failures bring error
+  // parameters. Either way the parameters leave the address bar once handled.
+  const callback = readCallback(location.href);
+  if (callback.error) fail(new Error(callbackMessage(callback.error)));
+  if (callback.touched && !callback.code) history.replaceState(null, '', callback.cleaned);
+  const db = window.supabase.createClient(config.url, config.anonKey, { auth: { flowType: 'pkce', detectSessionInUrl: true, persistSession: true, autoRefreshToken: true } });
   api.init(db);
+  $('mfa-cancel').onclick = async () => { clearPrivate(); try { api.unwrap(await db.auth.signOut()); } catch (e) { fail(e); } };
   const redirect = () => { const u = new URL('./', location.href); u.hash = ''; u.search = ''; return u.href; };
   $('google-signin').onclick = async () => { clearBanner(); try { api.unwrap(await db.auth.signInWithOAuth({ provider: 'google', options: { redirectTo: redirect() } })); } catch (e) { fail(e); } };
   $('login-form').onsubmit = async e => {
@@ -213,13 +367,13 @@ window.addEventListener('DOMContentLoaded', async () => {
   $('code-form').onsubmit = async e => {
     e.preventDefault(); $('verify-code').disabled = true; clearBanner();
     try {
-      const raw = $('code').value.trim();
-      // A pasted email link carries the hashed token (?token=…&type=magiclink); a typed code is 6–8 digits.
-      let tokenHash = null, type = 'email';
-      try { const u = new URL(raw); tokenHash = u.searchParams.get('token') || u.searchParams.get('token_hash'); type = u.searchParams.get('type') || 'magiclink'; } catch {}
-      if (tokenHash) api.unwrap(await db.auth.verifyOtp({ token_hash: tokenHash, type }));
-      else if (/^\d{6,8}$/.test(raw)) api.unwrap(await db.auth.verifyOtp({ email: $('email').value.trim(), token: raw, type: 'email' }));
-      else throw new Error('Paste the whole link from the email, or the 6-digit code.');
+      // The home-screen app cannot receive the email link, so the 6-digit code from the email is typed here.
+      // Supabase verify links are not redeemed here: that would skip PKCE's binding to the requesting browser.
+      const pasted = parsePastedSignIn($('code').value);
+      if (pasted?.kind === 'link') throw new Error('Open the link in the browser you asked from, or type the 6-digit code from the email.');
+      if (pasted?.kind === 'otp') api.unwrap(await db.auth.verifyOtp({ email: $('email').value.trim(), token: pasted.token, type: 'email' }));
+      else if (pasted?.kind === 'code') api.unwrap(await db.auth.exchangeCodeForSession(pasted.code));
+      else throw new Error('Type the 6-digit code from the email.');
       $('code').value = '';
     }
     catch (err) { fail(err.message?.includes('expired') || err.message?.includes('invalid') ? new Error('That link or code is wrong or has expired. Request a new email.') : err); }
@@ -230,7 +384,14 @@ window.addEventListener('DOMContentLoaded', async () => {
   // Do not await Supabase calls inside onAuthStateChange: schedule them after its auth lock releases.
   db.auth.onAuthStateChange((event, session) => {
     if (event === 'SIGNED_OUT') { clearPrivate(); return; }
-    if (event === 'INITIAL_SESSION' || event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') setTimeout(() => acceptSession(session), 0);
+    // While the two-factor screen is up, a token refresh must not restart it (a new QR code mid-scan).
+    if (event === 'TOKEN_REFRESHED' && mfaPending) return;
+    if (event === 'INITIAL_SESSION' || event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED' || event === 'MFA_CHALLENGE_VERIFIED') setTimeout(() => acceptSession(session), 0);
   });
-  try { const { data, error } = await db.auth.getSession(); if (error) throw error; await acceptSession(data.session); } catch (e) { fail(e); }
+  try {
+    const { data, error } = await db.auth.getSession();
+    if (callback.code && readCallback(location.href).touched) history.replaceState(null, '', readCallback(location.href).cleaned);
+    if (error) throw error;
+    await acceptSession(data.session);
+  } catch (e) { fail(e); }
 });

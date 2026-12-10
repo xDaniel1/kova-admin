@@ -3,10 +3,11 @@
 'use strict';
 import { html, raw, qsa, qs, fmtDate, rel, href, upgradeCard, empty } from './util.js';
 import * as api from './api.js';
+import { state } from './app.js';
 import { icon } from './icons.js';
 
-export const typeLabel = { user: 'User', feedback: 'Feedback', report: 'Report', venue: 'Venue', feed: 'Feed', config: 'App control' };
-export const recordHref = (type, id) => type === 'message' ? href('/messages') : type === 'config' ? href('/controls') : id === 'bulk' ? href('/' + type + 's') : href(`/${type === 'feedback' ? 'feedback' : type + 's'}/${encodeURIComponent(id)}`);
+export const typeLabel = { client_error: 'Error group', user: 'User', feedback: 'Feedback', report: 'Report', venue: 'Venue', feed: 'Feed', config: 'App control' };
+export const recordHref = (type, id) => type === 'client_error' ? href('/errors') : type === 'message' ? href('/messages') : type === 'config' ? href('/controls') : id === 'bulk' ? href('/' + type + 's') : href(`/${type === 'feedback' ? 'feedback' : type + 's'}/${encodeURIComponent(id)}`);
 
 export const tagChips = (tags, type) => (tags || []).map(t => html`<a class="chip" href="${href('/search', { q: t })}" title="Search for ${t}">${t}</a>`);
 
@@ -36,14 +37,16 @@ export async function annotations(el, type, id, ctx) {
       </article>`) : empty('No notes yet.')}</div>`.s;
 
   const rerender = () => annotations(el, type, id, ctx);
-  qs('[data-tag-form]', el).onsubmit = async e => {
+  const viewer = state.role === 'viewer';
+  if (viewer) el.querySelectorAll('[data-tag-form],[data-note-form],[data-untag],.note .actions').forEach(f => f.remove());
+  const tagForm = qs('[data-tag-form]', el); if (tagForm) tagForm.onsubmit = async e => {
     e.preventDefault(); const input = e.currentTarget.elements.namedItem('tag'); const tag = input.value.trim().toLowerCase(); if (!tag) return;
     e.currentTarget.querySelector('button').disabled = true;
     try { await api.addTag(type, id, tag, ctx.user.id); ctx.notice('Tag added.'); await rerender(); }
     catch (err) { if (/duplicate|unique/i.test(err.message)) ctx.notice('That tag is already on this record.'); else ctx.fail(err); e.currentTarget.querySelector('button').disabled = false; }
   };
-  qsa('[data-untag]', el).forEach(b => b.onclick = async () => { b.disabled = true; try { await api.removeTag(type, id, b.dataset.untag); await rerender(); } catch (err) { ctx.fail(err); b.disabled = false; } });
-  qs('[data-note-form]', el).onsubmit = async e => {
+  qsa('[data-untag]', el).forEach(b => b.onclick = async () => { if (viewer) return; b.disabled = true; try { const gone = await api.removeTag(type, id, b.dataset.untag); if (!gone?.length) ctx.notice('Nothing changed (no permission, or already removed).'); await rerender(); } catch (err) { ctx.fail(err); b.disabled = false; } });
+  const noteForm = qs('[data-note-form]', el); if (noteForm) noteForm.onsubmit = async e => {
     e.preventDefault(); const body = e.currentTarget.elements.namedItem('body').value.trim(); if (!body) return;
     e.currentTarget.querySelector('button').disabled = true;
     try { await api.addNote(type, id, body, ctx.user.id); ctx.notice('Note added.'); await rerender(); }
@@ -51,7 +54,8 @@ export async function annotations(el, type, id, ctx) {
   };
   qsa('[data-note]', el).forEach(card => {
     const noteId = card.dataset.note, note = notes.find(n => n.id === noteId);
-    qs('[data-delete]', card).onclick = async () => { if (!confirm('Delete this note?')) return; try { await api.deleteNote(noteId); ctx.notice('Note deleted.'); await rerender(); } catch (err) { ctx.fail(err); } };
+    if (viewer) return;
+    qs('[data-delete]', card).onclick = async () => { if (!confirm('Delete this note?')) return; try { const gone = await api.deleteNote(noteId); ctx.notice(gone?.length ? 'Note deleted.' : 'Nothing changed (no permission, or already deleted).'); await rerender(); } catch (err) { ctx.fail(err); } };
     qs('[data-edit]', card).onclick = () => {
       const body = qs('.body', card);
       body.replaceWith(Object.assign(document.createElement('form'), { className: 'stack', innerHTML: html`<textarea name="body" maxlength="8000" required>${note.body}</textarea><div class="row"><button class="primary" type="submit">Save</button><button type="button" class="ghost" data-cancel>Cancel</button></div>`.s }));
@@ -72,7 +76,7 @@ export async function auditList(el, type, id, ctx) {
   el.innerHTML = rows.length ? html`<ul class="timeline">${rows.map(r => html`<li class="ev">${actionIcon(r.action)}<span class="what"><strong>${actionText(r.action)}</strong> <span class="muted">by ${label(r.actor)?.email || 'an admin'}</span>${detailText(r.details)}</span><span class="when" title="${fmtDate(r.at)}">${rel(r.at)}</span></li>`)}</ul>`.s : empty('No admin actions recorded for this record.').s;
 }
 export const actionKind = a => ['signup', 'signin', 'report', 'feedback'].includes(a) ? a : a?.startsWith('note') ? 'note' : a?.startsWith('tag') ? 'tag' : a?.startsWith('user') ? 'user' : a?.startsWith('admin') ? 'admins' : a?.startsWith('venue') ? 'venues' : a?.startsWith('feed') ? 'feeds' : a?.startsWith('message') ? 'message' : a?.startsWith('config') ? 'controls' : a?.startsWith('report') ? 'report' : 'dot';
-export const actionIcon = a => { const k = actionKind(a); return html`<span class="ico tone-${k}">${raw(icon(k))}</span>`; };
+export const actionIcon = a => { const k = actionKind(a); return html`<span class="ico tone-${k}">${icon(k)}</span>`; };
 export const actionText = a => ({
   signup: 'Signed up', signin: 'Signed in', report: 'Reported', feedback: 'Sent feedback',
   note_added: 'Note added', note_edited: 'Note edited', note_deleted: 'Note deleted', tag_added: 'Tag added', tag_removed: 'Tag removed',
@@ -80,12 +84,13 @@ export const actionText = a => ({
   feed_added: 'Feed added', feed_updated: 'Feed updated', feed_deleted: 'Feed deleted',
   user_disabled: 'Account disabled', user_enabled: 'Account enabled', user_deleted: 'Account deleted', user_signed_out: 'Signed out everywhere', admin_granted: 'Admin access granted', admin_revoked: 'Admin access revoked',
   message_sent: 'Message sent', message_updated: 'Message updated', message_withdrawn: 'Message withdrawn', message_deleted: 'Message deleted', admin_role_changed: 'Admin role changed',
-  feedback_deleted: 'Feedback deleted', report_deleted: 'Report deleted', reports_purged: 'Old reports purged', config_changed: 'App control changed', config_added: 'App control added', config_removed: 'App control removed',
+  client_errors_cleared: 'Error reports cleared', data_region_enabled: 'Data region turned on', data_region_disabled: 'Data region turned off', feedback_deleted: 'Feedback deleted', report_deleted: 'Report deleted', reports_purged: 'Old reports purged', config_changed: 'App control changed', config_added: 'App control added', config_removed: 'App control removed',
 }[a] || a || 'Event');
 export function detailText(d) {
   if (!d || typeof d !== 'object') return raw('');
   const bits = [];
   if (d.tag) bits.push('#' + d.tag);
+  if (d.count != null) bits.push(d.count + (d.count === 1 ? ' report' : ' reports'));
   if (d.title) bits.push('“' + d.title + '”' + (d.audience === 'all' ? ' to everyone' : ''));
   if (d.role) bits.push('role ' + d.role);
   if (d.preview) bits.push('“' + d.preview + '”');

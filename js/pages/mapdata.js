@@ -4,7 +4,7 @@
 import { html, raw, qsa, fmtNum, fmtDate, rel, href, table, badge, upgradeCard, barChart, mapsLink } from '../util.js';
 import * as api from '../api.js';
 
-const tile = (v, l, sub, to) => html`<${raw(to ? 'a' : 'div')} class="tile" ${raw(to ? `href="${to}"` : '')}><strong>${v}</strong><span>${l}</span>${sub ? html`<em class="delta muted" style="color:var(--muted)">${sub}</em>` : ''}</${raw(to ? 'a' : 'div')}>`;
+const tile = (v, l, sub, to) => html`<${raw(to ? 'a' : 'div')} class="tile" ${to ? html`href="${to}"` : ''}><strong>${v}</strong><span>${l}</span>${sub ? html`<em class="delta muted" style="color:var(--muted)">${sub}</em>` : ''}</${raw(to ? 'a' : 'div')}>`;
 const regionSwitch = (dataset, r) => html`<button type="button" class="sm ${r.enabled ? 'ghost' : 'danger'}" data-region="${dataset}|${r.region}" data-enabled="${r.enabled ? '1' : ''}">${r.enabled ? 'Turn off' : 'Turn on'}</button>`;
 const state = on => on ? badge('Serving', 'ok') : badge('Off · hidden from apps', 'danger');
 
@@ -39,12 +39,16 @@ export default async function mapData(ctx) {
         html`<span class="mono small">${r.sources}</span>`, html`<span title="${fmtDate(r.updated_at)}">${rel(r.updated_at)}</span>`, state(r.enabled), regionSwitch('speed_limits', r)]),
         { emptyText: 'No speed limits imported yet.' })}
       ${(d.speed_limit_sources || []).length ? html`<h3 class="eyebrow" style="margin-top:16px">Sources</h3>${table(['Source', 'Region', 'Segments', 'Wins over OSM', 'Counties', 'Limits', 'Updated', 'Status', ''], d.speed_limit_sources.map(r => [
-        html`<span class="mono">${r.source}</span>${/-streets|-centerline/.test(r.source) ? html` <span class="muted small">local streets</span>` : r.source.startsWith('fdot') ? html` <span class="muted small">state roads</span>` : ''}`, r.region, fmtNum(r.segments), html`<span data-auth="${r.source}">…</span>`, fmtNum(r.counties), html`${r.min_mph}–${r.max_mph} mph`, rel(r.updated_at), state(r.enabled), regionSwitch('speed_limit_sources', { region: r.source, enabled: r.enabled })]))}` : ''}
+        html`<span class="mono">${r.source}</span>${/-streets|-centerline/.test(r.source) ? html` <span class="muted small">local streets</span>` : /^(fdot|nysdot)/.test(r.source) ? html` <span class="muted small">state roads</span>` : ''}`, r.region, fmtNum(r.segments), html`<span data-auth="${r.source}">…</span>`, fmtNum(r.counties), html`${r.min_mph}–${r.max_mph} mph`, rel(r.updated_at), state(r.enabled), regionSwitch('speed_limit_sources', { region: r.source, enabled: r.enabled })]))}` : ''}
       ${(d.speed_limits_by_mph || []).length ? html`<details class="collapse" style="margin-top:10px"><summary>Segments by posted limit</summary>${table(['Limit', 'Segments'], d.speed_limits_by_mph.map(x => [x.mph + ' mph', fmtNum(x.n)]))}</details>` : ''}
       <p class="muted small" style="margin:10px 0 0">The apps read these ahead of OpenStreetMap inside each region. Turning a region or a single source off (for example one city's street inventory) hides its rows from every app at once, enforced in the database, and the apps fall back to OpenStreetMap there. New regions and sources appear here automatically when imported. Authoritative segments (state DOT records) win over OpenStreetMap; advisory ones (city street inventories) fill in where OpenStreetMap has nothing. The flag is set by each import and shown read-only here. Imports run from the iOS repo's <code>supabase/imports/</code>.</p>
       <details class="collapse" style="margin-top:10px" data-counties-wrap><summary>Coverage by county (road miles)</summary><div data-counties><p class="loading">Loading…</p></div></details></section>
 
     <section class="card" style="margin-top:18px"><div class="card-head"><h2>Coverage from drives</h2><span class="muted small">Last 30 days · reported by the apps</span></div><div data-coverage><p class="loading">Loading…</p></div></section>
+
+    <section class="card" style="margin-top:18px"><div class="card-head"><h2>Enforcement cameras</h2><span class="muted small">enforcement_cameras · cameras_in_box</span></div>
+      <div data-cameras><p class="loading">Loading…</p></div>
+      <p class="muted small" style="margin:10px 0 0">Official speed and red-light cameras from city and state open data, shown on the driving map by iOS. Turning a source off hides its cameras from every app at once (enforced inside <code>cameras_in_box</code>). New sources appear here automatically when imported.</p></section>
 
     <section class="card" style="margin-top:18px"><div class="card-head"><h2>Transit</h2><span class="muted small">transit_stops · transit_lines</span></div>
       ${table(['Region', 'Stops', 'Rail stops', 'Rail lines', 'Agencies', 'Updated', 'Status', ''], tr.map(r => [
@@ -53,26 +57,58 @@ export default async function mapData(ctx) {
       ${(d.transit_agencies || []).length ? html`<details class="collapse" style="margin-top:10px"><summary>${fmtNum(d.transit_agencies.length)} agencies</summary>${table(['Agency', 'Region', 'Stops', 'Modes', 'Updated'], d.transit_agencies.map(a => [html`${a.agency_name} <span class="muted small mono">${a.agency}</span>`, a.region, fmtNum(a.stops), a.modes, rel(a.updated_at)]))}</details>` : ''}
       <p class="muted small" style="margin:10px 0 0">New York transit ships inside the apps; these are the regions served from the database. Built from each agency's GTFS feed.</p></section>
 
+    <section class="card" style="margin-top:18px"><div class="card-head"><h2>Tile data</h2><span class="muted small">tiles.kovamaps.com (Cloudflare R2) and tree_cover_tiles</span></div><div data-tiles><p class="loading">Loading…</p></div>
+      <p class="muted small" style="margin:10px 0 0">The iPhone app reads lane arrows, trees and buildings from these files first and falls back to the database or Overpass. They are built and published by the iOS repo's import scripts (<code>lanes_tile.py</code>, <code>publish_tiles.py</code>); Tower can see them but not rebuild them.</p></section>
+
     <section class="card" style="margin-top:18px"><div class="card-head"><h2>Indoor maps</h2><a class="small" href="${href('/venues')}">Manage venues</a></div>
       ${table(['Kind', 'Venues', 'On', 'With Mapbox plans', 'Updated'], ven.map(v => [html`<strong>${v.kind}</strong>`, fmtNum(v.total), fmtNum(v.enabled), fmtNum(v.mapbox), rel(v.updated_at)]), { emptyText: 'No venues.' })}
       <p class="muted small" style="margin:10px 0 0">Airports draw Mapbox's floor plans; stations, malls and others draw OpenStreetMap plans that a nightly job publishes to kovamaps.com/indoor (<span data-cells-line>checking…</span>). A venue switched off disappears from the apps' venue list. The Indoor maps switch on App controls turns the whole feature off.</p>
       <h3 class="eyebrow" style="margin-top:16px">To do: airports without Mapbox floor plans</h3><div data-indoor-todo><p class="loading">Loading…</p></div></section>`.s;
 
-  qsa('[data-region]', ctx.el).forEach(b => b.onclick = async () => {
+  const bindRegionSwitches = root => qsa('[data-region]', root).forEach(b => b.onclick = async () => {
     const [dataset, region] = b.dataset.region.split('|'), on = !b.dataset.enabled;
-    const what = { speed_limits: 'speed limits', speed_limit_sources: 'this speed-limit source', transit: 'transit' }[dataset];
+    const what = { speed_limits: 'speed limits', speed_limit_sources: 'this speed-limit source', transit: 'transit', camera_sources: 'this camera source' }[dataset];
     if (!on && !confirm(`Turn off ${what} for ${region}? Every app stops showing this data for ${region} right away.`)) return;
     b.disabled = true;
     try { await api.setDataRegion(dataset, region, on); ctx.notice(`${region} ${what} turned ${on ? 'on' : 'off'}.`); if (ctx.alive()) await mapData(ctx); }
     catch (e) { ctx.fail(e); b.disabled = false; }
   });
+  bindRegionSwitches(ctx.el);
   const details = ctx.el.querySelector('[data-counties-wrap]');
   details.ontoggle = () => { if (!details.open || details.dataset.loaded) return; details.dataset.loaded = '1';
     api.speedLimitCounties().then(res => { const host = details.querySelector('[data-counties]'); if (!host || !ctx.alive()) return; const rows = res.rows || [];
       host.innerHTML = html`<p class="muted small">Computed ${rel(res.computed_at)}; refreshed every six hours.</p>`.s + table(['Region', 'County', 'Road miles', 'Segments', 'Sources', 'Limits', '55 mph and up'], rows.map(r => [r.region, r.county, fmtNum(r.miles), fmtNum(r.segments), html`<span class="mono small">${r.sources}</span>`, html`${r.min_mph}–${r.max_mph} <span class="muted small">avg ${r.avg_mph}</span>`, fmtNum(r.highway_segments)])).s; })
       .catch(e => { const host = details.querySelector('[data-counties]'); if (host) host.innerHTML = html`<p class="muted small">${e.message}</p>`.s; }); };
+  api.cameras().then(rows => { const host = ctx.el.querySelector('[data-cameras]'); if (!host || !ctx.alive()) return;
+    const total = rows.reduce((n, r) => n + (+r.cameras || 0), 0);
+    host.innerHTML = html`<p class="muted small" style="margin:0 0 8px">${fmtNum(total)} cameras from ${fmtNum(rows.length)} sources</p>${table(['Source', 'Cameras', 'Speed', 'Red light', 'Kinds', 'Updated', 'Status', ''], rows.map(r => [
+      html`<span class="mono">${r.source}</span>`, fmtNum(r.cameras), fmtNum(r.speed), fmtNum(r.redlight), html`<span class="small">${r.kinds || '—'}</span>`, rel(r.updated_at), state(r.enabled), regionSwitch('camera_sources', { region: r.source, enabled: r.enabled })]), { emptyText: 'No cameras imported yet.' })}`.s;
+    bindRegionSwitches(host);
+  }).catch(e => { const host = ctx.el.querySelector('[data-cameras]'); if (host) host.innerHTML = e.needsUpgrade ? '<p class="muted small">Needs migration 0026.</p>' : html`<p class="muted small">${e.message}</p>`.s; });
   api.coverage(30).then(c => { const host = ctx.el.querySelector('[data-coverage]'); if (!host || !ctx.alive()) return; host.innerHTML = coverageView(c).s; })
     .catch(e => { const host = ctx.el.querySelector('[data-coverage]'); if (host) host.innerHTML = e.needsUpgrade ? '<p class="muted small">Needs migration 0013.</p>' : html`<p class="muted small">${e.message}</p>`.s; });
+  (async () => { const host = ctx.el.querySelector('[data-tiles]'); if (!host) return;
+    let td = null, tdErr = null; try { td = await api.tileData(); } catch (e) { tdErr = e; }
+    let ts = null, tsErr = null; try { ts = await api.tileStatus(td?.trees?.sample); } catch (e) { tsErr = e; }
+    if (!ctx.alive()) return;
+    const L = ts?.lanes, fresh = L?.fresh_until ? Date.parse(L.fresh_until) : NaN, stale = Number.isFinite(fresh) && fresh < Date.now();
+    const probe = p => !p ? '—' : p.status === 200 ? html`${badge('Served', 'ok')} <span class="muted small">${p.last_modified ? 'updated ' + rel(p.last_modified) : ''}</span>` : p.status === 404 ? badge('No file for the sample tile', 'tone-seen') : badge(`Error ${p.status}`, 'danger');
+    const T = td?.trees, IR = td?.indoor_reports;
+    const tdNote = !tdErr ? '—' : tdErr.needsUpgrade ? 'needs migration 0026b' : 'unavailable: ' + (tdErr.message || tdErr);
+    host.innerHTML = html`<div class="tiles">
+        ${tile(L?.tile_count != null ? fmtNum(L.tile_count) : '—', 'Lane tiles', L?.generation ? html`${stale ? html`<span style="color:var(--danger)">stale since ${rel(L.fresh_until)}</span>` : 'fresh until ' + fmtDate(L.fresh_until)}` : (tsErr ? 'status unavailable' : 'no manifest'))}
+        ${tile(T ? fmtNum(T.tiles) : '—', 'Tree tiles (database)', T ? html`${fmtNum(T.with_single_trees)} with single trees · updated ${rel(T.updated_at)}` : tdNote)}
+        ${tile(IR ? fmtNum(IR.new) : '—', 'New indoor reports', IR ? html`${fmtNum(IR.total)} total · ${fmtNum(IR.last_30d)} in 30 days` : tdNote, href('/feedback', { q: '[indoor]', kind: 'map_data', status: 'new' }))}
+      </div>
+      <dl class="kv" style="margin-top:12px">
+        <dt>Lane generation</dt><dd class="mono small">${L?.generation || '—'}${L?.built ? html` <span class="muted">built ${fmtDate(L.built)}</span>` : ''}</dd>
+        <dt>Lane coverage</dt><dd>${L?.covered != null ? html`${fmtNum(L.covered)} tiles covered, ${fmtNum(L.populated)} with lane data` : '—'}</dd>
+        <dt>Tree files</dt><dd>${probe(ts?.sample?.trees)}</dd>
+        <dt>Building files</dt><dd>${probe(ts?.sample?.buildings)}</dd>
+      </dl>
+      ${tsErr ? html`<p class="muted small">Tile status needs the <code>tower-tiles</code> Edge Function: ${tsErr.message || tsErr}</p>` : ''}
+      ${stale ? html`<p class="alert alert-warn" style="margin:10px 0 0">The lane tiles are past their fresh-until date. Rebuild with <code>lanes_tile.py</code> in the iOS repo.</p>` : ''}`.s;
+  })();
   api.venues().then(vs => { const host = ctx.el.querySelector('[data-indoor-todo]'); if (!host || !ctx.alive()) return;
     const todo = vs.filter(v => v.kind === 'airport' && !(v.sources || []).includes('mapbox'));
     host.innerHTML = todo.length ? html`<ul class="todo">${todo.map(v => html`<li><a href="${href('/venues/' + encodeURIComponent(v.short_name))}"><strong>${v.short_name}</strong> ${v.name}</a> <span class="muted small">${(v.sources || []).join(', ') || 'no plan source'}${v.enabled ? '' : ' · off'}</span></li>`)}</ul>

@@ -30,8 +30,8 @@ export default async function reports(ctx) {
     const label = await api.labels(rows.map(r => r.user_id)); if (!ctx.alive()) return;
     let tags = {}; try { tags = await api.tagsFor('report', rows.map(r => r.id)); } catch (e) { if (!e.needsUpgrade) throw e; }
     if (!ctx.alive()) return;
-    list.innerHTML = table(['Kind', 'When', 'Location', 'Reporter', 'Tags'], rows.map(r => [r.kind, html`<span title="${fmtDate(r.created_at)}">${rel(r.created_at)}</span>`, mapsLink(r.latitude, r.longitude), html`<a href="${href('/users/' + r.user_id)}">${label(r.user_id)?.email || r.user_id.slice(0, 8)}</a>`, html`<span class="chips">${tagChips(tags[r.id])}</span>`]), { clickable: true, rowAttr: i => `data-id="${rows[i].id}"`, emptyText: 'No reports in this window.' }).s;
-    qsa('tr[data-id]', list).forEach(tr => tr.onclick = e => { if (e.target.closest('a')) return; location.hash = '/reports/' + tr.dataset.id; });
+    list.innerHTML = table(['Kind', 'When', 'Location', 'Reporter', 'Tags'], rows.map(r => [r.kind, html`<span title="${fmtDate(r.created_at)}">${rel(r.created_at)}</span>`, mapsLink(r.latitude, r.longitude), html`<a href="${href('/users/' + r.user_id)}">${label(r.user_id)?.email || r.user_id.slice(0, 8)}</a>`, html`<span class="chips">${tagChips(tags[r.id])}</span>`]), { clickable: true, rowId: i => rows[i].id, emptyText: 'No reports in this window.' }).s;
+    qsa('tr[data-id]', list).forEach(tr => tr.onclick = e => { if (e.target.closest('a')) return; location.hash = '/reports/' + encodeURIComponent(tr.dataset.id); });
     more.hidden = page.length < api.PAGE; more.disabled = false; status.textContent = `${rows.length} shown`;
   }
   more.onclick = () => load(rows.length).catch(ctx.fail);

@@ -2,6 +2,10 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
+<!-- No inline scripts or handlers; scripts only from this origin (supabase-js is vendored). style-src keeps
+     'unsafe-inline' for the style="" attributes pages render. frame-ancestors cannot be set from a meta tag:
+     Tower should also be served with Content-Security-Policy: frame-ancestors 'none' where the host allows it. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' data: https://*.googleusercontent.com https://fbumdslhguoytlhlrkyr.supabase.co; connect-src 'self' https://fbumdslhguoytlhlrkyr.supabase.co wss://fbumdslhguoytlhlrkyr.supabase.co https://api.github.com https://kovamaps.com https://app.kovamaps.com; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'self'; object-src 'none'; upgrade-insecure-requests">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="referrer" content="no-referrer">
 <meta name="robots" content="noindex, nofollow">
@@ -38,22 +42,19 @@
 <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
 <meta name="theme-color" content="#0d1117" media="(prefers-color-scheme: dark)">
 <link rel="preconnect" href="https://fbumdslhguoytlhlrkyr.supabase.co" crossorigin>
-<link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
 <link rel="modulepreload" href="./js/app.js">
 <link rel="modulepreload" href="./js/util.js">
 <link rel="modulepreload" href="./js/api.js">
 <link rel="modulepreload" href="./js/icons.js">
 <link rel="modulepreload" href="./js/records.js">
+<link rel="modulepreload" href="./js/auth-url.js">
+<link rel="modulepreload" href="./js/mfa.js">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=optional" media="print" onload="this.media='all'">
-<noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=optional"></noscript>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=optional">
 <link rel="stylesheet" href="./styles.css">
-<script>
-// Apply the saved theme before first paint so there is no flash.
-try { const t = localStorage.getItem('tower-theme'); if (t) document.documentElement.dataset.theme = t; } catch {}
-</script>
-<script defer src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.49.1/dist/umd/supabase.min.js"></script>
+<script src="./js/theme-boot.js"></script>
+<script defer src="./vendor/supabase-js-2.49.1/supabase.js" integrity="sha384-tuevtT+97g9yLeuT/m52ejUJbc0hzsN6MPLiQEccySreiGjrcgk2tMBJR7/l6HGM"></script>
 <script defer src="./config.js"></script>
 <script type="module" src="./js/app.js"></script>
 </head>
@@ -93,11 +94,20 @@ try { const t = localStorage.getItem('tower-theme'); if (t) document.documentEle
           <button id="send-link">Email me a sign-in link</button>
         </form>
         <form id="code-form" class="stack" hidden>
-          <p class="muted small">Tap the link in the email. <strong>On the iPhone home-screen app</strong>, press and hold <em>Sign in</em> in the email, choose Copy Link, and paste it here (or type the code if the email has one).</p>
-          <label>Link or code<input id="code" autocomplete="one-time-code" autocapitalize="off" spellcheck="false" required></label>
+          <p class="muted small">Tap the link in the email on this device and browser. <strong>On the iPhone home-screen app</strong>, type the 6-digit code from the email here.</p>
+          <label>Code<input id="code" autocomplete="one-time-code" autocapitalize="off" spellcheck="false" required></label>
           <button id="verify-code" class="primary">Sign in</button>
           <button type="button" id="code-back" class="ghost sm">Use a different email</button>
         </form>
+      </section>
+      <section id="mfa" class="card login" hidden>
+        <div class="login-brand"><span class="brand-mark" aria-hidden="true">K</span><span class="eyebrow">Kova Tower</span></div>
+        <h2 id="mfa-title">Two-factor code</h2>
+        <p class="muted" id="mfa-text"></p>
+        <div id="mfa-enrol" hidden><img id="mfa-qr" class="mfa-qr" alt="QR code that adds Kova Tower to an authenticator app"><p class="muted small">Can't scan it? Enter this key in the app: <code id="mfa-secret"></code></p></div>
+        <div id="mfa-approve" class="stack" hidden></div>
+        <form id="mfa-form" class="stack"><label id="mfa-factor-label" hidden>Authenticator<select id="mfa-factor"></select></label><label>6-digit code<input id="mfa-code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9 ]{6,7}" maxlength="7" required></label><button id="mfa-verify" class="primary">Verify</button></form>
+        <button type="button" id="mfa-cancel" class="ghost sm">Sign out</button>
       </section>
       <div id="outlet"></div>
     </main>

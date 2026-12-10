@@ -38,7 +38,7 @@ export default async function feeds(ctx) {
     list.innerHTML = table(['State', 'Name', 'Format', 'Feed', 'Terms', 'Updated', 'Enabled'], rows.map(r => [
       html`<strong>${r.state}</strong>`, html`${r.name} <span class="chips">${tagChips(tags[r.url])}</span>`, r.format, extLink(r.url, 'Feed URL'), r.terms_url ? extLink(r.terms_url, 'Terms') : '—', html`<span title="${fmtDate(r.updated_at)}">${rel(r.updated_at)}</span>`,
       html`<input type="checkbox" data-toggle="${r.url}" aria-label="Enabled: ${r.name}" ${raw(r.enabled ? 'checked' : '')}>`,
-    ]), { clickable: true, rowAttr: i => `data-id="${rows[i].url}"`, emptyText: 'No feeds configured.' }).s;
+    ]), { clickable: true, rowId: i => rows[i].url, emptyText: 'No feeds configured.' }).s;
     qsa('tr[data-id]', list).forEach(tr => tr.onclick = e => { if (e.target.closest('a,input,button')) return; location.hash = '/feeds/' + encodeURIComponent(tr.dataset.id); });
     qsa('[data-toggle]', list).forEach(el => el.onchange = async () => { el.disabled = true; try { await api.updateFeed(el.dataset.toggle, { enabled: el.checked }); ctx.notice(el.checked ? 'Feed enabled.' : 'Feed disabled.'); await ctx.refreshStats(); } catch (err) { el.checked = !el.checked; ctx.fail(err); } finally { el.disabled = false; } });
   }

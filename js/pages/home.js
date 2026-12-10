@@ -1,6 +1,6 @@
 // The landing page: greeting, headline numbers, what needs attention, latest activity, trends.
 'use strict';
-import { html, raw, qs, fmtNum, rel, fmtDate, href, barChart, badge, kindLabel, statusTone, upgradeCard, empty } from '../util.js';
+import { html, qs, fmtNum, rel, href, barChart, badge, kindLabel, upgradeCard, empty } from '../util.js';
 import * as api from '../api.js';
 import { eventList } from './activity.js';
 import { recordHref, typeLabel } from '../records.js';
@@ -16,7 +16,6 @@ export default async function home(ctx) {
   const first = (meta.full_name || meta.name || (ctx.user.email || '').split('@')[0] || 'there').split(/[\s._]+/)[0];
   const name = first.charAt(0).toUpperCase() + first.slice(1);
   const today = new Date().toLocaleDateString(undefined, { weekday: 'long', month: 'long', day: 'numeric' });
-  const v3 = api.capabilities.v3;
   const lineBits = [today];
   if (s.feedback_new != null) lineBits.push(`${fmtNum(s.feedback_new)} new feedback`);
   if (s.reports_24h != null) lineBits.push(`${fmtNum(s.reports_24h)} reports today`);
@@ -53,7 +52,7 @@ export default async function home(ctx) {
     </div>`.s;
 
   const tasks = [];
-  tasks.push((async () => { const host = qs('[data-live]', ctx.el); try { const c = await liveStatusCard(); if (ctx.alive()) host.innerHTML = c.s; } catch (e) { if (ctx.alive()) host.innerHTML = ''; console.warn(e); } })());
+  tasks.push((async () => { const host = qs('[data-live]', ctx.el); try { const c = await liveStatusCard(); if (ctx.alive()) host.innerHTML = c.s; } catch (e) { if (ctx.alive()) host.innerHTML = html`<section class="card"><p class="alert alert-warn" style="margin:0">Live status could not be shown: ${e.message || e}</p></section>`.s; console.warn(e); } })());
   tasks.push((async () => { const host = qs('[data-platform-users]', ctx.el); try { const d = await api.platformUsers(); if (ctx.alive()) host.innerHTML = platformUsersCard(d, { charts: false }).s + '<div style="height:18px"></div>'; } catch (e) { if (!e.needsUpgrade) console.warn(e); } })());
   tasks.push((async () => { const host = qs('[data-versions]', ctx.el); try { const v = await api.versions(); if (ctx.alive()) host.innerHTML = versionsCard(v).s + '<div style="height:18px"></div>'; loadSiteLive(host, v.released); } catch (e) { if (!e.needsUpgrade) console.warn(e); } })());
   tasks.push((async () => {
@@ -61,7 +60,7 @@ export default async function home(ctx) {
     try {
       const rows = (await api.feedback({ status: 'new' })).slice(0, 6);
       if (!ctx.alive()) return;
-      host.innerHTML = rows.length ? rows.map(r => html`<a class="feedback-item" href="${href('/feedback/' + r.id)}"><div class="top">${badge(kindLabel[r.kind] || r.kind)}<span>${rel(r.created_at)}</span>${r.contact ? html`<span>· ${r.contact}</span>` : ''}</div><p class="text">${r.message}</p></a>`).join('') : empty('Inbox zero. No new feedback.').s;
+      host.innerHTML = rows.length ? html`${rows.map(r => html`<a class="feedback-item" href="${href('/feedback/' + r.id)}"><div class="top">${badge(kindLabel[r.kind] || r.kind)}<span>${rel(r.created_at)}</span>${r.contact ? html`<span>· ${r.contact}</span>` : ''}</div><p class="text">${r.message}</p></a>`)}` : empty('Inbox zero. No new feedback.').s;
     } catch (e) { if (ctx.alive()) host.innerHTML = html`<p class="muted">${e.message}</p>`.s; }
   })());
   tasks.push((async () => {
@@ -81,7 +80,7 @@ export default async function home(ctx) {
       if (!ctx.alive()) return;
       const label = await api.labels(rows.map(r => r.author));
       if (!ctx.alive()) return;
-      host.innerHTML = rows.length ? rows.map(n => html`<article class="note"><div class="meta"><a href="${recordHref(n.target_type, n.target_id)}">${typeLabel[n.target_type]} · ${n.target_type === 'user' || n.target_type === 'feedback' || n.target_type === 'report' ? n.target_id.slice(0, 8) : n.target_id}</a><span>${label(n.author)?.email || 'admin'} · ${rel(n.created_at)}</span></div><p class="body">${n.body.length > 220 ? n.body.slice(0, 220) + '…' : n.body}</p></article>`).join('') : empty('No notes yet. Open any record to add one.').s;
+      host.innerHTML = rows.length ? html`${rows.map(n => html`<article class="note"><div class="meta"><a href="${recordHref(n.target_type, n.target_id)}">${typeLabel[n.target_type]} · ${n.target_type === 'user' || n.target_type === 'feedback' || n.target_type === 'report' ? n.target_id.slice(0, 8) : n.target_id}</a><span>${label(n.author)?.email || 'admin'} · ${rel(n.created_at)}</span></div><p class="body">${n.body.length > 220 ? n.body.slice(0, 220) + '…' : n.body}</p></article>`)}` : empty('No notes yet. Open any record to add one.').s;
     } catch (e) { if (!ctx.alive()) return; host.innerHTML = e.needsUpgrade ? '<p class="muted">Notes need <code>supabase/migrations/0003_notes_tags_audit.sql</code>.</p>' : html`<p class="muted">${e.message}</p>`.s; }
   })());
   await Promise.all(tasks);
