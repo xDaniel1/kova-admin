@@ -1117,6 +1117,8 @@ declare
 begin
     perform set_config('request.jwt.claims', '', true), set_config('request.jwt.claim', '', true),
             set_config('request.jwt.claim.sub', '', true);
+    -- No early RETURN below: the restore at the end must run (a caller such as delete_my_account reads
+    -- auth.uid() again right after this sweep).
     -- Under Tower, the reports' own `<id>.jpg` names (what its bind trigger allows); stand-alone, none.
     with gone as (delete from public.feedback f where f.user_id = target returning f.id, f.screenshot_path)
     select coalesce(array_agg(distinct g.screenshot_path)
